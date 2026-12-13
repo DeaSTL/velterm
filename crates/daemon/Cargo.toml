@@ -1,0 +1,23 @@
+[package]
+name = "velterm-daemon"
+description = "Headless single-instance agent session daemon (native PTY multiplexer + event-driven status classifier + Unix IPC)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "veltermd"
+path = "src/main.rs"
+
+[dependencies]
+velterm-core.workspace = true
+anyhow.workspace = true
+dirs.workspace = true
+libc.workspace = true
+mimalloc.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+alacritty_terminal.workspace = true
+
+[lints]
+workspace = true

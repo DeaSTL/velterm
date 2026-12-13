@@ -1,0 +1,12 @@
+# Workspace static lint guardrails for velterm.
+# Run `cargo clippy --workspace --all-targets -- -D warnings` to enforce.
+
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-dbg-in-tests = false
+too-many-arguments-threshold = 8
+
+disallowed-methods = [
+    { path = "std::io::BufRead::read_line", reason = "unbounded line allocation on IPC/stdio; use velterm_core::protocol::read_bounded_line" },
+    { path = "tokio::io::AsyncBufReadExt::read_line", reason = "unbounded line allocation on IPC sockets; use bounded fill_buf/consume reading up to IPC_MAX_LINE_BYTES" },
+]

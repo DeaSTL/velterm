@@ -1,0 +1,20 @@
+[package]
+name = "velterm-ctl"
+description = "Featherweight CLI launcher, controller, and stdio MCP server for veltermd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "velterm"
+path = "src/main.rs"
+
+[dependencies]
+velterm-core.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+libc.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

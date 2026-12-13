@@ -1,0 +1,1523 @@
+//! Headless Unix socket transport for `veltermd`: `flock`-protected single-instance claiming,
+//! live status & event broadcast, async `wait_session`, and newline-delimited JSON RPC.
+
+use crate::pty::{ClientBatch, PTY_REPLAY_CHUNK_SIZE, PtyManager};
+use velterm_core::model::{DaemonStatus, SessionStatus};
+use velterm_core::protocol::{
+    IPC_MAX_LINE_BYTES, PTY_FRAME_DATA, PTY_FRAME_ERROR, PTY_FRAME_EXITED, PTY_FRAME_RESIZE,
+    Request, Response, decode_pty_resize, drain_pty_frames, encode_pty_frame, socket_path,
+};
+use anyhow::{Context, Result};
+use std::fs::{DirBuilder, File, OpenOptions};
+use std::future::Future;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+use tokio::sync::{Semaphore, broadcast, mpsc, oneshot, watch};
+
+const MAX_IPC_CONNECTIONS: usize = 64;
+
+pub type Incoming = (Request, Reply);
+pub type Sink = mpsc::Sender<Incoming>;
+
+type ReplyPayload = (Response, Option<oneshot::Sender<()>>);
+
+#[derive(Debug)]
+pub struct Reply(Option<oneshot::Sender<ReplyPayload>>);
+
+impl Reply {
+    pub fn send(mut self, response: Response) {
+        if let Some(tx) = self.0.take() {
+            let _ = tx.send((response, None));
+        }
+    }
+
+    pub fn send_and_ack(
+        mut self,
+        response: Response,
+    ) -> impl Future<Output = ()> + Send + 'static {
+        let ack_rx = self.0.take().and_then(|tx| {
+            let (ack_tx, ack_rx) = oneshot::channel();
+            tx.send((response, Some(ack_tx))).ok()?;
+            Some(ack_rx)
+        });
+        async move {
+            if let Some(rx) = ack_rx {
+                let _ = tokio::time::timeout(Duration::from_millis(200), rx).await;
+            }
+        }
+    }
+}
+
+pub struct Hub {
+    path: PathBuf,
+    _lock_file: File,
+    closed: AtomicBool,
+    listener: Mutex<Option<UnixListener>>,
+    status: watch::Sender<DaemonStatus>,
+    events: broadcast::Sender<Response>,
+}
+
+pub enum Claim {
+    Running,
+    Ours(Arc<Hub>),
+}
+
+pub fn claim() -> Result<Claim> {
+    claim_at(socket_path())
+}
+
+pub fn claim_at(path: PathBuf) -> Result<Claim> {
+    if let Some(parent) = path.parent() {
+        let mut builder = DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        let _ = builder.create(parent);
+        // Enforce 0700 on dedicated velterm directories (e.g. /tmp/velterm-<uid>) before bind
+        // so there is zero TOCTOU window between bind() and chmod().
+        if parent
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|name| name == "velterm" || name.starts_with("velterm-"))
+        {
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    // Exclusive non-blocking flock eliminates concurrent daemon startup TOCTOU races.
+    let lock_path = path.with_extension("lock");
+    let lock_file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&lock_path)
+        .with_context(|| format!("couldn't open lock {}", lock_path.display()))?;
+    let rc = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc != 0 {
+        return Ok(Claim::Running);
+    }
+
+    if UnixStream::connect(&path).is_ok() {
+        return Ok(Claim::Running);
+    }
+    let _ = std::fs::remove_file(&path);
+    let listener = UnixListener::bind(&path)
+        .with_context(|| format!("couldn't listen on {}", path.display()))?;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+    listener.set_nonblocking(true)?;
+    let (events, _) = broadcast::channel(64);
+    Ok(Claim::Ours(Arc::new(Hub {
+        path,
+        _lock_file: lock_file,
+        closed: AtomicBool::new(false),
+        listener: Mutex::new(Some(listener)),
+        status: watch::Sender::new(DaemonStatus::default()),
+        events,
+    })))
+}
+
+impl Hub {
+    pub fn publish_status(&self, status: DaemonStatus) {
+        self.status.send_if_modified(|cur| {
+            let changed = *cur != status;
+            *cur = status;
+            changed
+        });
+    }
+
+    pub fn broadcast(&self, event: Response) {
+        let _ = self.events.send(event);
+    }
+
+    pub fn spawn_socket(&self, sink: Sink, pty: Arc<PtyManager>) {
+        let listener = self.listener.lock().ok().and_then(|mut l| l.take());
+        let Some(listener) = listener else {
+            return;
+        };
+        match tokio::net::UnixListener::from_std(listener) {
+            Ok(listener) => {
+                tokio::spawn(accept(
+                    listener,
+                    sink,
+                    pty,
+                    self.status.subscribe(),
+                    self.events.clone(),
+                ));
+            }
+            Err(e) => eprintln!("veltermd: control socket unavailable: {e}"),
+        }
+    }
+
+    pub fn close(&self) {
+        if !self.closed.swap(true, Ordering::AcqRel) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+impl Drop for Hub {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+async fn accept(
+    listener: tokio::net::UnixListener,
+    sink: Sink,
+    pty: Arc<PtyManager>,
+    status: watch::Receiver<DaemonStatus>,
+    events: broadcast::Sender<Response>,
+) {
+    let gate = Arc::new(Semaphore::new(MAX_IPC_CONNECTIONS));
+    loop {
+        let Ok(permit) = Arc::clone(&gate).acquire_owned().await else {
+            break;
+        };
+        match listener.accept().await {
+            Ok((stream, _)) => {
+                let sink = sink.clone();
+                let pty = Arc::clone(&pty);
+                let status = status.clone();
+                let event_rx = events.subscribe();
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    let _ = Box::pin(connection(stream, sink, pty, status, event_rx)).await;
+                });
+            }
+            Err(_) => {
+                drop(permit);
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+    }
+}
+
+enum ReadLineOutcome {
+    Line,
+    Eof,
+    TooLarge,
+}
+
+async fn read_bounded_line(
+    reader: &mut tokio::io::BufReader<tokio::net::unix::OwnedReadHalf>,
+    out: &mut Vec<u8>,
+    max_bytes: usize,
+) -> std::io::Result<ReadLineOutcome> {
+    out.clear();
+    loop {
+        let buf = reader.fill_buf().await?;
+        if buf.is_empty() {
+            return Ok(if out.is_empty() {
+                ReadLineOutcome::Eof
+            } else {
+                ReadLineOutcome::Line
+            });
+        }
+        if let Some(nl) = buf.iter().position(|&b| b == b'\n') {
+            let take = nl + 1;
+            if out.len().saturating_add(take) > max_bytes {
+                reader.consume(take);
+                out.clear();
+                return Ok(ReadLineOutcome::TooLarge);
+            }
+            out.extend_from_slice(&buf[..take]);
+            reader.consume(take);
+            return Ok(ReadLineOutcome::Line);
+        }
+        let avail = buf.len();
+        if out.len().saturating_add(avail) > max_bytes {
+            out.clear();
+            return Ok(ReadLineOutcome::TooLarge);
+        }
+        out.extend_from_slice(buf);
+        reader.consume(avail);
+    }
+}
+
+async fn connection(
+    stream: tokio::net::UnixStream,
+    sink: Sink,
+    pty: Arc<PtyManager>,
+    mut status: watch::Receiver<DaemonStatus>,
+    mut events: broadcast::Receiver<Response>,
+) -> std::io::Result<()> {
+    let (read, mut write) = stream.into_split();
+    let mut reader = tokio::io::BufReader::new(read);
+    let mut line_buf: Vec<u8> = Vec::with_capacity(1024);
+    loop {
+        match read_bounded_line(&mut reader, &mut line_buf, IPC_MAX_LINE_BYTES).await? {
+            ReadLineOutcome::Eof => break,
+            ReadLineOutcome::TooLarge => {
+                let _ = write_line(
+                    &mut write,
+                    &Response::error(format!(
+                        "request line exceeds max length ({IPC_MAX_LINE_BYTES} bytes)"
+                    )),
+                )
+                .await;
+                break;
+            }
+            ReadLineOutcome::Line => {}
+        }
+        let parsed: std::result::Result<Option<Request>, String> = match std::str::from_utf8(&line_buf) {
+            Err(e) => Err(format!("invalid utf-8 request: {e}")),
+            Ok(s) => {
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    Ok(None)
+                } else {
+                    serde_json::from_str::<Request>(trimmed)
+                        .map(Some)
+                        .map_err(|e| format!("invalid request: {e}"))
+                }
+            }
+        };
+        if line_buf.capacity() > 64 * 1024 {
+            line_buf.clear();
+            line_buf.shrink_to(16 * 1024);
+        }
+        let req = match parsed {
+            Ok(Some(r)) => r,
+            Ok(None) => continue,
+            Err(msg) => {
+                write_line(&mut write, &Response::error(msg)).await?;
+                continue;
+            }
+        };
+
+        match req {
+            Request::Attach {
+                session_id,
+                cols,
+                rows,
+                xpixel,
+                ypixel,
+            } => {
+                let pre_buf = reader.buffer().to_vec();
+                let raw_read = reader.into_inner();
+                return Box::pin(run_attach_stream(
+                    raw_read,
+                    write,
+                    pre_buf,
+                    pty,
+                    &status,
+                    &session_id,
+                    PtySize {
+                        cols,
+                        rows,
+                        xpixel,
+                        ypixel,
+                    },
+                ))
+                .await;
+            }
+            Request::Status => {
+                let snap = status.borrow().clone();
+                write_line(&mut write, &Response::Status(Box::new(snap))).await?;
+            }
+            Request::Watch => {
+                let snap = status.borrow_and_update().clone();
+                write_line(&mut write, &Response::Status(Box::new(snap))).await?;
+                loop {
+                    tokio::select! {
+                        res = status.changed() => {
+                            if res.is_err() {
+                                return Ok(());
+                            }
+                            let now = status.borrow_and_update().clone();
+                            write_line(&mut write, &Response::Status(Box::new(now))).await?;
+                        }
+                        ev = events.recv() => {
+                            match ev {
+                                Ok(resp) => write_line(&mut write, &resp).await?,
+                                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                                Err(broadcast::error::RecvError::Closed) => return Ok(()),
+                            }
+                        }
+                    }
+                }
+            }
+            Request::WaitSession {
+                session_id,
+                until,
+                timeout_secs,
+            } => {
+                let resp = wait_for_session(&mut status, &session_id, &until, timeout_secs).await;
+                write_line(&mut write, &resp).await?;
+            }
+            other => {
+                let (tx, rx) = oneshot::channel();
+                if sink.send((other, Reply(Some(tx)))).await.is_err() {
+                    write_line(&mut write, &Response::error("veltermd is shutting down")).await?;
+                    continue;
+                }
+                let (response, ack) = rx
+                    .await
+                    .unwrap_or_else(|_| (Response::error("veltermd didn't answer"), None));
+                write_line(&mut write, &response).await?;
+                if let Some(ack) = ack {
+                    let _ = ack.send(());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn wait_for_session(
+    status: &mut watch::Receiver<DaemonStatus>,
+    target: &str,
+    until: &[SessionStatus],
+    timeout_secs: u64,
+) -> Response {
+    let matches_target = |st: SessionStatus| -> bool {
+        if until.is_empty() {
+            st.is_resting()
+        } else {
+            until.contains(&st)
+        }
+    };
+
+    // Resolve target -> canonical session ID once (exact ID preferred over name)
+    // so renaming the session mid-wait never breaks the wait loop.
+    let canonical_id = {
+        let snap = status.borrow_and_update();
+        snap.find_session(target).map(|s| s.id.clone())
+    };
+    let Some(id) = canonical_id else {
+        return Response::error(format!("session not found: {target}"));
+    };
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs.clamp(1, 300));
+    loop {
+        let found = {
+            let snap = status.borrow_and_update();
+            snap.sessions
+                .iter()
+                .find(|s| s.id == id)
+                .map(|s| (s.status, s.summary.clone()))
+        };
+        let Some((st, summary)) = found else {
+            return Response::error(format!("session deleted while waiting: {id}"));
+        };
+        if matches_target(st) {
+            return Response::WaitResult {
+                session_id: id,
+                status: st,
+                timed_out: false,
+                summary,
+            };
+        }
+        match tokio::time::timeout_at(deadline, status.changed()).await {
+            Ok(Ok(())) => continue,
+            Ok(Err(_)) => return Response::error("veltermd shut down while waiting"),
+            Err(_) => {
+                let snap = status.borrow();
+                let (st, summary) = snap
+                    .sessions
+                    .iter()
+                    .find(|s| s.id == id)
+                    .map(|s| (s.status, s.summary.clone()))
+                    .unwrap_or((SessionStatus::Dead, String::new()));
+                return Response::WaitResult {
+                    session_id: id,
+                    status: st,
+                    timed_out: true,
+                    summary,
+                };
+            }
+        }
+    }
+}
+
+async fn write_line(
+    write: &mut tokio::net::unix::OwnedWriteHalf,
+    response: &Response,
+) -> std::io::Result<()> {
+    let mut line = serde_json::to_vec(response)?;
+    line.push(b'\n');
+    write.write_all(&line).await
+}
+
+async fn write_chunked_pty_data(
+    write: &mut tokio::net::unix::OwnedWriteHalf,
+    data: &[u8],
+    out_frame: &mut Vec<u8>,
+) -> std::io::Result<()> {
+    for chunk in data.chunks(PTY_REPLAY_CHUNK_SIZE) {
+        out_frame.clear();
+        encode_pty_frame(out_frame, PTY_FRAME_DATA, chunk);
+        write.write_all(out_frame).await?;
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+struct PtySize {
+    cols: u16,
+    rows: u16,
+    xpixel: u16,
+    ypixel: u16,
+}
+
+async fn run_attach_stream(
+    mut read: tokio::net::unix::OwnedReadHalf,
+    mut write: tokio::net::unix::OwnedWriteHalf,
+    mut in_buf: Vec<u8>,
+    pty: Arc<PtyManager>,
+    status: &watch::Receiver<DaemonStatus>,
+    target: &str,
+    size: PtySize,
+) -> std::io::Result<()> {
+    let canonical_id = {
+        let snap = status.borrow();
+        snap.find_session(target).map(|s| s.id.clone())
+    };
+    let Some(session_id) = canonical_id else {
+        let mut frame = Vec::new();
+        encode_pty_frame(
+            &mut frame,
+            PTY_FRAME_ERROR,
+            format!("session not found: {target}").as_bytes(),
+        );
+        let _ = write.write_all(&frame).await;
+        return Ok(());
+    };
+
+    let mut handle = match pty.attach(
+        &session_id,
+        size.cols,
+        size.rows,
+        size.xpixel,
+        size.ypixel,
+    ) {
+        Ok(h) => h,
+        Err(e) => {
+            let mut frame = Vec::new();
+            encode_pty_frame(&mut frame, PTY_FRAME_ERROR, format!("{e:#}").as_bytes());
+            let _ = write.write_all(&frame).await;
+            return Ok(());
+        }
+    };
+
+    let mut out_frame = Vec::with_capacity(8192);
+    if !handle.initial_replay.is_empty() {
+        write_chunked_pty_data(&mut write, &handle.initial_replay, &mut out_frame).await?;
+        out_frame.clear();
+    }
+
+    // Decouple PTY stdin writes into a bounded worker task so a child that stops reading stdin
+    // can never block this attach stream's PTY output loop or resize handling.
+    let (write_tx, mut write_rx) = mpsc::channel::<Vec<u8>>(64);
+    let writer_session = Arc::clone(&handle.session);
+    let writer_task = tokio::spawn(async move {
+        while let Some(data) = write_rx.recv().await {
+            if writer_session.write_all(&data).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    if let Some(seq) = handle.in_band_resize_notify.take() {
+        let _ = write_tx.try_send(seq);
+    }
+
+    // Drain any client frames pipelined immediately after the Attach JSON line.
+    if !process_client_frames(&mut in_buf, &handle.session, &write_tx).await {
+        writer_task.abort();
+        return Ok(());
+    }
+
+    let mut tmp = [0u8; 16 * 1024];
+    loop {
+        tokio::select! {
+            batch = handle.next_batch(128 * 1024) => {
+                match batch {
+                    ClientBatch::Data(chunk) | ClientBatch::Resync(chunk) => {
+                        if write_chunked_pty_data(&mut write, &chunk, &mut out_frame).await.is_err() {
+                            break;
+                        }
+                    }
+                    ClientBatch::Exited => {
+                        out_frame.clear();
+                        if let Some(code) = handle.session.exit_code() {
+                            encode_pty_frame(&mut out_frame, PTY_FRAME_EXITED, &code.to_le_bytes());
+                        } else {
+                            encode_pty_frame(&mut out_frame, PTY_FRAME_EXITED, &[]);
+                        }
+                        let _ = write.write_all(&out_frame).await;
+                        break;
+                    }
+                }
+            }
+            res = read.read(&mut tmp) => {
+                match res {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        in_buf.extend_from_slice(&tmp[..n]);
+                        if !process_client_frames(&mut in_buf, &handle.session, &write_tx).await {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    drop(write_tx);
+    writer_task.abort();
+    Ok(())
+}
+
+async fn process_client_frames(
+    in_buf: &mut Vec<u8>,
+    session: &crate::pty::PtySession,
+    write_tx: &mpsc::Sender<Vec<u8>>,
+) -> bool {
+    let mut coalesced_input = Vec::new();
+    let ok = drain_pty_frames(in_buf, |tag, payload| {
+        match tag {
+            PTY_FRAME_DATA => {
+                if !payload.is_empty() {
+                    coalesced_input.extend_from_slice(payload);
+                }
+            }
+            PTY_FRAME_RESIZE => {
+                if let Some((cols, rows, xpixel, ypixel)) = decode_pty_resize(payload)
+                    && let Some(seq) = session.resize(cols, rows, xpixel, ypixel)
+                {
+                    coalesced_input.extend_from_slice(&seq);
+                }
+            }
+            _ => {}
+        }
+        true
+    });
+    if ok.is_err() {
+        return false;
+    }
+    if in_buf.is_empty() && in_buf.capacity() > 64 * 1024 {
+        in_buf.shrink_to(16 * 1024);
+    }
+    if !coalesced_input.is_empty() {
+        match write_tx.try_send(coalesced_input) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(data)) => {
+                // Bounded wait so a momentarily full stdin pipe backpressures briefly
+                // without hanging the attach stream's output loop indefinitely.
+                let _ = tokio::time::timeout(Duration::from_millis(50), write_tx.send(data)).await;
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => return false,
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use velterm_core::model::{Group, Session};
+    use velterm_core::protocol::encode_pty_resize;
+    use std::collections::HashMap;
+    use std::path::Path;
+    use std::process::{Command as StdCommand, Stdio};
+    use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+
+    static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    struct TempTestDir {
+        path: PathBuf,
+    }
+
+    impl TempTestDir {
+        fn new(label: &str) -> Self {
+            let seq = TEST_DIR_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "velterm-ipc-{label}-{}-{seq}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&path).expect("create temp test dir");
+            Self { path }
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for TempTestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    struct TestServer {
+        dir: TempTestDir,
+        sock_path: PathBuf,
+        hub: Arc<Hub>,
+        pty: Arc<PtyManager>,
+        handler: tokio::task::JoinHandle<()>,
+    }
+
+    impl TestServer {
+        fn start(label: &str) -> Self {
+            let dir = TempTestDir::new(label);
+            let sock_path = dir.path().join("velterm-test.sock");
+            let Claim::Ours(hub) = claim_at(sock_path.clone()).expect("claim_at failed") else {
+                panic!("expected Claim::Ours on fresh socket path");
+            };
+            let (exited_tx, _exited_rx) = mpsc::unbounded_channel();
+            let pty = PtyManager::new(exited_tx);
+            let (tx, mut rx) = mpsc::channel::<Incoming>(128);
+            hub.spawn_socket(tx, Arc::clone(&pty));
+
+            let hub_task = Arc::clone(&hub);
+            let pty_task = Arc::clone(&pty);
+            let handler = tokio::spawn(async move {
+                let mut status = DaemonStatus::default();
+                let mut next_id: u64 = 1;
+                let mut session_cmds: HashMap<String, String> = HashMap::new();
+
+                while let Some((req, reply)) = rx.recv().await {
+                    match req {
+                        Request::CreateGroup { name, directory } => {
+                            let id = format!("g{next_id}");
+                            next_id += 1;
+                            let group = Group {
+                                id,
+                                name,
+                                directory,
+                                collapsed: false,
+                            };
+                            status.groups.push(group.clone());
+                            status.revision += 1;
+                            hub_task.publish_status(status.clone());
+                            reply.send(Response::Group(Box::new(group)));
+                        }
+                        Request::RenameGroup { group_id, name } => {
+                            if let Some(g) = status.groups.iter_mut().find(|g| g.id == group_id) {
+                                g.name = name;
+                                let updated = g.clone();
+                                status.revision += 1;
+                                hub_task.publish_status(status.clone());
+                                reply.send(Response::Group(Box::new(updated)));
+                            } else {
+                                reply.send(Response::error(format!("group not found: {group_id}")));
+                            }
+                        }
+                        Request::DeleteGroup { group_id } => {
+                            if let Some(pos) = status.groups.iter().position(|g| g.id == group_id) {
+                                let removed = status.groups.remove(pos);
+                                status.revision += 1;
+                                hub_task.publish_status(status.clone());
+                                reply.send(Response::ok(format!("deleted {}", removed.name)));
+                            } else {
+                                reply.send(Response::error(format!("group not found: {group_id}")));
+                            }
+                        }
+                        Request::CreateSession {
+                            name,
+                            tool,
+                            directory,
+                            group_id,
+                            prompt,
+                            ..
+                        } => {
+                            let id = format!("s{next_id}");
+                            next_id += 1;
+                            let dir = directory.unwrap_or_else(|| "/tmp".to_owned());
+                            let shell_cmd = prompt.unwrap_or_default();
+                            let spawn_res = if shell_cmd.is_empty() {
+                                Ok(())
+                            } else {
+                                pty_task.spawn(&id, &dir, &shell_cmd, &[]).map(|_| ())
+                            };
+                            match spawn_res {
+                                Ok(()) => {
+                                    session_cmds.insert(id.clone(), shell_cmd);
+                                    let sess = Session {
+                                        id,
+                                        name: name.unwrap_or_else(|| "test".to_owned()),
+                                        tool: tool.unwrap_or_else(|| "shell".to_owned()),
+                                        group_id: group_id.unwrap_or_default(),
+                                        directory: dir,
+                                        agent_session_id: None,
+                                        worktree_branch: None,
+                                        worktree_repo: None,
+                                        status: SessionStatus::Working,
+                                        summary: String::new(),
+                                        archived: false,
+                                        created_at: 0,
+                                        updated_at: 0,
+                                    };
+                                    status.sessions.push(sess.clone());
+                                    status.revision += 1;
+                                    hub_task.publish_status(status.clone());
+                                    reply.send(Response::Session(Box::new(sess)));
+                                }
+                                Err(e) => reply.send(Response::error(format!("{e:#}"))),
+                            }
+                        }
+                        Request::ReadPane {
+                            session_id,
+                            lines,
+                            ansi,
+                        } => match pty_task.capture_pane(&session_id, lines, ansi) {
+                            Ok(content) => {
+                                let st = status
+                                    .find_session(&session_id)
+                                    .map_or(SessionStatus::Dead, |s| s.status);
+                                reply.send(Response::Pane {
+                                    session_id,
+                                    status: st,
+                                    content,
+                                });
+                            }
+                            Err(e) => reply.send(Response::error(format!("{e:#}"))),
+                        },
+                        Request::SendKeys { session_id, keys } => {
+                            let pty_c = Arc::clone(&pty_task);
+                            tokio::spawn(async move {
+                                match pty_c.send_keys(&session_id, &keys).await {
+                                    Ok(()) => reply.send(Response::ok("keys sent")),
+                                    Err(e) => reply.send(Response::error(format!("{e:#}"))),
+                                }
+                            });
+                        }
+                        Request::RestartSession { session_id } => {
+                            if let Some(s) = status.sessions.iter_mut().find(|s| s.id == session_id)
+                            {
+                                pty_task.kill_and_wait(&session_id).await;
+                                let cmd = session_cmds
+                                    .get(&session_id)
+                                    .cloned()
+                                    .unwrap_or_default();
+                                match pty_task.spawn(&session_id, &s.directory, &cmd, &[]) {
+                                    Ok(_) => {
+                                        s.status = SessionStatus::Working;
+                                        let updated = s.clone();
+                                        status.revision += 1;
+                                        hub_task.publish_status(status.clone());
+                                        reply.send(Response::Session(Box::new(updated)));
+                                    }
+                                    Err(e) => reply.send(Response::error(format!("{e:#}"))),
+                                }
+                            } else {
+                                reply.send(Response::error(format!(
+                                    "session not found: {session_id}"
+                                )));
+                            }
+                        }
+                        Request::KillSession { session_id } => {
+                            if let Some(s) = status.sessions.iter_mut().find(|s| s.id == session_id)
+                            {
+                                pty_task.kill_and_wait(&session_id).await;
+                                s.status = SessionStatus::Dead;
+                                status.revision += 1;
+                                hub_task.publish_status(status.clone());
+                                reply.send(Response::ok("session killed"));
+                            } else {
+                                reply.send(Response::error(format!(
+                                    "session not found: {session_id}"
+                                )));
+                            }
+                        }
+                        Request::GetDiff { session_id } => {
+                            let found = status
+                                .find_session(&session_id)
+                                .map(|s| (s.id.clone(), s.directory.clone()));
+                            if let Some((sid, dir)) = found {
+                                tokio::spawn(async move {
+                                    let res = tokio::task::spawn_blocking(move || {
+                                        crate::git::collect_session_diff(&sid, &dir)
+                                    })
+                                    .await;
+                                    match res {
+                                        Ok(Ok(diff)) => reply.send(Response::Diff(Box::new(diff))),
+                                        Ok(Err(e)) => reply.send(Response::error(format!("{e:#}"))),
+                                        Err(e) => reply.send(Response::error(format!("{e}"))),
+                                    }
+                                });
+                            } else {
+                                reply.send(Response::error(format!(
+                                    "session not found: {session_id}"
+                                )));
+                            }
+                        }
+                        Request::Show { session_id } => {
+                            if let Some(sid) = session_id {
+                                hub_task.broadcast(Response::FocusSession { session_id: sid });
+                            }
+                            reply.send(Response::ok("shown"));
+                        }
+                        Request::AcknowledgeSession { session_id } => {
+                            if let Some(s) = status.sessions.iter_mut().find(|s| s.id == session_id)
+                            {
+                                s.status = SessionStatus::Finished;
+                                s.summary = "done".to_owned();
+                                status.revision += 1;
+                                hub_task.publish_status(status.clone());
+                                reply.send(Response::ok("acknowledged"));
+                            } else {
+                                reply.send(Response::error(format!(
+                                    "session not found: {session_id}"
+                                )));
+                            }
+                        }
+                        Request::Quit => {
+                            reply.send_and_ack(Response::ok("bye")).await;
+                            break;
+                        }
+                        other => {
+                            reply.send(Response::error(format!("unhandled in test: {other:?}")));
+                        }
+                    }
+                }
+            });
+
+            Self {
+                dir,
+                sock_path,
+                hub,
+                pty,
+                handler,
+            }
+        }
+
+        async fn shutdown(self) {
+            self.pty.kill_all_and_wait().await;
+            self.handler.abort();
+            self.hub.close();
+        }
+    }
+
+    struct TestClient {
+        reader: tokio::io::BufReader<tokio::net::unix::OwnedReadHalf>,
+        write: tokio::net::unix::OwnedWriteHalf,
+        buf: Vec<u8>,
+    }
+
+    impl TestClient {
+        async fn connect(sock_path: &Path) -> Self {
+            let stream = tokio::net::UnixStream::connect(sock_path)
+                .await
+                .expect("connect to test unix socket");
+            let (read, write) = stream.into_split();
+            Self {
+                reader: tokio::io::BufReader::new(read),
+                write,
+                buf: Vec::with_capacity(1024),
+            }
+        }
+
+        async fn send(&mut self, req: &Request) -> Response {
+            let mut line = serde_json::to_vec(req).expect("serialize request");
+            line.push(b'\n');
+            self.write.write_all(&line).await.expect("write request");
+            self.read_response().await
+        }
+
+        async fn send_raw(&mut self, bytes: &[u8]) -> Response {
+            self.write.write_all(bytes).await.expect("write raw bytes");
+            self.read_response().await
+        }
+
+        async fn read_response(&mut self) -> Response {
+            let outcome = tokio::time::timeout(
+                Duration::from_secs(3),
+                read_bounded_line(&mut self.reader, &mut self.buf, IPC_MAX_LINE_BYTES),
+            )
+            .await
+            .expect("timed out reading IPC response")
+            .expect("io error reading IPC response");
+            assert!(matches!(outcome, ReadLineOutcome::Line));
+            let s = std::str::from_utf8(&self.buf).expect("utf-8 response");
+            serde_json::from_str::<Response>(s.trim()).expect("deserialize response")
+        }
+    }
+
+    #[tokio::test]
+    async fn ipc_claim_lock_groups_status_watch_and_wait_rpcs() {
+        let server = TestServer::start("groups");
+
+        // Second claim on the same socket path must detect the running instance via flock.
+        assert!(matches!(
+            claim_at(server.sock_path.clone()).expect("second claim_at"),
+            Claim::Running
+        ));
+
+        let mut client = TestClient::connect(&server.sock_path).await;
+
+        // Initial Status RPC.
+        let Response::Status(st0) = client.send(&Request::Status).await else {
+            panic!("expected Status");
+        };
+        assert!(st0.groups.is_empty());
+        assert!(st0.sessions.is_empty());
+
+        // Subscribe a Watch client and consume its initial snapshot.
+        let mut watcher = TestClient::connect(&server.sock_path).await;
+        let Response::Status(w0) = watcher.send(&Request::Watch).await else {
+            panic!("expected initial Watch Status");
+        };
+        assert!(w0.groups.is_empty());
+
+        // CreateGroup -> Status + Watch update.
+        let Response::Group(created) = client
+            .send(&Request::CreateGroup {
+                name: "backend".to_owned(),
+                directory: "/tmp".to_owned(),
+            })
+            .await
+        else {
+            panic!("expected Group response");
+        };
+        assert_eq!(created.name, "backend");
+
+        let Response::Status(w1) = watcher.read_response().await else {
+            panic!("expected Watch Status after CreateGroup");
+        };
+        assert_eq!(w1.groups.len(), 1);
+        assert_eq!(w1.groups[0].name, "backend");
+
+        // RenameGroup -> verified via Status.
+        let Response::Group(renamed) = client
+            .send(&Request::RenameGroup {
+                group_id: created.id.clone(),
+                name: "platform".to_owned(),
+            })
+            .await
+        else {
+            panic!("expected Group response on rename");
+        };
+        assert_eq!(renamed.name, "platform");
+        let _ = watcher.read_response().await;
+
+        let Response::Status(st1) = client.send(&Request::Status).await else {
+            panic!("expected Status");
+        };
+        assert_eq!(st1.groups[0].name, "platform");
+
+        // Broadcast FocusSession via Show -> Watch receives it.
+        let Response::Ok { .. } = client
+            .send(&Request::Show {
+                session_id: Some("sess-focus".to_owned()),
+            })
+            .await
+        else {
+            panic!("expected Ok on Show");
+        };
+        let Response::FocusSession { session_id } = watcher.read_response().await else {
+            panic!("expected FocusSession broadcast");
+        };
+        assert_eq!(session_id, "sess-focus");
+
+        // DeleteGroup -> removed from Status.
+        let Response::Ok { .. } = client
+            .send(&Request::DeleteGroup {
+                group_id: created.id,
+            })
+            .await
+        else {
+            panic!("expected Ok on DeleteGroup");
+        };
+        let Response::Status(st2) = client.send(&Request::Status).await else {
+            panic!("expected Status");
+        };
+        assert!(st2.groups.is_empty());
+
+        // WaitSession: missing session returns Error; live session resolves on status transition.
+        let Response::Error { message } = client
+            .send(&Request::WaitSession {
+                session_id: "nonexistent".to_owned(),
+                until: vec![],
+                timeout_secs: 1,
+            })
+            .await
+        else {
+            panic!("expected Error for missing WaitSession target");
+        };
+        assert!(message.contains("session not found"));
+
+        let Response::Session(sess) = client
+            .send(&Request::CreateSession {
+                name: Some("wait-target".to_owned()),
+                tool: Some("shell".to_owned()),
+                directory: Some("/tmp".to_owned()),
+                group_id: None,
+                prompt: None,
+                saved_prompt: None,
+                worktree: false,
+            })
+            .await
+        else {
+            panic!("expected Session");
+        };
+        let sock_for_wait = server.sock_path.clone();
+        let wait_sid = sess.id.clone();
+        let wait_task = tokio::spawn(async move {
+            let mut waiter = TestClient::connect(&sock_for_wait).await;
+            waiter
+                .send(&Request::WaitSession {
+                    session_id: wait_sid,
+                    until: vec![SessionStatus::Finished],
+                    timeout_secs: 5,
+                })
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let Response::Ok { .. } = client
+            .send(&Request::AcknowledgeSession {
+                session_id: sess.id.clone(),
+            })
+            .await
+        else {
+            panic!("expected Ok on AcknowledgeSession");
+        };
+        let Response::WaitResult {
+            session_id: waited_id,
+            status: waited_status,
+            timed_out,
+            summary,
+        } = wait_task.await.expect("wait task join")
+        else {
+            panic!("expected WaitResult");
+        };
+        assert_eq!(waited_id, sess.id);
+        assert_eq!(waited_status, SessionStatus::Finished);
+        assert!(!timed_out);
+        assert_eq!(summary, "done");
+
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn ipc_malformed_json_and_invalid_utf8_recover_cleanly() {
+        let server = TestServer::start("malformed");
+        let mut client = TestClient::connect(&server.sock_path).await;
+
+        // 1) Malformed JSON returns structured Response::Error.
+        let Response::Error { message } = client.send_raw(b"{not valid json\n").await else {
+            panic!("expected Error on malformed JSON");
+        };
+        assert!(
+            message.contains("invalid request"),
+            "unexpected error message: {message}"
+        );
+
+        // 2) Blank lines are ignored and subsequent valid RPCs succeed on the same connection.
+        client
+            .write
+            .write_all(b"   \n\n")
+            .await
+            .expect("write blank lines");
+        let Response::Status(_) = client.send(&Request::Status).await else {
+            panic!("expected valid Status after malformed JSON");
+        };
+
+        // 3) Invalid UTF-8 bytes return structured Response::Error without crashing the connection.
+        let Response::Error { message: utf8_err } =
+            client.send_raw(&[0xff, 0xfe, b'\n']).await
+        else {
+            panic!("expected Error on invalid UTF-8");
+        };
+        assert!(
+            utf8_err.contains("invalid utf-8"),
+            "unexpected utf-8 error message: {utf8_err}"
+        );
+
+        let Response::Status(_) = client.send(&Request::Status).await else {
+            panic!("expected valid Status after invalid UTF-8");
+        };
+
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn ipc_concurrent_clients_parallel_rpcs() {
+        let server = TestServer::start("concurrent");
+        let sock = server.sock_path.clone();
+
+        let worker = |idx: usize| {
+            let sock = sock.clone();
+            async move {
+                let mut c = TestClient::connect(&sock).await;
+                let Response::Group(g) = c
+                    .send(&Request::CreateGroup {
+                        name: format!("grp-{idx}"),
+                        directory: "/tmp".to_owned(),
+                    })
+                    .await
+                else {
+                    panic!("expected Group in worker {idx}");
+                };
+                let Response::Status(st) = c.send(&Request::Status).await else {
+                    panic!("expected Status in worker {idx}");
+                };
+                assert!(st.groups.iter().any(|item| item.id == g.id));
+                let Response::Group(renamed) = c
+                    .send(&Request::RenameGroup {
+                        group_id: g.id.clone(),
+                        name: format!("grp-{idx}-renamed"),
+                    })
+                    .await
+                else {
+                    panic!("expected renamed Group in worker {idx}");
+                };
+                assert_eq!(renamed.name, format!("grp-{idx}-renamed"));
+                let Response::Ok { .. } = c
+                    .send(&Request::DeleteGroup { group_id: g.id })
+                    .await
+                else {
+                    panic!("expected Ok deleting group in worker {idx}");
+                };
+            }
+        };
+
+        tokio::join!(
+            worker(0),
+            worker(1),
+            worker(2),
+            worker(3),
+            worker(4),
+            worker(5),
+            worker(6),
+            worker(7),
+        );
+
+        let mut verify = TestClient::connect(&server.sock_path).await;
+        let Response::Status(final_st) = verify.send(&Request::Status).await else {
+            panic!("expected final Status");
+        };
+        assert!(
+            final_st.groups.is_empty(),
+            "all concurrently created groups should have been deleted cleanly"
+        );
+
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn ipc_session_lifecycle_attach_stream_restart_and_kill() {
+        let server = TestServer::start("pty-lifecycle");
+        let mut client = TestClient::connect(&server.sock_path).await;
+
+        // 1) Spawn a live PTY session via CreateSession.
+        let Response::Session(sess) = client
+            .send(&Request::CreateSession {
+                name: Some("ipc-sh".to_owned()),
+                tool: Some("shell".to_owned()),
+                directory: Some("/tmp".to_owned()),
+                group_id: None,
+                prompt: Some("printf 'hello_ipc\\n'; exec cat".to_owned()),
+                saved_prompt: None,
+                worktree: false,
+            })
+            .await
+        else {
+            panic!("expected Session on CreateSession");
+        };
+
+        // 2) Poll ReadPane until initial output arrives.
+        let mut pane = String::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline {
+            if let Response::Pane { content, .. } = client
+                .send(&Request::ReadPane {
+                    session_id: sess.id.clone(),
+                    lines: 40,
+                    ansi: false,
+                })
+                .await
+                && content.contains("hello_ipc")
+            {
+                pane = content;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(pane.contains("hello_ipc"), "unexpected pane: {pane:?}");
+
+        // 3) SendKeys into the live PTY and confirm echoed text via ReadPane.
+        let Response::Ok { .. } = client
+            .send(&Request::SendKeys {
+                session_id: sess.id.clone(),
+                keys: vec!["from_send_keys".to_owned(), "Enter".to_owned()],
+            })
+            .await
+        else {
+            panic!("expected Ok on SendKeys");
+        };
+        let mut saw_keys = false;
+        let keys_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < keys_deadline {
+            if let Response::Pane { content, .. } = client
+                .send(&Request::ReadPane {
+                    session_id: sess.id.clone(),
+                    lines: 40,
+                    ansi: false,
+                })
+                .await
+                && content.contains("from_send_keys")
+            {
+                saw_keys = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(saw_keys, "expected SendKeys payload in ReadPane");
+
+        // 4) Attach to nonexistent session returns PTY_FRAME_ERROR cleanly.
+        {
+            let mut bad_stream = tokio::net::UnixStream::connect(&server.sock_path)
+                .await
+                .expect("connect bad attach");
+            let mut req_line = serde_json::to_vec(&Request::Attach {
+                session_id: "does-not-exist".to_owned(),
+                cols: 80,
+                rows: 24,
+                xpixel: 640,
+                ypixel: 384,
+            })
+            .unwrap();
+            req_line.push(b'\n');
+            bad_stream.write_all(&req_line).await.unwrap();
+            let mut rx_buf = Vec::new();
+            let mut tmp = [0u8; 1024];
+            let mut err_frame = None;
+            let err_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            while tokio::time::Instant::now() < err_deadline && err_frame.is_none() {
+                let n = tokio::time::timeout(Duration::from_millis(500), bad_stream.read(&mut tmp))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                if n == 0 {
+                    break;
+                }
+                rx_buf.extend_from_slice(&tmp[..n]);
+                drain_pty_frames(&mut rx_buf, |tag, payload| {
+                    if tag == PTY_FRAME_ERROR {
+                        err_frame = Some(String::from_utf8_lossy(payload).into_owned());
+                    }
+                    true
+                })
+                .unwrap();
+            }
+            assert!(
+                err_frame
+                    .as_deref()
+                    .is_some_and(|m| m.contains("session not found")),
+                "expected PTY_FRAME_ERROR, got {err_frame:?}"
+            );
+        }
+
+        // 5) Attach to live session: verify initial replay + resize + live output + clean detach.
+        {
+            let attach_stream = tokio::net::UnixStream::connect(&server.sock_path)
+                .await
+                .expect("connect live attach");
+            let (mut a_read, mut a_write) = attach_stream.into_split();
+            let mut req_line = serde_json::to_vec(&Request::Attach {
+                session_id: sess.id.clone(),
+                cols: 80,
+                rows: 24,
+                xpixel: 640,
+                ypixel: 384,
+            })
+            .unwrap();
+            req_line.push(b'\n');
+            a_write.write_all(&req_line).await.unwrap();
+
+            let mut frame_buf = Vec::new();
+            let mut collected = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let replay_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            while tokio::time::Instant::now() < replay_deadline {
+                let n = tokio::time::timeout(Duration::from_millis(500), a_read.read(&mut tmp))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(n > 0, "attach stream closed unexpectedly during replay");
+                frame_buf.extend_from_slice(&tmp[..n]);
+                drain_pty_frames(&mut frame_buf, |tag, payload| {
+                    assert_eq!(tag, PTY_FRAME_DATA);
+                    collected.extend_from_slice(payload);
+                    true
+                })
+                .unwrap();
+                let s = String::from_utf8_lossy(&collected);
+                if s.contains("hello_ipc") && s.contains("from_send_keys") {
+                    break;
+                }
+            }
+            let replay_text = String::from_utf8_lossy(&collected);
+            assert!(replay_text.contains("hello_ipc"));
+            assert!(replay_text.contains("from_send_keys"));
+            assert!(server.pty.has_clients(&sess.id));
+
+            // Send binary RESIZE + DATA frames and verify live echoed PTY output arrives.
+            let mut out_frames = Vec::new();
+            encode_pty_resize(&mut out_frames, 100, 30, 800, 480);
+            encode_pty_frame(&mut out_frames, PTY_FRAME_DATA, b"from_attach_live\n");
+            a_write.write_all(&out_frames).await.unwrap();
+
+            let live_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            while tokio::time::Instant::now() < live_deadline {
+                let n = tokio::time::timeout(Duration::from_millis(500), a_read.read(&mut tmp))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(n > 0, "attach stream closed unexpectedly during live read");
+                frame_buf.extend_from_slice(&tmp[..n]);
+                drain_pty_frames(&mut frame_buf, |tag, payload| {
+                    assert_eq!(tag, PTY_FRAME_DATA);
+                    collected.extend_from_slice(payload);
+                    true
+                })
+                .unwrap();
+                if String::from_utf8_lossy(&collected).contains("from_attach_live") {
+                    break;
+                }
+            }
+            assert!(String::from_utf8_lossy(&collected).contains("from_attach_live"));
+            // Dropping a_read / a_write detaches cleanly.
+        }
+
+        // Wait briefly for server attach task to observe EOF and detach client.
+        let detach_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < detach_deadline && server.pty.has_clients(&sess.id) {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(
+            !server.pty.has_clients(&sess.id),
+            "detached client must be removed from PtySession"
+        );
+
+        // 6) RestartSession respawns a fresh PTY cleanly.
+        let Response::Session(restarted) = client
+            .send(&Request::RestartSession {
+                session_id: sess.id.clone(),
+            })
+            .await
+        else {
+            panic!("expected Session on RestartSession");
+        };
+        assert_eq!(restarted.id, sess.id);
+        let mut restarted_pane = String::new();
+        let restart_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < restart_deadline {
+            if let Response::Pane { content, .. } = client
+                .send(&Request::ReadPane {
+                    session_id: sess.id.clone(),
+                    lines: 40,
+                    ansi: false,
+                })
+                .await
+                && content.contains("hello_ipc")
+            {
+                restarted_pane = content;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(restarted_pane.contains("hello_ipc"));
+        assert!(
+            !restarted_pane.contains("from_attach_live"),
+            "restarted session must have a fresh terminal buffer"
+        );
+
+        // 7) KillSession terminates the PTY and marks session Dead.
+        let Response::Ok { .. } = client
+            .send(&Request::KillSession {
+                session_id: sess.id.clone(),
+            })
+            .await
+        else {
+            panic!("expected Ok on KillSession");
+        };
+        assert!(!server.pty.is_live(&sess.id));
+        let Response::Status(st_after_kill) = client.send(&Request::Status).await else {
+            panic!("expected Status after KillSession");
+        };
+        assert_eq!(
+            st_after_kill.find_session(&sess.id).map(|s| s.status),
+            Some(SessionStatus::Dead)
+        );
+
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn ipc_get_diff_on_temporary_git_repo() {
+        let server = TestServer::start("git-diff");
+        let repo_dir = server.dir.path().join("repo");
+        std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+
+        let run_git = |args: &[&str]| {
+            let status = StdCommand::new("git")
+                .args(args)
+                .current_dir(&repo_dir)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .expect("run git");
+            assert!(status.success(), "git {args:?} failed");
+        };
+
+        run_git(&["init", "-q"]);
+        run_git(&["config", "user.email", "test@velterm.local"]);
+        run_git(&["config", "user.name", "velterm-test"]);
+        std::fs::write(repo_dir.join("hello.txt"), "line1\nline2\n").unwrap();
+        run_git(&["add", "hello.txt"]);
+        run_git(&["commit", "-q", "-m", "initial"]);
+
+        // Modify tracked file and add an untracked file.
+        std::fs::write(repo_dir.join("hello.txt"), "line1\nline2_modified\nline3\n").unwrap();
+        std::fs::write(repo_dir.join("extra.txt"), "brand new\n").unwrap();
+
+        let mut client = TestClient::connect(&server.sock_path).await;
+        let Response::Session(sess) = client
+            .send(&Request::CreateSession {
+                name: Some("diff-sess".to_owned()),
+                tool: Some("shell".to_owned()),
+                directory: Some(repo_dir.to_string_lossy().into_owned()),
+                group_id: None,
+                prompt: None,
+                saved_prompt: None,
+                worktree: false,
+            })
+            .await
+        else {
+            panic!("expected Session");
+        };
+
+        let Response::Diff(diff) = client
+            .send(&Request::GetDiff {
+                session_id: sess.id.clone(),
+            })
+            .await
+        else {
+            panic!("expected Diff response");
+        };
+        assert_eq!(diff.session_id, sess.id);
+        let hello_file = diff
+            .files
+            .iter()
+            .find(|f| f.path == "hello.txt")
+            .expect("expected modified hello.txt in diff");
+        assert!(hello_file.additions >= 2);
+        assert!(hello_file.deletions >= 1);
+        let extra_file = diff
+            .files
+            .iter()
+            .find(|f| f.path == "extra.txt")
+            .expect("expected untracked extra.txt in diff");
+        assert!(extra_file.additions >= 1);
+
+        server.shutdown().await;
+    }
+}

@@ -1,0 +1,9089 @@
+//! `veltermui` application state, layout, keyboard/mouse input, and 1-draw-call renderer.
+//!
+//! Features:
+//! - Resizable/toggleable project & session rail with drag-to-reorder & cross-group drop
+//! - Embedded live Vulkan terminal with drag-to-select, VT100 replies, box-drawing, Bold/Italic
+//! - Inline git diff review (`Ctrl+Shift+D`) with line-anchored comments -> agent review prompt (`Shift+C`)
+//! - Git worktree spawning (`n` toggle) and saved prompt templates (`~/.config/velterm/config.toml`)
+
+use crate::commands::{
+    CmdMode, ExAction, VELTERM_OPACITY_ZONES, build_suggestions, parse_ex_command, status_color,
+};
+use crate::icons::{AgIcon, draw_icon_centered};
+use crate::term::{EmbeddedTerm, cell_metrics};
+use std::time::{Duration, Instant};
+use vellum::clipboard::read_wayland_clipboard;
+use vellum::cmdbar::{CommandBar, CommandBarEvent, fuzzy_match};
+use vellum::input::{TextInputOutcome, TextInputState};
+use vellum::opacity::{OpacityAction, OpacityConfig, load_opacity, zone_tint};
+use vellum::prim::{DrawList, hit_rect, modulate_alpha, rgba};
+use vellum::style::{
+    ACCENT_BAR_W, BAR_H, FONT_BODY, FONT_META, FONT_MICRO, FONT_TITLE, R_MD, R_NONE, R_SM,
+    baseline_center,
+};
+use vellum::text::{FontFace, TextEngine};
+use vellum::theme::{Palette, ThemeKind, is_monochrome_palette, to_rgb3, to_u32, with_alpha};
+use vellum::wayland::{
+    BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, CursorShape, KEY_0, KEY_1, KEY_2, KEY_3, KEY_4, KEY_5, KEY_6,
+    KEY_7, KEY_8, KEY_9, KEY_A, KEY_B, KEY_BACKSPACE, KEY_C, KEY_D, KEY_DELETE, KEY_DOT, KEY_DOWN,
+    KEY_E, KEY_END, KEY_ENTER, KEY_ESC, KEY_G, KEY_H, KEY_HOME, KEY_I, KEY_J, KEY_K, KEY_KPENTER,
+    KEY_L, KEY_LEFT, KEY_LEFTBRACE, KEY_N, KEY_P, KEY_PAGEDOWN, KEY_PAGEUP, KEY_Q, KEY_R,
+    KEY_RIGHT, KEY_RIGHTBRACE, KEY_SEMICOLON, KEY_SLASH, KEY_SPACE, KEY_T, KEY_TAB, KEY_UP, KEY_V,
+    KEY_X, KEY_Y, Modifiers, WaylandEvent,
+};
+use vellum::widgets::{HitList, ScrollbarGeom, draw_throbber, mix_rgba};
+use velterm_core::model::{
+    DaemonStatus, DiffLineKind, ExternalSession, Group, ImportSessionItem, Session, SessionDiff,
+    SessionStatus, ToolInfo, format_age, home_dir_str, now_secs, shorten_home,
+};
+use velterm_core::protocol::{Request, Response};
+use velterm_core::tools::find_tool;
+
+const MIN_RAIL_W: f32 = 188.0;
+const MAX_RAIL_W: f32 = 420.0;
+const DEFAULT_RAIL_W: f32 = 258.0;
+const HEADER_H: f32 = 38.0;
+const GROUP_ROW_H: f32 = 28.0;
+const SESS_ROW_H: f32 = 44.0;
+const RAIL_TOP_PAD: f32 = 6.0;
+const OFFLINE_BANNER_H: f32 = 34.0;
+const MODAL_FOOTER_H: f32 = 48.0;
+const TOAST_INFO_MS: u64 = 2600;
+const TOAST_ERROR_MS: u64 = 4800;
+const AUTO_DETACH_Q_GUARD_MS: u64 = 1500;
+
+// Editorial typography & radius aliases backed by `vellum::style`.
+const TEXT_XS: f32 = FONT_MICRO;
+const TEXT_SM: f32 = FONT_META;
+const TEXT_MD: f32 = FONT_BODY;
+const TEXT_LG: f32 = FONT_TITLE;
+const R_CTRL: f32 = R_SM;
+const R_SURFACE: f32 = R_MD;
+
+#[inline]
+fn zone_tint_u32(color: [f32; 4], zone_alpha: f32) -> u32 {
+    to_u32(zone_tint(color, zone_alpha))
+}
+
+fn plural(count: usize, singular: &str, plural_word: &str) -> String {
+    if count == 1 {
+        format!("1 {singular}")
+    } else {
+        format!("{count} {plural_word}")
+    }
+}
+
+fn wrap_two_lines(
+    text: &mut TextEngine,
+    face: FontFace,
+    px: f32,
+    body: &str,
+    max_w: f32,
+) -> (String, Option<String>) {
+    if text.measure(face, px, body) <= max_w {
+        return (body.to_owned(), None);
+    }
+    let mut line1 = String::new();
+    let mut rest_start: Option<usize> = None;
+    for (idx, word) in body.split_whitespace().enumerate() {
+        let cand = if line1.is_empty() {
+            word.to_owned()
+        } else {
+            format!("{line1} {word}")
+        };
+        if !line1.is_empty() && text.measure(face, px, &cand) > max_w {
+            rest_start = Some(idx);
+            break;
+        }
+        line1 = cand;
+    }
+    let Some(start) = rest_start else {
+        return (line1, None);
+    };
+    let line2: Vec<&str> = body.split_whitespace().skip(start).collect();
+    if line2.is_empty() {
+        (line1, None)
+    } else {
+        (line1, Some(line2.join(" ")))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FocusMode {
+    Nav,
+    Term,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RailItem {
+    GroupHeader { group_idx: usize },
+    SessionRow { sess_idx: usize, indented: bool },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HitTarget {
+    RailDivider,
+    RailScrollbar,
+    ToggleRail,
+    RailNewSessionBtn,
+    RailEmptyNewSessionBtn,
+    WelcomeNewSessionBtn,
+    WelcomeNewShellBtn,
+    RailNewGroupBtn,
+    WelcomeNewGroupBtn,
+    RailImportBtn,
+    WelcomeImportBtn,
+    ThemeBtn,
+    HelpBtn,
+    OfflineRespawnBtn,
+    GroupRow(usize),
+    GroupAddBtn(usize),
+    SessionRow(usize),
+    TermArea,
+    ActionDiff,
+    ActionKillOrRevive,
+    NoticeRevive,
+    NoticeRestart,
+    NoticeDelete,
+    ModalBackdrop,
+    ModalBody,
+    ModalSubmit,
+    ModalCancel,
+    ModalCloseBtn,
+    ModalField(usize),
+    ModalTool(usize),
+    DiffFileRow(usize),
+    DiffLineRow(usize),
+    DiffCommentEdit(usize),
+    DiffCommentDelete(usize),
+    DiffCommentInput,
+    DiffConfirmDiscard,
+    DiffCancelDiscard,
+    DiffSendReview,
+    DiffRefresh,
+    ImportFilter(ImportToolFilter),
+    ImportSearchInput,
+    ImportRow(usize),
+    ImportSubmit(bool), // launch
+    ImportRefresh,
+    CmdBarOpen,
+    CmdBarRow(usize),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewComment {
+    pub file_path: String,
+    pub line_idx: usize,
+    pub line_num: u32,
+    pub body: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct DiffCommentCompose {
+    pub line_idx: usize,
+    pub editing_comment_idx: Option<usize>,
+    pub input: TextInputState,
+}
+
+#[derive(Debug, Clone)]
+pub struct DiffViewState {
+    pub session_id: String,
+    pub session_name: String,
+    pub loading: bool,
+    pub diff: Option<SessionDiff>,
+    pub file_idx: usize,
+    pub file_scroll: usize,
+    pub file_pane_rect: [f32; 4],
+    pub line_idx: usize,
+    pub scroll_lines: usize,
+    pub h_scroll: usize,
+    pub diff_visible_rows: usize,
+    pub comments: Vec<ReviewComment>,
+    pub composing: Option<DiffCommentCompose>,
+    pub confirm_discard: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImportToolFilter {
+    All,
+    Claude,
+    Agy,
+}
+
+impl ImportToolFilter {
+    fn next(self) -> Self {
+        match self {
+            Self::All => Self::Claude,
+            Self::Claude => Self::Agy,
+            Self::Agy => Self::All,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ImportViewState {
+    pub loading: bool,
+    pub items: Vec<ExternalSession>,
+    pub selected: Vec<String>, // external_ids checked for import
+    pub filter: ImportToolFilter,
+    pub query: TextInputState,
+    pub cursor: usize,
+    pub scroll: usize,
+    pub visible_rows: usize,
+}
+
+impl ImportViewState {
+    fn filtered_indices(&self) -> Vec<usize> {
+        let q = self.query.as_str().trim().to_ascii_lowercase();
+        self.items
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| {
+                let tool_ok = match self.filter {
+                    ImportToolFilter::All => true,
+                    ImportToolFilter::Claude => item.tool == "claude",
+                    ImportToolFilter::Agy => item.tool == "agy",
+                };
+                if !tool_ok {
+                    return false;
+                }
+                if q.is_empty() {
+                    return true;
+                }
+                item.title.to_ascii_lowercase().contains(&q)
+                    || item.directory.to_ascii_lowercase().contains(&q)
+                    || item.tool.to_ascii_lowercase().contains(&q)
+                    || item.external_id.to_ascii_lowercase().contains(&q)
+            })
+            .map(|(i, _)| i)
+            .collect()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfirmKind {
+    DeleteSession { session_id: String },
+    DeleteGroup { group_id: String },
+    RestartSession { session_id: String },
+    QuitDaemon,
+}
+
+#[derive(Debug, Clone)]
+pub enum Overlay {
+    None,
+    NewSession {
+        tool_idx: usize,
+        name: TextInputState,
+        directory: TextInputState,
+        dir_edited: bool,
+        group_idx: usize, // 0 = ungrouped, 1.. = groups[idx-1]
+        prompt: TextInputState,
+        worktree: bool,
+        saved_idx: usize, // 0 = none, 1.. = saved_prompts[idx-1]
+        field: usize,     // 0=tool, 1=name, 2=dir, 3=group, 4=worktree, 5=saved, 6=prompt
+        scroll_y: f32,
+    },
+    NewGroup {
+        name: TextInputState,
+        directory: TextInputState,
+        field: usize, // 0=name, 1=dir
+    },
+    Rename {
+        target_id: String,
+        is_group: bool,
+        input: TextInputState,
+    },
+    ConfirmAction {
+        title: String,
+        body: String,
+        submit_label: String,
+        destructive: bool,
+        kind: ConfirmKind,
+    },
+    DiffReview(Box<DiffViewState>),
+    ImportSessions(Box<ImportViewState>),
+    CommandBar {
+        mode: CmdMode,
+        prev_focus: FocusMode,
+    },
+    Help {
+        scroll_y: f32,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct RailDrag {
+    pub sess_id: String,
+    pub sess_name: String,
+    pub already_active: bool,
+    pub start_y: f32,
+    pub active: bool,
+    pub drop_rail_idx: usize,
+    pub drop_to_root: bool,
+}
+
+pub enum UiAction {
+    Rpc(Request),
+    RespawnDaemon,
+    SaveTheme(ThemeKind),
+    SaveOpacity(OpacityConfig),
+    AttachTerm {
+        session_id: String,
+    },
+    DetachTerm,
+    TermKey {
+        keycode: u32,
+        modifiers: Modifiers,
+        text: Option<char>,
+    },
+    TermPaste(String),
+    TermCopy,
+    TermMouseButton {
+        button_code: u8,
+        pressed: bool,
+        col: u16,
+        row: u16,
+        modifiers: Modifiers,
+    },
+    TermMouseMotion {
+        col: u16,
+        row: u16,
+        held_button: Option<u8>,
+        modifiers: Modifiers,
+    },
+    TermHoverUpdate {
+        cell: Option<(u16, u16)>,
+        ctrl: bool,
+    },
+    TermOpenHyperlink {
+        row: u16,
+        col: u16,
+    },
+    TermPointerLeave,
+    TermSelectStart {
+        row: u16,
+        col: u16,
+    },
+    TermSelectUpdate {
+        row: u16,
+        col: u16,
+    },
+    TermSelectFinish,
+    TermWheel {
+        dy: f32,
+        col: u16,
+        row: u16,
+        modifiers: Modifiers,
+    },
+    TermScroll(isize),
+}
+
+pub struct Toast {
+    pub tag: String,
+    pub detail: String,
+    pub is_error: bool,
+    pub created: Instant,
+}
+
+impl Toast {
+    fn duration_ms(&self) -> u64 {
+        if self.is_error {
+            TOAST_ERROR_MS
+        } else {
+            TOAST_INFO_MS
+        }
+    }
+
+    fn deadline(&self) -> Instant {
+        self.created + Duration::from_millis(self.duration_ms())
+    }
+
+    fn is_expired(&self, now: Instant) -> bool {
+        now >= self.deadline()
+    }
+}
+
+pub struct AppState {
+    pub theme: ThemeKind,
+    pub opacity: OpacityConfig,
+    pub window_focused: bool,
+    pub width: u32,
+    pub height: u32,
+    pub scale: f32,
+    pub dirty: bool,
+    pub title_dirty: bool,
+    pub quit: bool,
+    pub frame: u64,
+    pub last_cpu_us: u64,
+    pub last_prims: usize,
+
+    pub connected: bool,
+    pub status: DaemonStatus,
+    pub rail_items: Vec<RailItem>,
+    pub selected_idx: usize,
+    pub active_session_id: Option<String>,
+    pub pending_focus_session: Option<String>,
+    pub attached_session: Option<String>,
+    pub attach_error: Option<String>,
+    pub auto_detached_at: Option<Instant>,
+
+    pub focus: FocusMode,
+    pub show_rail: bool,
+    pub rail_width_logical: f32,
+    pub rail_scroll: f32,
+    pub rail_content_h: f32,
+    pub rail_viewport: [f32; 4],
+    pub rail_scrollbar: Option<ScrollbarGeom>,
+    pub dragging_rail_scrollbar: Option<f32>,
+    pub term_rect: [f32; 4],
+    pub term_font_px: f32,
+    pub cell_w: f32,
+    pub cell_h: f32,
+    any_visible_throbber: bool,
+
+    pub overlay: Overlay,
+    pub cmdbar: CommandBar,
+    cmd_active_mode: Option<CmdMode>,
+    cmd_history_ex: Vec<String>,
+    cmd_history_jump: Vec<String>,
+    cmd_history_prompt: Vec<String>,
+    pub toast: Option<Toast>,
+    pub anim_tick: u64,
+
+    pub mouse_x: f32,
+    pub mouse_y: f32,
+    pub modifiers: Modifiers,
+    pub hovered: Option<HitTarget>,
+    pub dragging_divider: bool,
+    pub divider_drag_start_x: f32,
+    pub divider_drag_start_w: f32,
+    pub rail_drag: Option<RailDrag>,
+    pub term_selecting: bool,
+    pub term_mouse_reporting: bool,
+    pub term_mouse_button: Option<u8>,
+    pub term_hover_hyperlink: bool,
+    pub hits: HitList<HitTarget>,
+
+    actions: Vec<UiAction>,
+}
+
+#[derive(Clone, Copy)]
+struct ZoneAlphas {
+    terminal: f32,
+    rail: f32,
+    header: f32,
+    bar: f32,
+    overlays: f32,
+    scrim: f32,
+    cell_bg: f32,
+}
+
+struct RenderCtx<'a> {
+    text: &'a mut TextEngine,
+    dl: &'a mut DrawList,
+    pal: &'a Palette,
+    s: f32,
+    alphas: ZoneAlphas,
+}
+
+#[derive(Clone, Copy)]
+enum ModalFieldValue<'a> {
+    Editable(&'a TextInputState),
+    Picker(&'a str),
+    Toggle { checked: bool, label: &'a str },
+}
+
+struct ModalInput<'a> {
+    label: &'a str,
+    value: ModalFieldValue<'a>,
+    placeholder: &'a str,
+    focused: bool,
+    field_idx: usize,
+}
+
+fn draw_row_scrollbar(
+    ctx: &mut RenderCtx<'_>,
+    track: [f32; 4],
+    total_rows: usize,
+    vis_rows: usize,
+    start_row: usize,
+    alpha: f32,
+) {
+    if total_rows <= vis_rows || vis_rows == 0 || track[3] <= 1.0 {
+        return;
+    }
+    let row_scale = track[3] / vis_rows as f32;
+    let content_h = total_rows as f32 * row_scale;
+    let scroll_y = start_row.min(total_rows) as f32 * row_scale;
+    if let Some(sb) = ScrollbarGeom::compute(
+        track[0],
+        track[1],
+        track[2],
+        track[3],
+        content_h,
+        scroll_y,
+        18.0 * ctx.s,
+    ) {
+        ctx.dl.rect(
+            sb.thumb[0],
+            sb.thumb[1],
+            sb.thumb[2],
+            sb.thumb[3],
+            track[2] * 0.5,
+            to_u32(with_alpha(ctx.pal.mut_fg, alpha)),
+        );
+    }
+}
+
+impl AppState {
+    pub fn new(
+        theme: ThemeKind,
+        width: u32,
+        height: u32,
+        scale: f32,
+        initial_session: Option<String>,
+    ) -> Self {
+        let mut st = Self {
+            theme,
+            opacity: load_opacity("velterm"),
+            window_focused: true,
+            width,
+            height,
+            scale: scale.max(0.5),
+            dirty: true,
+            title_dirty: true,
+            quit: false,
+            frame: 0,
+            last_cpu_us: 0,
+            last_prims: 0,
+            connected: false,
+            status: DaemonStatus::default(),
+            rail_items: Vec::new(),
+            selected_idx: 0,
+            active_session_id: None,
+            pending_focus_session: initial_session,
+            attached_session: None,
+            attach_error: None,
+            auto_detached_at: None,
+            focus: FocusMode::Nav,
+            show_rail: true,
+            rail_width_logical: DEFAULT_RAIL_W,
+            rail_scroll: 0.0,
+            rail_content_h: 0.0,
+            rail_viewport: [0.0; 4],
+            rail_scrollbar: None,
+            dragging_rail_scrollbar: None,
+            term_rect: [0.0; 4],
+            term_font_px: 13.0,
+            cell_w: 8.0,
+            cell_h: 17.0,
+            any_visible_throbber: false,
+            overlay: Overlay::None,
+            cmdbar: CommandBar::new(':', "CMD", "command…"),
+            cmd_active_mode: None,
+            cmd_history_ex: Vec::new(),
+            cmd_history_jump: Vec::new(),
+            cmd_history_prompt: Vec::new(),
+            toast: None,
+            anim_tick: 0,
+            mouse_x: -1.0,
+            mouse_y: -1.0,
+            modifiers: Modifiers::default(),
+            hovered: None,
+            dragging_divider: false,
+            divider_drag_start_x: 0.0,
+            divider_drag_start_w: DEFAULT_RAIL_W,
+            rail_drag: None,
+            term_selecting: false,
+            term_mouse_reporting: false,
+            term_mouse_button: None,
+            term_hover_hyperlink: false,
+            hits: HitList::new(),
+            actions: Vec::new(),
+        };
+        st.recompute_layout_metrics();
+        st
+    }
+
+    pub fn clear_rgba(&self, transparent: bool) -> [f32; 4] {
+        if transparent {
+            [0.0, 0.0, 0.0, 0.0]
+        } else {
+            let rgb = to_rgb3(self.theme.palette().bg);
+            [rgb[0], rgb[1], rgb[2], 1.0]
+        }
+    }
+
+    pub fn set_window_focused(&mut self, focused: bool) {
+        if self.window_focused != focused {
+            self.window_focused = focused;
+            if self.opacity.unfocused < 0.999 {
+                self.dirty = true;
+            }
+        }
+    }
+
+    pub fn set_connected(&mut self, connected: bool) {
+        if self.connected != connected {
+            self.connected = connected;
+            if !connected {
+                self.clear_modal_loading_flags();
+            }
+            self.recompute_layout_metrics();
+            self.dirty = true;
+        }
+    }
+
+    pub fn on_daemon_disconnected(&mut self, detail: impl Into<String>) {
+        self.set_connected(false);
+        self.clear_modal_loading_flags();
+        self.notify_error("ERR", detail);
+    }
+
+    fn clear_modal_loading_flags(&mut self) {
+        if let Overlay::DiffReview(dv) = &mut self.overlay {
+            dv.loading = false;
+        }
+        if let Overlay::ImportSessions(iv) = &mut self.overlay {
+            iv.loading = false;
+        }
+    }
+
+    pub fn take_actions(&mut self) -> Vec<UiAction> {
+        std::mem::take(&mut self.actions)
+    }
+
+    pub fn notify(&mut self, tag: impl Into<String>, detail: impl Into<String>) {
+        let tag = tag.into();
+        let is_error = matches!(
+            tag.to_ascii_uppercase().as_str(),
+            "ERR" | "DEAD" | "PTY" | "CMD" | "JUMP"
+        );
+        self.toast = Some(Toast {
+            tag,
+            detail: detail.into(),
+            is_error,
+            created: Instant::now(),
+        });
+        self.dirty = true;
+    }
+
+    pub fn notify_error(&mut self, tag: impl Into<String>, detail: impl Into<String>) {
+        self.toast = Some(Toast {
+            tag: tag.into(),
+            detail: detail.into(),
+            is_error: true,
+            created: Instant::now(),
+        });
+        self.dirty = true;
+    }
+
+    pub fn window_title(&self) -> String {
+        let c = self.status.counts();
+        if let Some(s) = self.active_session() {
+            if c.waiting > 0 {
+                format!("velterm · {} [{} WAIT]", s.name, c.waiting)
+            } else {
+                format!("velterm · {}", s.name)
+            }
+        } else {
+            "velterm".to_owned()
+        }
+    }
+
+    pub fn cursor_shape(&self) -> CursorShape {
+        if self.rail_drag.as_ref().is_some_and(|d| d.active) {
+            return CursorShape::Grabbing;
+        }
+        if self.dragging_divider || matches!(self.hovered, Some(HitTarget::RailDivider)) {
+            return CursorShape::EwResize;
+        }
+        if self.dragging_rail_scrollbar.is_some() {
+            return CursorShape::Pointer;
+        }
+        match self.hovered {
+            Some(HitTarget::TermArea) if self.term_hover_hyperlink => CursorShape::Pointer,
+            Some(
+                HitTarget::TermArea
+                | HitTarget::ImportSearchInput
+                | HitTarget::DiffCommentInput,
+            ) => CursorShape::Text,
+            Some(
+                HitTarget::RailScrollbar
+                | HitTarget::ToggleRail
+                | HitTarget::RailNewSessionBtn
+                | HitTarget::RailEmptyNewSessionBtn
+                | HitTarget::WelcomeNewSessionBtn
+                | HitTarget::WelcomeNewShellBtn
+                | HitTarget::RailNewGroupBtn
+                | HitTarget::WelcomeNewGroupBtn
+                | HitTarget::RailImportBtn
+                | HitTarget::WelcomeImportBtn
+                | HitTarget::ThemeBtn
+                | HitTarget::HelpBtn
+                | HitTarget::OfflineRespawnBtn
+                | HitTarget::GroupRow(_)
+                | HitTarget::GroupAddBtn(_)
+                | HitTarget::SessionRow(_)
+                | HitTarget::ActionDiff
+                | HitTarget::ActionKillOrRevive
+                | HitTarget::NoticeRevive
+                | HitTarget::NoticeRestart
+                | HitTarget::NoticeDelete
+                | HitTarget::ModalSubmit
+                | HitTarget::ModalCancel
+                | HitTarget::ModalCloseBtn
+                | HitTarget::ModalTool(_)
+                | HitTarget::DiffFileRow(_)
+                | HitTarget::DiffLineRow(_)
+                | HitTarget::DiffCommentEdit(_)
+                | HitTarget::DiffCommentDelete(_)
+                | HitTarget::DiffConfirmDiscard
+                | HitTarget::DiffCancelDiscard
+                | HitTarget::DiffSendReview
+                | HitTarget::DiffRefresh
+                | HitTarget::ImportFilter(_)
+                | HitTarget::ImportRow(_)
+                | HitTarget::ImportSubmit(_)
+                | HitTarget::ImportRefresh
+                | HitTarget::CmdBarOpen
+                | HitTarget::CmdBarRow(_),
+            ) => CursorShape::Pointer,
+            Some(HitTarget::ModalField(f)) => {
+                if matches!(self.overlay, Overlay::NewSession { .. }) && matches!(f, 3..=5) {
+                    CursorShape::Pointer
+                } else {
+                    CursorShape::Text
+                }
+            }
+            _ => CursorShape::Default,
+        }
+    }
+
+    pub fn has_active_throbber(&self) -> bool {
+        let modal_loading = matches!(
+            &self.overlay,
+            Overlay::DiffReview(dv) if dv.loading
+        ) || matches!(
+            &self.overlay,
+            Overlay::ImportSessions(iv) if iv.loading
+        );
+        (self.show_rail && self.any_visible_throbber) || modal_loading
+    }
+
+    pub fn toast_deadline(&self) -> Option<Instant> {
+        self.toast.as_ref().map(Toast::deadline)
+    }
+
+    pub fn tick_anim(&mut self, now: Instant, advance_throbber: bool) -> bool {
+        let mut changed = false;
+        if advance_throbber {
+            self.anim_tick = self.anim_tick.wrapping_add(1);
+            changed = true;
+        }
+        if let Some(t) = &self.toast
+            && t.is_expired(now)
+        {
+            self.toast = None;
+            changed = true;
+        }
+        changed
+    }
+
+    fn close_overlay(&mut self) {
+        self.overlay = Overlay::None;
+        self.hovered = None;
+        self.dirty = true;
+    }
+
+    pub fn recompute_layout_metrics(&mut self) {
+        let w = self.width as f32;
+        let h = self.height as f32;
+        let s = self.scale;
+        let rail_w = if self.show_rail {
+            (self.rail_width_logical * s).min(w * 0.48).round()
+        } else {
+            0.0
+        };
+        let main_x = rail_w;
+        let main_w = (w - rail_w).max(1.0);
+        let header_h = (HEADER_H * s).round();
+        let offline_h = if self.connected {
+            0.0
+        } else {
+            (OFFLINE_BANNER_H * s).round()
+        };
+        let dock_h = (BAR_H * s).round();
+        let content_h = (h - dock_h).max(header_h + offline_h + 40.0);
+        let pad_x = (10.0 * s).round();
+        let pad_y = (8.0 * s).round();
+        let pane_top = header_h + offline_h;
+        self.term_rect = [
+            main_x + pad_x,
+            pane_top + pad_y,
+            (main_w - pad_x * 2.0).max(40.0),
+            (content_h - pane_top - pad_y * 2.0).max(40.0),
+        ];
+        self.term_font_px = (13.0 * s).round().max(10.0);
+    }
+
+    pub fn active_session(&self) -> Option<&Session> {
+        let id = self.active_session_id.as_deref()?;
+        self.status.sessions.iter().find(|s| s.id == id)
+    }
+
+    pub fn selected_session(&self) -> Option<&Session> {
+        match self.rail_items.get(self.selected_idx)? {
+            RailItem::SessionRow { sess_idx, .. } => self.status.sessions.get(*sess_idx),
+            RailItem::GroupHeader { .. } => None,
+        }
+    }
+
+    pub fn selected_group(&self) -> Option<&Group> {
+        match self.rail_items.get(self.selected_idx)? {
+            RailItem::GroupHeader { group_idx } => self.status.groups.get(*group_idx),
+            RailItem::SessionRow { sess_idx, .. } => {
+                let s = self.status.sessions.get(*sess_idx)?;
+                self.status.groups.iter().find(|g| g.id == s.group_id)
+            }
+        }
+    }
+
+    fn installed_tool_indices(&self) -> Vec<usize> {
+        let mut out: Vec<usize> = self
+            .status
+            .tools
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.installed)
+            .map(|(i, _)| i)
+            .collect();
+        if out.is_empty() && !self.status.tools.is_empty() {
+            out.push(0);
+        }
+        out
+    }
+
+    fn rail_item_bounds(&self, target_idx: usize) -> (f32, f32) {
+        let s = self.scale;
+        let group_h = (GROUP_ROW_H * s).round();
+        let sess_h = (SESS_ROW_H * s).round();
+        let mut y = RAIL_TOP_PAD * s;
+        for (i, item) in self.rail_items.iter().enumerate() {
+            let h = match item {
+                RailItem::GroupHeader { .. } => group_h,
+                RailItem::SessionRow { .. } => sess_h,
+            };
+            if i == target_idx {
+                return (y, h);
+            }
+            y += h;
+        }
+        (y, sess_h)
+    }
+
+    fn rail_drop_index_for_y(&self, mouse_y: f32) -> usize {
+        let s = self.scale;
+        let group_h = (GROUP_ROW_H * s).round();
+        let sess_h = (SESS_ROW_H * s).round();
+        let rel_y = mouse_y - self.rail_viewport[1] + self.rail_scroll;
+        let mut y = RAIL_TOP_PAD * s;
+        for (i, item) in self.rail_items.iter().enumerate() {
+            let h = match item {
+                RailItem::GroupHeader { .. } => group_h,
+                RailItem::SessionRow { .. } => sess_h,
+            };
+            if rel_y < y + h * 0.5 {
+                return i;
+            }
+            y += h;
+        }
+        self.rail_items.len()
+    }
+
+    pub fn handle_response(&mut self, resp: Response) {
+        match resp {
+            Response::Status(st) => {
+                self.status = *st;
+                self.rebuild_rail();
+                self.sync_active_attachment(true);
+                self.title_dirty = true;
+                self.dirty = true;
+            }
+            Response::Session(sess) => {
+                let id = sess.id.clone();
+                let name = sess.name.clone();
+                let gid = sess.group_id.clone();
+                if let Some(existing) = self.status.sessions.iter_mut().find(|s| s.id == id) {
+                    *existing = *sess;
+                } else {
+                    self.status.sessions.push(*sess);
+                }
+                if !gid.is_empty()
+                    && let Some(g) = self.status.groups.iter_mut().find(|g| g.id == gid)
+                    && g.collapsed
+                {
+                    g.collapsed = false;
+                    self.actions
+                        .push(UiAction::Rpc(Request::ToggleGroup { group_id: gid }));
+                }
+                self.pending_focus_session = Some(id);
+                self.rebuild_rail();
+                self.sync_active_attachment(true);
+                self.notify("SESSION", name);
+                self.title_dirty = true;
+                self.dirty = true;
+            }
+            Response::Group(g) => {
+                self.notify("GROUP", g.name);
+                self.dirty = true;
+            }
+            Response::FocusSession { session_id } => {
+                self.pending_focus_session = Some(session_id);
+                self.rebuild_rail();
+                self.sync_active_attachment(true);
+                self.title_dirty = true;
+                self.dirty = true;
+            }
+            Response::Diff(diff) => {
+                if let Overlay::DiffReview(dv) = &mut self.overlay
+                    && dv.session_id == diff.session_id
+                {
+                    dv.loading = false;
+                    if diff.files.is_empty() {
+                        dv.file_idx = 0;
+                        dv.file_scroll = 0;
+                        dv.line_idx = 0;
+                        dv.scroll_lines = 0;
+                    } else {
+                        if dv.file_idx >= diff.files.len() {
+                            dv.file_idx = 0;
+                            dv.line_idx = 0;
+                            dv.scroll_lines = 0;
+                        }
+                        dv.file_scroll = dv.file_scroll.min(diff.files.len().saturating_sub(1));
+                        let line_count = diff.files[dv.file_idx].lines.len();
+                        dv.line_idx = dv.line_idx.min(line_count.saturating_sub(1));
+                        let vis_rows = dv.diff_visible_rows.max(1);
+                        dv.scroll_lines =
+                            dv.scroll_lines.min(line_count.saturating_sub(vis_rows));
+                    }
+                    dv.composing = None;
+                    dv.diff = Some(*diff);
+                    self.dirty = true;
+                }
+            }
+            Response::Ok { message } => {
+                if message != "acknowledged" && message != "noop" && message != "window shown" {
+                    self.notify("OK", message);
+                }
+            }
+            Response::Error { message } => {
+                if let Overlay::DiffReview(dv) = &mut self.overlay
+                    && dv.loading
+                {
+                    dv.loading = false;
+                }
+                if let Overlay::ImportSessions(iv) = &mut self.overlay
+                    && iv.loading
+                {
+                    iv.loading = false;
+                }
+                self.notify("ERR", message);
+            }
+            Response::ExternalSessions { sessions } => {
+                if let Overlay::ImportSessions(iv) = &mut self.overlay {
+                    iv.loading = false;
+                    iv.items = sessions;
+                    iv.cursor = 0;
+                    iv.scroll = 0;
+                    self.dirty = true;
+                }
+            }
+            Response::Imported { sessions, skipped } => {
+                if let Some(first) = sessions.first() {
+                    self.pending_focus_session = Some(first.id.clone());
+                }
+                let detail = if sessions.is_empty() {
+                    format!("0 imported ({skipped} skipped)")
+                } else if sessions.len() == 1 {
+                    format!("imported {}", sessions[0].name)
+                } else {
+                    format!("imported {} sessions", sessions.len())
+                };
+                self.notify("IMPORT", detail);
+                self.dirty = true;
+            }
+            Response::Pane { .. } | Response::WaitResult { .. } => {}
+        }
+    }
+
+    fn rebuild_rail(&mut self) {
+        let prev_identity: Option<(bool, String)> = match self.rail_items.get(self.selected_idx) {
+            Some(RailItem::GroupHeader { group_idx }) => self
+                .status
+                .groups
+                .get(*group_idx)
+                .map(|g| (true, g.id.clone())),
+            Some(RailItem::SessionRow { sess_idx, .. }) => self
+                .status
+                .sessions
+                .get(*sess_idx)
+                .map(|s| (false, s.id.clone())),
+            None => None,
+        };
+
+        self.rail_items.clear();
+
+        for (sess_idx, s) in self.status.sessions.iter().enumerate() {
+            if !s.archived && s.group_id.is_empty() {
+                self.rail_items.push(RailItem::SessionRow {
+                    sess_idx,
+                    indented: false,
+                });
+            }
+        }
+
+        for (group_idx, g) in self.status.groups.iter().enumerate() {
+            self.rail_items.push(RailItem::GroupHeader { group_idx });
+            if !g.collapsed {
+                for (sess_idx, s) in self.status.sessions.iter().enumerate() {
+                    if !s.archived && s.group_id == g.id {
+                        self.rail_items.push(RailItem::SessionRow {
+                            sess_idx,
+                            indented: true,
+                        });
+                    }
+                }
+            }
+        }
+
+        if let Some(target) = self.pending_focus_session.clone()
+            && let Some(sess_idx) = self
+                .status
+                .sessions
+                .iter()
+                .position(|s| !s.archived && (s.id == target || s.name == target))
+        {
+            let sid = self.status.sessions[sess_idx].id.clone();
+            let alive = self.status.sessions[sess_idx].status.is_alive();
+            self.active_session_id = Some(sid);
+            if let Some(ridx) = self.rail_items.iter().position(|it| {
+                matches!(it, RailItem::SessionRow { sess_idx: i, .. } if *i == sess_idx)
+            }) {
+                self.selected_idx = ridx;
+                self.ensure_selected_visible();
+            }
+            if alive && matches!(self.overlay, Overlay::None) {
+                self.focus = FocusMode::Term;
+            }
+            self.pending_focus_session = None;
+            return;
+        }
+
+        if let Some((is_group, id)) = prev_identity {
+            let found = self.rail_items.iter().position(|it| match (it, is_group) {
+                (RailItem::GroupHeader { group_idx }, true) => {
+                    self.status.groups.get(*group_idx).is_some_and(|g| g.id == id)
+                }
+                (RailItem::SessionRow { sess_idx, .. }, false) => {
+                    self.status.sessions.get(*sess_idx).is_some_and(|s| s.id == id)
+                }
+                _ => false,
+            });
+            if let Some(idx) = found {
+                self.selected_idx = idx;
+            } else {
+                self.selected_idx = self.selected_idx.min(self.rail_items.len().saturating_sub(1));
+            }
+        } else {
+            self.selected_idx = 0;
+        }
+
+        let active_exists = self
+            .active_session_id
+            .as_deref()
+            .is_some_and(|id| self.status.sessions.iter().any(|s| s.id == id && !s.archived));
+        if !active_exists {
+            self.active_session_id = self
+                .status
+                .sessions
+                .iter()
+                .find(|s| !s.archived)
+                .map(|s| s.id.clone());
+            if let Some(active_id) = self.active_session_id.as_deref()
+                && let Some(ridx) = self.rail_items.iter().position(|it| {
+                    matches!(
+                        it,
+                        RailItem::SessionRow { sess_idx, .. }
+                            if self.status.sessions.get(*sess_idx).is_some_and(|s| s.id == active_id)
+                    )
+                })
+            {
+                self.selected_idx = ridx;
+            }
+        }
+    }
+
+    fn select_session_by_idx(&mut self, sess_idx: usize) {
+        let Some(sid) = self.status.sessions.get(sess_idx).map(|s| s.id.clone()) else {
+            return;
+        };
+        self.active_session_id = Some(sid);
+        if let Some(ridx) = self.rail_items.iter().position(|it| {
+            matches!(it, RailItem::SessionRow { sess_idx: i, .. } if *i == sess_idx)
+        }) {
+            self.selected_idx = ridx;
+            self.ensure_selected_visible();
+        }
+        self.sync_active_attachment(false);
+        self.title_dirty = true;
+    }
+
+    fn sync_active_attachment(&mut self, unexpected: bool) {
+        let desired = self.active_session().and_then(|s| {
+            if s.status.is_alive() {
+                Some(s.id.clone())
+            } else {
+                None
+            }
+        });
+        if desired != self.attached_session {
+            self.attached_session = desired.clone();
+            self.attach_error = None;
+            match desired {
+                Some(session_id) => {
+                    self.auto_detached_at = None;
+                    self.actions.push(UiAction::AttachTerm { session_id });
+                }
+                None => {
+                    self.actions.push(UiAction::DetachTerm);
+                    if self.focus == FocusMode::Term {
+                        self.focus = FocusMode::Nav;
+                        self.auto_detached_at = unexpected.then(Instant::now);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn on_term_detached(&mut self, err: Option<String>) {
+        self.attached_session = None;
+        self.term_selecting = false;
+        self.term_mouse_button = None;
+        self.term_hover_hyperlink = false;
+        if let Some(msg) = err {
+            self.attach_error = Some(msg.clone());
+            self.notify_error("PTY", msg);
+        }
+        if self.focus == FocusMode::Term {
+            self.focus = FocusMode::Nav;
+            self.auto_detached_at = Some(Instant::now());
+        }
+        self.dirty = true;
+    }
+
+    pub fn is_text_input_active(&self) -> bool {
+        match &self.overlay {
+            Overlay::NewSession { .. }
+            | Overlay::NewGroup { .. }
+            | Overlay::Rename { .. }
+            | Overlay::ImportSessions(_)
+            | Overlay::CommandBar { .. } => true,
+            Overlay::DiffReview(dv) => dv.composing.is_some(),
+            _ => false,
+        }
+    }
+
+    /// Overlay-first key-repeat gate so `FocusMode::Term` never causes modal hotkeys
+    /// (`q`, `r`, `Tab`, `c`, `y`, `n`) to auto-repeat inside overlays.
+    pub fn is_key_repeatable(&self, keycode: u32, mods: Modifiers, text: Option<char>) -> bool {
+        let is_text_edit = matches!(
+            keycode,
+            KEY_BACKSPACE | KEY_DELETE | KEY_LEFT | KEY_RIGHT
+        ) || (!mods.ctrl && !mods.alt && text.is_some_and(|c| !c.is_control()));
+
+        match &self.overlay {
+            Overlay::None => match self.focus {
+                FocusMode::Term => true,
+                FocusMode::Nav => matches!(
+                    keycode,
+                    KEY_J | KEY_K | KEY_UP | KEY_DOWN | KEY_PAGEUP | KEY_PAGEDOWN
+                ),
+            },
+            Overlay::CommandBar { .. } => {
+                !matches!(keycode, KEY_ENTER | KEY_KPENTER | KEY_ESC | KEY_TAB)
+            }
+            Overlay::NewSession { field, .. } => {
+                if matches!(keycode, KEY_UP | KEY_DOWN) {
+                    true
+                } else if matches!(*field, 1 | 2 | 6) {
+                    is_text_edit
+                } else {
+                    false
+                }
+            }
+            Overlay::NewGroup { .. } | Overlay::Rename { .. } => {
+                matches!(keycode, KEY_UP | KEY_DOWN) || is_text_edit
+            }
+            Overlay::DiffReview(dv) => {
+                if dv.confirm_discard {
+                    false
+                } else if dv.composing.is_some() {
+                    is_text_edit
+                } else {
+                    matches!(
+                        keycode,
+                        KEY_J
+                            | KEY_K
+                            | KEY_H
+                            | KEY_L
+                            | KEY_UP
+                            | KEY_DOWN
+                            | KEY_LEFT
+                            | KEY_RIGHT
+                            | KEY_PAGEUP
+                            | KEY_PAGEDOWN
+                    )
+                }
+            }
+            Overlay::ImportSessions(_) => {
+                if mods.ctrl {
+                    false
+                } else {
+                    matches!(keycode, KEY_UP | KEY_DOWN | KEY_PAGEUP | KEY_PAGEDOWN) || is_text_edit
+                }
+            }
+            Overlay::Help { .. } => matches!(
+                keycode,
+                KEY_J | KEY_K | KEY_UP | KEY_DOWN | KEY_PAGEUP | KEY_PAGEDOWN
+            ),
+            Overlay::ConfirmAction { .. } => false,
+        }
+    }
+
+    fn refresh_hover(&mut self) {
+        self.hovered = self.hits.hit_at(self.mouse_x, self.mouse_y).cloned();
+    }
+
+    fn pointer_to_cell(&self, x: f32, y: f32) -> (u16, u16) {
+        let col = ((x - self.term_rect[0]) / self.cell_w.max(6.0)).max(0.0) as u16;
+        let row = ((y - self.term_rect[1]) / self.cell_h.max(10.0)).max(0.0) as u16;
+        (col, row)
+    }
+
+    pub fn handle_event(&mut self, ev: WaylandEvent) {
+        match ev {
+            WaylandEvent::Close => self.quit = true,
+            WaylandEvent::Resize {
+                width,
+                height,
+                scale,
+            } => {
+                self.width = width;
+                self.height = height;
+                self.scale = scale.max(0.5);
+                self.recompute_layout_metrics();
+                self.dirty = true;
+            }
+            WaylandEvent::Frame => {
+                self.dirty = true;
+            }
+            WaylandEvent::PointerMove { x, y } => {
+                self.mouse_x = x;
+                self.mouse_y = y;
+                if self.dragging_divider {
+                    let dx = (x - self.divider_drag_start_x) / self.scale;
+                    let max_for_win = ((self.width as f32 / self.scale) * 0.48).max(MIN_RAIL_W);
+                    self.rail_width_logical = (self.divider_drag_start_w + dx)
+                        .clamp(MIN_RAIL_W, MAX_RAIL_W.min(max_for_win));
+                    self.recompute_layout_metrics();
+                    self.dirty = true;
+                    return;
+                }
+                if let Some(grab) = self.dragging_rail_scrollbar {
+                    if let Some(sb) = self.rail_scrollbar {
+                        self.rail_scroll = sb.scroll_from_pointer(y, grab);
+                        self.dirty = true;
+                    }
+                    return;
+                }
+                if let Some(mut drag) = self.rail_drag.take() {
+                    if !drag.active && (y - drag.start_y).abs() >= 6.0 * self.scale {
+                        drag.active = true;
+                    }
+                    if drag.active {
+                        let root_zone_bottom = self.rail_viewport[1] + 28.0 * self.scale;
+                        drag.drop_to_root = y <= root_zone_bottom;
+                        drag.drop_rail_idx = self.rail_drop_index_for_y(y);
+                        self.dirty = true;
+                    }
+                    self.rail_drag = Some(drag);
+                    return;
+                }
+                if self.term_selecting {
+                    let (col, row) = self.pointer_to_cell(x, y);
+                    self.actions.push(UiAction::TermSelectUpdate { row, col });
+                    self.dirty = true;
+                    return;
+                }
+                if matches!(self.overlay, Overlay::None) {
+                    if hit_rect(self.term_rect, x, y) {
+                        let (col, row) = self.pointer_to_cell(x, y);
+                        if self.term_mouse_reporting {
+                            self.actions.push(UiAction::TermMouseMotion {
+                                col,
+                                row,
+                                held_button: self.term_mouse_button,
+                                modifiers: self.modifiers,
+                            });
+                        }
+                        if self.modifiers.ctrl || self.term_hover_hyperlink {
+                            self.actions.push(UiAction::TermHoverUpdate {
+                                cell: Some((row, col)),
+                                ctrl: self.modifiers.ctrl,
+                            });
+                        }
+                    } else {
+                        if self.term_mouse_reporting && self.term_mouse_button.is_some() {
+                            let cx = x.clamp(self.term_rect[0], self.term_rect[0] + self.term_rect[2]);
+                            let cy = y.clamp(self.term_rect[1], self.term_rect[1] + self.term_rect[3]);
+                            let (col, row) = self.pointer_to_cell(cx, cy);
+                            self.actions.push(UiAction::TermMouseMotion {
+                                col,
+                                row,
+                                held_button: self.term_mouse_button,
+                                modifiers: self.modifiers,
+                            });
+                        }
+                        if self.term_hover_hyperlink {
+                            self.actions.push(UiAction::TermHoverUpdate {
+                                cell: None,
+                                ctrl: false,
+                            });
+                        }
+                    }
+                } else if self.term_hover_hyperlink {
+                    self.actions.push(UiAction::TermHoverUpdate {
+                        cell: None,
+                        ctrl: false,
+                    });
+                }
+                let next_hover = self.hits.hit_at(x, y).cloned();
+                if next_hover != self.hovered {
+                    self.hovered = next_hover;
+                    self.dirty = true;
+                }
+            }
+            WaylandEvent::PointerLeave => {
+                if let Some(btn) = self.term_mouse_button.take() {
+                    let clamped_x = self
+                        .mouse_x
+                        .clamp(self.term_rect[0], self.term_rect[0] + self.term_rect[2]);
+                    let clamped_y = self
+                        .mouse_y
+                        .clamp(self.term_rect[1], self.term_rect[1] + self.term_rect[3]);
+                    let (col, row) = self.pointer_to_cell(clamped_x, clamped_y);
+                    self.actions.push(UiAction::TermMouseButton {
+                        button_code: btn,
+                        pressed: false,
+                        col,
+                        row,
+                        modifiers: self.modifiers,
+                    });
+                }
+                self.actions.push(UiAction::TermPointerLeave);
+                self.mouse_x = -1.0;
+                self.mouse_y = -1.0;
+                self.dragging_divider = false;
+                self.dragging_rail_scrollbar = None;
+                self.rail_drag = None;
+                if self.term_selecting {
+                    self.term_selecting = false;
+                    self.actions.push(UiAction::TermSelectFinish);
+                }
+                if self.hovered.is_some() {
+                    self.hovered = None;
+                    self.dirty = true;
+                }
+            }
+            WaylandEvent::PointerButton {
+                button,
+                pressed,
+                x,
+                y,
+            } => {
+                self.mouse_x = x;
+                self.mouse_y = y;
+                match button {
+                    BTN_LEFT => {
+                        if !pressed {
+                            if self.dragging_divider {
+                                self.dragging_divider = false;
+                                self.dirty = true;
+                            }
+                            if self.dragging_rail_scrollbar.take().is_some() {
+                                self.dirty = true;
+                            }
+                            if let Some(drag) = self.rail_drag.take() {
+                                if drag.active {
+                                    self.commit_rail_drop(&drag);
+                                } else if drag.already_active {
+                                    // Deferred from mouse-down so dragging an active dead session
+                                    // never accidentally revives it.
+                                    let alive = self
+                                        .status
+                                        .sessions
+                                        .iter()
+                                        .find(|s| s.id == drag.sess_id)
+                                        .is_some_and(|s| s.status.is_alive());
+                                    if alive {
+                                        self.focus = FocusMode::Term;
+                                    } else {
+                                        self.actions.push(UiAction::Rpc(Request::ReviveSession {
+                                            session_id: drag.sess_id,
+                                        }));
+                                    }
+                                }
+                                self.dirty = true;
+                                return;
+                            }
+                            if self.term_selecting {
+                                self.term_selecting = false;
+                                self.actions.push(UiAction::TermSelectFinish);
+                                self.dirty = true;
+                            }
+                            if self.term_mouse_button == Some(0) {
+                                self.term_mouse_button = None;
+                                let (col, row) = self.pointer_to_cell(x, y);
+                                self.actions.push(UiAction::TermMouseButton {
+                                    button_code: 0,
+                                    pressed: false,
+                                    col,
+                                    row,
+                                    modifiers: self.modifiers,
+                                });
+                                self.dirty = true;
+                            }
+                            return;
+                        }
+                        self.handle_left_click(x, y);
+                    }
+                    BTN_MIDDLE if pressed => {
+                        if matches!(self.overlay, Overlay::None)
+                            && hit_rect(self.term_rect, x, y)
+                            && let Some(clip) = read_wayland_clipboard()
+                        {
+                            self.actions.push(UiAction::TermPaste(clip));
+                            self.dirty = true;
+                        }
+                    }
+                    BTN_RIGHT
+                        if matches!(self.overlay, Overlay::None)
+                            && self.focus == FocusMode::Term
+                            && hit_rect(self.term_rect, x, y) =>
+                    {
+                        let (col, row) = self.pointer_to_cell(x, y);
+                        if pressed {
+                            if self.term_mouse_reporting {
+                                self.term_mouse_button = Some(2);
+                            }
+                        } else if self.term_mouse_button == Some(2) {
+                            self.term_mouse_button = None;
+                        }
+                        self.actions.push(UiAction::TermMouseButton {
+                            button_code: 2,
+                            pressed,
+                            col,
+                            row,
+                            modifiers: self.modifiers,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            WaylandEvent::PointerScroll { dy, .. } => {
+                if let Overlay::DiffReview(dv) = &mut self.overlay {
+                    let step = if dy > 0.0 { 3isize } else { -3isize };
+                    if hit_rect(dv.file_pane_rect, self.mouse_x, self.mouse_y) {
+                        let file_count = dv.diff.as_ref().map_or(0, |d| d.files.len());
+                        let frow_h = (30.0 * self.scale).round().max(1.0);
+                        let vis_files = ((dv.file_pane_rect[3] / frow_h).floor() as usize).max(1);
+                        let max_f = file_count.saturating_sub(vis_files);
+                        dv.file_scroll = (dv.file_scroll as isize + if dy > 0.0 { 2 } else { -2 })
+                            .clamp(0, max_f as isize) as usize;
+                    } else {
+                        let total_lines = dv
+                            .diff
+                            .as_ref()
+                            .and_then(|d| d.files.get(dv.file_idx))
+                            .map_or(0, |f| f.lines.len());
+                        let vis = dv.diff_visible_rows.max(1);
+                        let max_s = total_lines.saturating_sub(vis.min(total_lines));
+                        dv.scroll_lines =
+                            (dv.scroll_lines as isize + step).clamp(0, max_s as isize) as usize;
+                    }
+                    self.dirty = true;
+                    return;
+                }
+                if let Overlay::ImportSessions(iv) = &mut self.overlay {
+                    let step = if dy > 0.0 { 2isize } else { -2isize };
+                    let total = iv.filtered_indices().len();
+                    let vis = iv.visible_rows.max(1);
+                    let max_s = total.saturating_sub(vis);
+                    iv.scroll = (iv.scroll as isize + step).clamp(0, max_s as isize) as usize;
+                    self.dirty = true;
+                    return;
+                }
+                if let Overlay::Help { scroll_y } = &mut self.overlay {
+                    *scroll_y = (*scroll_y + dy * 2.5 * self.scale).max(0.0);
+                    self.dirty = true;
+                    return;
+                }
+                if let Overlay::NewSession { scroll_y, .. } = &mut self.overlay {
+                    *scroll_y = (*scroll_y + dy * 2.5 * self.scale).max(0.0);
+                    self.dirty = true;
+                    return;
+                }
+                if matches!(self.overlay, Overlay::CommandBar { .. }) {
+                    let step = if dy > 0.0 { 2isize } else { -2isize };
+                    self.cmdbar.scroll_suggestions(step);
+                    self.dirty = true;
+                    return;
+                }
+                if !matches!(self.overlay, Overlay::None) {
+                    return;
+                }
+                if self.show_rail && hit_rect(self.rail_viewport, self.mouse_x, self.mouse_y) {
+                    let max_s = (self.rail_content_h - self.rail_viewport[3]).max(0.0);
+                    self.rail_scroll = (self.rail_scroll + dy * 2.5 * self.scale).clamp(0.0, max_s);
+                    self.refresh_hover();
+                    self.dirty = true;
+                } else if hit_rect(self.term_rect, self.mouse_x, self.mouse_y) {
+                    let (col, row) = self.pointer_to_cell(self.mouse_x, self.mouse_y);
+                    self.actions.push(UiAction::TermWheel {
+                        dy,
+                        col,
+                        row,
+                        modifiers: self.modifiers,
+                    });
+                    self.dirty = true;
+                }
+            }
+            WaylandEvent::Key {
+                keycode,
+                pressed,
+                modifiers,
+                text,
+            } => {
+                let prev_ctrl = self.modifiers.ctrl;
+                self.modifiers = modifiers;
+                if prev_ctrl != modifiers.ctrl && matches!(self.overlay, Overlay::None) {
+                    if modifiers.ctrl && hit_rect(self.term_rect, self.mouse_x, self.mouse_y) {
+                        let (col, row) = self.pointer_to_cell(self.mouse_x, self.mouse_y);
+                        self.actions.push(UiAction::TermHoverUpdate {
+                            cell: Some((row, col)),
+                            ctrl: true,
+                        });
+                    } else if self.term_hover_hyperlink {
+                        self.actions.push(UiAction::TermHoverUpdate {
+                            cell: None,
+                            ctrl: false,
+                        });
+                    }
+                }
+                if !pressed {
+                    return;
+                }
+                self.handle_key(keycode, modifiers, text);
+            }
+            WaylandEvent::KeyboardLeave => {
+                self.modifiers = Modifiers::default();
+                if self.term_hover_hyperlink {
+                    self.actions.push(UiAction::TermHoverUpdate {
+                        cell: None,
+                        ctrl: false,
+                    });
+                }
+            }
+        }
+    }
+
+    fn commit_rail_drop(&mut self, drag: &RailDrag) {
+        if drag.drop_to_root {
+            let first_root = self
+                .status
+                .sessions
+                .iter()
+                .find(|s| !s.archived && s.group_id.is_empty() && s.id != drag.sess_id)
+                .map(|s| s.id.clone());
+            self.actions.push(UiAction::Rpc(Request::ReorderSession {
+                session_id: drag.sess_id.clone(),
+                target_group_id: String::new(),
+                before_session_id: first_root,
+            }));
+            return;
+        }
+        let drop_idx = drag.drop_rail_idx.min(self.rail_items.len());
+        let (target_group_id, before_session_id) = if drop_idx < self.rail_items.len() {
+            match self.rail_items[drop_idx] {
+                RailItem::GroupHeader { group_idx } => {
+                    let gid = self
+                        .status
+                        .groups
+                        .get(group_idx)
+                        .map(|g| g.id.clone())
+                        .unwrap_or_default();
+                    // Dropping onto a group header places at top of that group.
+                    let first_in_group = self
+                        .status
+                        .sessions
+                        .iter()
+                        .find(|s| !s.archived && s.group_id == gid && s.id != drag.sess_id)
+                        .map(|s| s.id.clone());
+                    (gid, first_in_group)
+                }
+                RailItem::SessionRow { sess_idx, .. } => {
+                    let target_s = self.status.sessions.get(sess_idx);
+                    let gid = target_s.map(|s| s.group_id.clone()).unwrap_or_default();
+                    let bid = target_s
+                        .filter(|s| s.id != drag.sess_id)
+                        .map(|s| s.id.clone());
+                    (gid, bid)
+                }
+            }
+        } else {
+            // Dropped past the end of the rail: join last item's group (or root).
+            let gid = match self.rail_items.last().copied() {
+                Some(RailItem::GroupHeader { group_idx }) => self
+                    .status
+                    .groups
+                    .get(group_idx)
+                    .map(|g| g.id.clone())
+                    .unwrap_or_default(),
+                Some(RailItem::SessionRow { sess_idx, .. }) => self
+                    .status
+                    .sessions
+                    .get(sess_idx)
+                    .map(|s| s.group_id.clone())
+                    .unwrap_or_default(),
+                None => String::new(),
+            };
+            (gid, None)
+        };
+
+        self.actions.push(UiAction::Rpc(Request::ReorderSession {
+            session_id: drag.sess_id.clone(),
+            target_group_id,
+            before_session_id,
+        }));
+    }
+
+    fn handle_left_click(&mut self, x: f32, y: f32) {
+        let Some(hit) = self.hits.hit_at(x, y).cloned() else {
+            return;
+        };
+        match hit {
+            HitTarget::ModalBody
+            | HitTarget::ImportSearchInput
+            | HitTarget::DiffCommentInput => {}
+            HitTarget::RailDivider => {
+                self.dragging_divider = true;
+                self.divider_drag_start_x = x;
+                self.divider_drag_start_w = self.rail_width_logical;
+            }
+            HitTarget::RailScrollbar => {
+                if let Some(sb) = self.rail_scrollbar {
+                    let grab = if y >= sb.thumb[1] && y <= sb.thumb[1] + sb.thumb[3] {
+                        y - sb.thumb[1]
+                    } else {
+                        let g = sb.thumb[3] * 0.5;
+                        self.rail_scroll = sb.scroll_from_pointer(y, g);
+                        g
+                    };
+                    self.dragging_rail_scrollbar = Some(grab);
+                    self.dirty = true;
+                }
+            }
+            HitTarget::ToggleRail => {
+                self.show_rail = !self.show_rail;
+                self.recompute_layout_metrics();
+                self.dirty = true;
+            }
+            HitTarget::RailNewSessionBtn
+            | HitTarget::RailEmptyNewSessionBtn
+            | HitTarget::WelcomeNewSessionBtn => self.open_new_session_modal(None),
+            HitTarget::WelcomeNewShellBtn => self.spawn_quick_shell(),
+            HitTarget::RailNewGroupBtn | HitTarget::WelcomeNewGroupBtn => {
+                self.open_new_group_modal();
+            }
+            HitTarget::RailImportBtn | HitTarget::WelcomeImportBtn => self.open_import_modal(),
+            HitTarget::ThemeBtn => self.cycle_theme(),
+            HitTarget::HelpBtn => {
+                self.overlay = if matches!(self.overlay, Overlay::Help { .. }) {
+                    Overlay::None
+                } else {
+                    Overlay::Help { scroll_y: 0.0 }
+                };
+                self.hovered = None;
+                self.dirty = true;
+            }
+            HitTarget::OfflineRespawnBtn => {
+                self.actions.push(UiAction::RespawnDaemon);
+                self.notify("DAEMON", "reconnecting / respawning veltermd…");
+            }
+            HitTarget::GroupRow(group_idx) => {
+                self.focus = FocusMode::Nav;
+                if let Some(gid) = self.status.groups.get(group_idx).map(|g| g.id.clone()) {
+                    if let Some(idx) = self.rail_items.iter().position(|it| {
+                        matches!(it, RailItem::GroupHeader { group_idx: i } if *i == group_idx)
+                    }) {
+                        self.selected_idx = idx;
+                    }
+                    self.actions
+                        .push(UiAction::Rpc(Request::ToggleGroup { group_id: gid }));
+                    self.dirty = true;
+                }
+            }
+            HitTarget::GroupAddBtn(group_idx) => {
+                let gid = self.status.groups.get(group_idx).map(|g| g.id.clone());
+                self.open_new_session_modal(gid);
+            }
+            HitTarget::SessionRow(sess_idx) => {
+                let Some((sid, sname)) = self
+                    .status
+                    .sessions
+                    .get(sess_idx)
+                    .map(|s| (s.id.clone(), s.name.clone()))
+                else {
+                    return;
+                };
+                let already_active = self.active_session_id.as_deref() == Some(sid.as_str());
+                // Arm drag-to-reorder (activates once moved >= 6px).
+                // Defer FocusMode::Term / ReviveSession on an already-active row to mouse-up
+                // when !drag.active so dragging a dead active row never accidentally revives it.
+                self.rail_drag = Some(RailDrag {
+                    sess_id: sid.clone(),
+                    sess_name: sname,
+                    already_active,
+                    start_y: y,
+                    active: false,
+                    drop_rail_idx: self.selected_idx,
+                    drop_to_root: false,
+                });
+
+                self.select_session_by_idx(sess_idx);
+                self.acknowledge_if_finished(&sid);
+                if !already_active {
+                    self.focus = FocusMode::Nav;
+                }
+                self.dirty = true;
+            }
+            HitTarget::TermArea => {
+                if let Some((sid, alive)) = self
+                    .active_session()
+                    .map(|s| (s.id.clone(), s.status.is_alive()))
+                    && alive
+                {
+                    let was_focused = self.focus == FocusMode::Term;
+                    self.focus = FocusMode::Term;
+                    self.acknowledge_if_finished(&sid);
+                    if hit_rect(self.term_rect, x, y) {
+                        let (col, row) = self.pointer_to_cell(x, y);
+                        // Ctrl+Click opens OSC 8 hyperlinks (bypassing selection and mouse reporting).
+                        // Shift+drag always forces local text selection, even inside mouse-reporting TUIs.
+                        // Otherwise, when guest mouse reporting is active, forward clicks without starting
+                        // a local selection so button release is never swallowed.
+                        if self.modifiers.ctrl && !self.modifiers.shift && !self.modifiers.alt {
+                            self.actions.push(UiAction::TermOpenHyperlink { row, col });
+                        } else if self.modifiers.shift {
+                            self.term_selecting = true;
+                            self.actions.push(UiAction::TermSelectStart { row, col });
+                        } else if self.term_mouse_reporting {
+                            if was_focused {
+                                self.term_mouse_button = Some(0);
+                                self.actions.push(UiAction::TermMouseButton {
+                                    button_code: 0,
+                                    pressed: true,
+                                    col,
+                                    row,
+                                    modifiers: self.modifiers,
+                                });
+                            }
+                        } else {
+                            self.term_selecting = true;
+                            self.actions.push(UiAction::TermSelectStart { row, col });
+                        }
+                    }
+                    self.dirty = true;
+                }
+            }
+            HitTarget::ActionDiff => self.open_diff_review(),
+            HitTarget::NoticeRevive => {
+                if let Some(sid) = self
+                    .active_session()
+                    .filter(|s| !s.status.is_alive())
+                    .map(|s| s.id.clone())
+                {
+                    self.actions
+                        .push(UiAction::Rpc(Request::ReviveSession { session_id: sid }));
+                }
+            }
+            HitTarget::ActionKillOrRevive => {
+                if let Some((sid, alive)) = self
+                    .active_session()
+                    .map(|s| (s.id.clone(), s.status.is_alive()))
+                {
+                    if alive {
+                        self.actions
+                            .push(UiAction::Rpc(Request::KillSession { session_id: sid }));
+                    } else {
+                        self.actions
+                            .push(UiAction::Rpc(Request::ReviveSession { session_id: sid }));
+                    }
+                }
+            }
+            HitTarget::NoticeRestart => {
+                if let Some(s) = self.active_session().cloned() {
+                    self.request_restart_session(&s);
+                }
+            }
+            HitTarget::NoticeDelete => {
+                if let Some((sid, sname)) = self
+                    .active_session()
+                    .map(|s| (s.id.clone(), s.name.clone()))
+                {
+                    self.open_confirm_delete_session(sid, sname);
+                }
+            }
+            HitTarget::ModalBackdrop | HitTarget::ModalCancel | HitTarget::ModalCloseBtn => {
+                if let Overlay::DiffReview(dv) = &mut self.overlay
+                    && !dv.comments.is_empty()
+                    && !dv.confirm_discard
+                {
+                    dv.confirm_discard = true;
+                    self.dirty = true;
+                    return;
+                }
+                if let Overlay::CommandBar { prev_focus, .. } = self.overlay {
+                    self.save_cmdbar_history();
+                    self.focus = prev_focus;
+                }
+                self.close_overlay();
+            }
+            HitTarget::ModalSubmit => self.submit_overlay(),
+            HitTarget::ModalField(f) => {
+                let group_count = self.status.groups.len() + 1;
+                let saved_count = self.status.saved_prompts.len() + 1;
+                let default_dir_for_group = |gidx: usize| -> Option<String> {
+                    if gidx > 0
+                        && let Some(g) = self.status.groups.get(gidx - 1)
+                        && !g.directory.is_empty()
+                    {
+                        Some(shorten_home(&g.directory))
+                    } else {
+                        None
+                    }
+                };
+                match &mut self.overlay {
+                    Overlay::NewSession {
+                        field,
+                        group_idx,
+                        directory,
+                        dir_edited,
+                        worktree,
+                        saved_idx,
+                        ..
+                    } => {
+                        *field = f;
+                        if f == 3 {
+                            *group_idx = (*group_idx + 1) % group_count;
+                            if !*dir_edited
+                                && let Some(gdir) = default_dir_for_group(*group_idx)
+                            {
+                                directory.set(gdir);
+                            }
+                        } else if f == 4 {
+                            *worktree = !*worktree;
+                        } else if f == 5 {
+                            *saved_idx = (*saved_idx + 1) % saved_count;
+                        }
+                    }
+                    Overlay::NewGroup { field, .. } => *field = f,
+                    _ => {}
+                }
+                self.dirty = true;
+            }
+            HitTarget::ModalTool(idx) => {
+                if let Overlay::NewSession { tool_idx, .. } = &mut self.overlay {
+                    *tool_idx = idx;
+                    self.dirty = true;
+                }
+            }
+            HitTarget::DiffFileRow(fidx) => {
+                if let Overlay::DiffReview(dv) = &mut self.overlay {
+                    dv.file_idx = fidx;
+                    dv.line_idx = 0;
+                    dv.scroll_lines = 0;
+                    dv.h_scroll = 0;
+                    dv.composing = None;
+                    self.dirty = true;
+                }
+            }
+            HitTarget::DiffLineRow(lidx) => {
+                if let Overlay::DiffReview(dv) = &mut self.overlay {
+                    dv.line_idx = lidx;
+                    let is_hunk = dv
+                        .diff
+                        .as_ref()
+                        .and_then(|d| d.files.get(dv.file_idx))
+                        .and_then(|f| f.lines.get(lidx))
+                        .is_some_and(|l| l.kind == DiffLineKind::Hunk);
+                    if !is_hunk {
+                        dv.composing = Some(DiffCommentCompose {
+                            line_idx: lidx,
+                            editing_comment_idx: None,
+                            input: TextInputState::default(),
+                        });
+                    }
+                    self.dirty = true;
+                }
+            }
+            HitTarget::DiffCommentEdit(ci) => {
+                if let Overlay::DiffReview(dv) = &mut self.overlay
+                    && let Some(c) = dv.comments.get(ci).cloned()
+                {
+                    dv.line_idx = c.line_idx;
+                    dv.composing = Some(DiffCommentCompose {
+                        line_idx: c.line_idx,
+                        editing_comment_idx: Some(ci),
+                        input: TextInputState::new(c.body),
+                    });
+                    self.dirty = true;
+                }
+            }
+            HitTarget::DiffCommentDelete(ci) => {
+                if let Overlay::DiffReview(dv) = &mut self.overlay
+                    && ci < dv.comments.len()
+                {
+                    dv.comments.remove(ci);
+                    if let Some(comp) = dv.composing.as_mut()
+                        && let Some(edit_idx) = comp.editing_comment_idx
+                    {
+                        if edit_idx == ci {
+                            dv.composing = None;
+                        } else if edit_idx > ci {
+                            comp.editing_comment_idx = Some(edit_idx - 1);
+                        }
+                    }
+                    self.dirty = true;
+                }
+            }
+            HitTarget::DiffConfirmDiscard => self.close_overlay(),
+            HitTarget::DiffCancelDiscard => {
+                if let Overlay::DiffReview(dv) = &mut self.overlay {
+                    dv.confirm_discard = false;
+                    self.dirty = true;
+                }
+            }
+            HitTarget::DiffRefresh => {
+                if let Overlay::DiffReview(dv) = &mut self.overlay {
+                    dv.loading = true;
+                    let sid = dv.session_id.clone();
+                    self.actions
+                        .push(UiAction::Rpc(Request::GetDiff { session_id: sid }));
+                    self.dirty = true;
+                }
+            }
+            HitTarget::DiffSendReview => self.send_diff_review_comments(),
+            HitTarget::ImportFilter(f) => {
+                if let Overlay::ImportSessions(iv) = &mut self.overlay {
+                    iv.filter = f;
+                    iv.cursor = 0;
+                    iv.scroll = 0;
+                    self.dirty = true;
+                }
+            }
+            HitTarget::ImportRow(item_idx) => {
+                if let Overlay::ImportSessions(iv) = &mut self.overlay {
+                    let filtered = iv.filtered_indices();
+                    if let Some(pos) = filtered.iter().position(|&i| i == item_idx) {
+                        iv.cursor = pos;
+                    }
+                    if let Some(item) = iv.items.get(item_idx)
+                        && !item.already_imported
+                    {
+                        if let Some(p) = iv.selected.iter().position(|id| id == &item.external_id) {
+                            iv.selected.remove(p);
+                        } else {
+                            iv.selected.push(item.external_id.clone());
+                        }
+                    }
+                    self.dirty = true;
+                }
+            }
+            HitTarget::ImportSubmit(launch) => self.submit_import_modal(launch),
+            HitTarget::ImportRefresh => {
+                if let Overlay::ImportSessions(iv) = &mut self.overlay {
+                    iv.loading = true;
+                    self.actions.push(UiAction::Rpc(Request::DiscoverExternal {
+                        tool: None,
+                        limit: 60,
+                        exclude_imported: false,
+                    }));
+                    self.dirty = true;
+                }
+            }
+            HitTarget::CmdBarOpen => {
+                if !matches!(self.overlay, Overlay::CommandBar { .. }) {
+                    self.open_command_bar(CmdMode::Ex, "");
+                }
+            }
+            HitTarget::CmdBarRow(idx) => {
+                if let Overlay::CommandBar { mode, prev_focus } = self.overlay {
+                    if let Some(cmd) = self.cmdbar.select_and_submit(idx) {
+                        self.save_cmdbar_history();
+                        self.close_overlay();
+                        self.focus = prev_focus;
+                        self.execute_command_bar(mode, &cmd);
+                    }
+                    self.dirty = true;
+                }
+            }
+        }
+    }
+
+    pub fn handle_key(&mut self, keycode: u32, mods: Modifiers, text: Option<char>) {
+        // 1. Overlays own keyboard input exclusively.
+        if !matches!(self.overlay, Overlay::None) {
+            self.handle_overlay_key(keycode, mods, text);
+            return;
+        }
+
+        // 1b. Universal Vim host layer (`Ctrl+Shift+*`): zero conflict with embedded terminal apps!
+        // Every single plain `Ctrl+<key>`, `Alt+<key>`, and `Esc` passes untouched to the agent/shell.
+        if mods.ctrl && mods.shift && !mods.alt {
+            match keycode {
+                // Command mode (`Ctrl+Shift+:` / `Ctrl+Shift+P`) & Fuzzy jump (`Ctrl+Shift+/`)
+                KEY_SEMICOLON | KEY_P => {
+                    self.open_command_bar(CmdMode::Ex, "");
+                    return;
+                }
+                KEY_SLASH => {
+                    self.open_command_bar(CmdMode::Jump, "");
+                    return;
+                }
+                // Spatial Vim navigation (`Ctrl+Shift+HJKL`) across rail <-> terminal & sessions
+                KEY_H => {
+                    if self.focus == FocusMode::Term {
+                        if !self.show_rail {
+                            self.show_rail = true;
+                            self.recompute_layout_metrics();
+                        }
+                        self.focus = FocusMode::Nav;
+                        self.dirty = true;
+                    } else {
+                        self.collapse_or_jump_group();
+                    }
+                    return;
+                }
+                KEY_L => {
+                    if self.focus == FocusMode::Nav {
+                        self.activate_selected();
+                    }
+                    return;
+                }
+                KEY_J => {
+                    self.step_session_keeping_focus(1);
+                    return;
+                }
+                KEY_K => {
+                    self.step_session_keeping_focus(-1);
+                    return;
+                }
+                // Host utilities (`Ctrl+Shift+D` diff review, `Ctrl+Shift+B` toggle rail)
+                KEY_D => {
+                    self.open_diff_review();
+                    return;
+                }
+                KEY_B => {
+                    self.show_rail = !self.show_rail;
+                    self.recompute_layout_metrics();
+                    self.dirty = true;
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        // 2. Embedded terminal focus mode: forward everything else straight to the PTY.
+        if self.focus == FocusMode::Term {
+            if mods.ctrl && mods.shift && keycode == KEY_C {
+                self.actions.push(UiAction::TermCopy);
+                return;
+            }
+            if mods.ctrl && mods.shift && keycode == KEY_V {
+                if let Some(clip) = read_wayland_clipboard() {
+                    self.actions.push(UiAction::TermPaste(clip));
+                    self.dirty = true;
+                }
+                return;
+            }
+            if mods.shift && !mods.ctrl && keycode == KEY_PAGEUP {
+                self.actions.push(UiAction::TermScroll(12));
+                self.dirty = true;
+                return;
+            }
+            if mods.shift && !mods.ctrl && keycode == KEY_PAGEDOWN {
+                self.actions.push(UiAction::TermScroll(-12));
+                self.dirty = true;
+                return;
+            }
+            self.actions.push(UiAction::TermKey {
+                keycode,
+                modifiers: mods,
+                text,
+            });
+            return;
+        }
+
+        // 3. Navigation mode (`[NAV]`): crisp, Vim-native operator keymap.
+        if mods.ctrl {
+            if keycode == KEY_B {
+                self.show_rail = !self.show_rail;
+                self.recompute_layout_metrics();
+                self.dirty = true;
+            }
+            return;
+        }
+
+        if keycode == KEY_SEMICOLON && mods.shift {
+            self.open_command_bar(CmdMode::Ex, "");
+            return;
+        }
+        if keycode == KEY_SLASH && !mods.shift {
+            self.open_command_bar(CmdMode::Jump, "");
+            return;
+        }
+        if keycode == KEY_DOT && mods.shift {
+            self.open_command_bar(CmdMode::Prompt, "");
+            return;
+        }
+
+        if !mods.shift && !mods.alt
+            && let Some(n) = digit_key_index(keycode)
+        {
+            self.jump_to_nth_session(n);
+            return;
+        }
+
+        match keycode {
+            KEY_Q => {
+                if self
+                    .auto_detached_at
+                    .is_some_and(|t| t.elapsed() < Duration::from_millis(AUTO_DETACH_Q_GUARD_MS))
+                {
+                    self.auto_detached_at = None;
+                    self.notify("INFO", "Session exited — press q again to close window");
+                } else {
+                    self.quit = true;
+                }
+            }
+            KEY_J | KEY_DOWN => self.move_selection(1),
+            KEY_K | KEY_UP => self.move_selection(-1),
+            KEY_HOME => self.jump_selection(0),
+            KEY_END => self.jump_selection(self.rail_items.len().saturating_sub(1)),
+            KEY_G if mods.shift => self.jump_selection(self.rail_items.len().saturating_sub(1)),
+            KEY_PAGEUP => self.move_selection(-8),
+            KEY_PAGEDOWN => self.move_selection(8),
+            KEY_TAB => self.jump_next_attention_or_focus(),
+            KEY_H | KEY_LEFT => self.collapse_or_jump_group(),
+            KEY_I if mods.shift => self.open_import_modal(),
+            KEY_L | KEY_RIGHT | KEY_ENTER | KEY_KPENTER | KEY_I => self.activate_selected(),
+            KEY_SPACE => self.open_command_bar(CmdMode::Prompt, ""),
+            KEY_N => self.open_new_session_modal(None),
+            KEY_G => self.open_new_group_modal(),
+            KEY_T if mods.shift => self.spawn_quick_shell(),
+            KEY_T => self.cycle_theme(),
+            KEY_R if mods.shift => {
+                if let Some(s) = self.selected_session().cloned() {
+                    self.request_restart_session(&s);
+                }
+            }
+            KEY_R => self.open_rename_modal(),
+            KEY_X => {
+                if let Some(sid) = self
+                    .selected_session()
+                    .filter(|s| s.status.is_alive())
+                    .map(|s| s.id.clone())
+                {
+                    self.actions
+                        .push(UiAction::Rpc(Request::KillSession { session_id: sid }));
+                }
+            }
+            KEY_V => {
+                if let Some(sid) = self
+                    .selected_session()
+                    .filter(|s| !s.status.is_alive())
+                    .map(|s| s.id.clone())
+                {
+                    self.actions
+                        .push(UiAction::Rpc(Request::ReviveSession { session_id: sid }));
+                }
+            }
+            KEY_D if mods.shift => match self.rail_items.get(self.selected_idx).copied() {
+                Some(RailItem::GroupHeader { group_idx }) => {
+                    if let Some(g) = self.status.groups.get(group_idx).cloned() {
+                        self.open_confirm_delete_group(g.id, g.name);
+                    }
+                }
+                Some(RailItem::SessionRow { sess_idx, .. }) => {
+                    if let Some(s) = self.status.sessions.get(sess_idx).cloned() {
+                        self.open_confirm_delete_session(s.id, s.name);
+                    }
+                }
+                None => {}
+            },
+            KEY_SLASH if mods.shift => {
+                self.overlay = Overlay::Help { scroll_y: 0.0 };
+                self.hovered = None;
+                self.dirty = true;
+            }
+            _ => {}
+        }
+    }
+
+    fn open_diff_review(&mut self) {
+        let Some((sid, sname)) = self
+            .active_session()
+            .map(|s| (s.id.clone(), s.name.clone()))
+        else {
+            self.notify("DIFF", "select a session first");
+            return;
+        };
+        self.overlay = Overlay::DiffReview(Box::new(DiffViewState {
+            session_id: sid.clone(),
+            session_name: sname,
+            loading: true,
+            diff: None,
+            file_idx: 0,
+            file_scroll: 0,
+            file_pane_rect: [0.0; 4],
+            line_idx: 0,
+            scroll_lines: 0,
+            h_scroll: 0,
+            diff_visible_rows: 24,
+            comments: Vec::new(),
+            composing: None,
+            confirm_discard: false,
+        }));
+        self.hovered = None;
+        self.actions
+            .push(UiAction::Rpc(Request::GetDiff { session_id: sid }));
+        self.dirty = true;
+    }
+
+    fn send_diff_review_comments(&mut self) {
+        let Overlay::DiffReview(dv) = &self.overlay else {
+            return;
+        };
+        if dv.comments.is_empty() {
+            self.notify("DIFF", "press c on a line to add comments first");
+            return;
+        }
+        let branch = dv
+            .diff
+            .as_ref()
+            .map(|d| d.branch.as_str())
+            .unwrap_or("working tree");
+        let mut prompt = format!("Please address these diff review comments ({branch}):\n");
+        for (i, c) in dv.comments.iter().enumerate() {
+            prompt.push_str(&format!(
+                "\n{}. `{}:{}` — {}",
+                i + 1,
+                c.file_path,
+                c.line_num,
+                c.body
+            ));
+        }
+        let sid = dv.session_id.clone();
+        let count = dv.comments.len();
+        self.close_overlay();
+        self.actions.push(UiAction::Rpc(Request::SendPrompt {
+            session_id: sid,
+            prompt,
+        }));
+        self.notify(
+            "REVIEW",
+            format!("sent {} to agent", plural(count, "comment", "comments")),
+        );
+    }
+
+    fn handle_diff_review_key(&mut self, keycode: u32, mods: Modifiers, text: Option<char>) {
+        let Overlay::DiffReview(dv) = &mut self.overlay else {
+            return;
+        };
+
+        // Discard-comments confirmation sub-mode.
+        if dv.confirm_discard {
+            if matches!(keycode, KEY_ENTER | KEY_KPENTER | KEY_Y) {
+                self.close_overlay();
+            } else if matches!(keycode, KEY_ESC | KEY_N) {
+                dv.confirm_discard = false;
+                self.dirty = true;
+            }
+            return;
+        }
+
+        // Comment composer sub-mode.
+        if let Some(comp) = dv.composing.as_mut() {
+            let line_idx = comp.line_idx;
+            let editing_idx = comp.editing_comment_idx;
+            if keycode == KEY_ESC {
+                dv.composing = None;
+                self.dirty = true;
+                return;
+            }
+            if matches!(keycode, KEY_ENTER | KEY_KPENTER) {
+                let body = comp.input.as_str().trim().to_owned();
+                if let Some(edit_i) = editing_idx {
+                    if body.is_empty() {
+                        if edit_i < dv.comments.len() {
+                            dv.comments.remove(edit_i);
+                        }
+                    } else if let Some(existing) = dv.comments.get_mut(edit_i) {
+                        existing.body = body;
+                    }
+                } else if !body.is_empty()
+                    && let Some(file) = dv.diff.as_ref().and_then(|d| d.files.get(dv.file_idx))
+                    && let Some(line) = file.lines.get(line_idx)
+                    && line.kind != DiffLineKind::Hunk
+                {
+                    let line_num = line.new_line.or(line.old_line).unwrap_or(1);
+                    dv.comments.push(ReviewComment {
+                        file_path: file.path.clone(),
+                        line_idx,
+                        line_num,
+                        body,
+                    });
+                }
+                dv.composing = None;
+                self.dirty = true;
+                return;
+            }
+            if comp
+                .input
+                .handle_key(keycode, mods, text, read_wayland_clipboard)
+                != TextInputOutcome::Ignored
+            {
+                self.dirty = true;
+            }
+            return;
+        }
+
+        // Diff browser keybindings.
+        let file_count = dv.diff.as_ref().map_or(0, |d| d.files.len());
+        let line_count = dv
+            .diff
+            .as_ref()
+            .and_then(|d| d.files.get(dv.file_idx))
+            .map_or(0, |f| f.lines.len());
+        let vis_rows = dv.diff_visible_rows.max(1);
+
+        match keycode {
+            KEY_ESC | KEY_Q => {
+                if !dv.comments.is_empty() {
+                    dv.confirm_discard = true;
+                    self.dirty = true;
+                } else {
+                    self.close_overlay();
+                }
+            }
+            KEY_J | KEY_DOWN if line_count > 0 => {
+                dv.line_idx = (dv.line_idx + 1).min(line_count - 1);
+                if dv.line_idx >= dv.scroll_lines + vis_rows {
+                    dv.scroll_lines = dv.line_idx + 1 - vis_rows;
+                }
+                self.dirty = true;
+            }
+            KEY_K | KEY_UP if line_count > 0 => {
+                dv.line_idx = dv.line_idx.saturating_sub(1);
+                if dv.line_idx < dv.scroll_lines {
+                    dv.scroll_lines = dv.line_idx;
+                }
+                self.dirty = true;
+            }
+            KEY_L | KEY_RIGHT => {
+                dv.h_scroll = dv.h_scroll.saturating_add(8);
+                self.dirty = true;
+            }
+            KEY_H | KEY_LEFT => {
+                dv.h_scroll = dv.h_scroll.saturating_sub(8);
+                self.dirty = true;
+            }
+            KEY_0 | KEY_HOME => {
+                dv.h_scroll = 0;
+                self.dirty = true;
+            }
+            KEY_PAGEDOWN if line_count > 0 => {
+                let page = (vis_rows * 2 / 3).max(4);
+                dv.line_idx = (dv.line_idx + page).min(line_count - 1);
+                if dv.line_idx >= dv.scroll_lines + vis_rows {
+                    dv.scroll_lines = dv.line_idx + 1 - vis_rows;
+                }
+                self.dirty = true;
+            }
+            KEY_PAGEUP if line_count > 0 => {
+                let page = (vis_rows * 2 / 3).max(4);
+                dv.line_idx = dv.line_idx.saturating_sub(page);
+                if dv.line_idx < dv.scroll_lines {
+                    dv.scroll_lines = dv.line_idx;
+                }
+                self.dirty = true;
+            }
+            KEY_TAB | KEY_RIGHTBRACE if file_count > 0 => {
+                dv.file_idx = if mods.shift {
+                    (dv.file_idx + file_count - 1) % file_count
+                } else {
+                    (dv.file_idx + 1) % file_count
+                };
+                dv.line_idx = 0;
+                dv.scroll_lines = 0;
+                dv.h_scroll = 0;
+                self.dirty = true;
+            }
+            KEY_LEFTBRACE if file_count > 0 => {
+                dv.file_idx = (dv.file_idx + file_count - 1) % file_count;
+                dv.line_idx = 0;
+                dv.scroll_lines = 0;
+                dv.h_scroll = 0;
+                self.dirty = true;
+            }
+            KEY_C if mods.shift => {
+                self.send_diff_review_comments();
+            }
+            KEY_C if line_count > 0 => {
+                let is_hunk = dv
+                    .diff
+                    .as_ref()
+                    .and_then(|d| d.files.get(dv.file_idx))
+                    .and_then(|f| f.lines.get(dv.line_idx))
+                    .is_some_and(|l| l.kind == DiffLineKind::Hunk);
+                if is_hunk {
+                    self.notify("DIFF", "select a code line (not @@ hunk header) to comment");
+                } else {
+                    dv.composing = Some(DiffCommentCompose {
+                        line_idx: dv.line_idx,
+                        editing_comment_idx: None,
+                        input: TextInputState::default(),
+                    });
+                    self.dirty = true;
+                }
+            }
+            KEY_E if line_count > 0 => {
+                if let Some(fpath) = dv
+                    .diff
+                    .as_ref()
+                    .and_then(|d| d.files.get(dv.file_idx))
+                    .map(|f| f.path.as_str())
+                    && let Some(ci) = dv
+                        .comments
+                        .iter()
+                        .position(|c| c.file_path == fpath && c.line_idx == dv.line_idx)
+                {
+                    let body = dv.comments[ci].body.clone();
+                    dv.composing = Some(DiffCommentCompose {
+                        line_idx: dv.line_idx,
+                        editing_comment_idx: Some(ci),
+                        input: TextInputState::new(body),
+                    });
+                    self.dirty = true;
+                }
+            }
+            KEY_D | KEY_X if line_count > 0 => {
+                if let Some(fpath) = dv
+                    .diff
+                    .as_ref()
+                    .and_then(|d| d.files.get(dv.file_idx))
+                    .map(|f| f.path.as_str())
+                    && let Some(ci) = dv
+                        .comments
+                        .iter()
+                        .rposition(|c| c.file_path == fpath && c.line_idx == dv.line_idx)
+                {
+                    dv.comments.remove(ci);
+                    self.dirty = true;
+                }
+            }
+            KEY_R => {
+                dv.loading = true;
+                let sid = dv.session_id.clone();
+                self.actions
+                    .push(UiAction::Rpc(Request::GetDiff { session_id: sid }));
+                self.dirty = true;
+            }
+            _ => {}
+        }
+    }
+
+    fn open_import_modal(&mut self) {
+        self.overlay = Overlay::ImportSessions(Box::new(ImportViewState {
+            loading: true,
+            items: Vec::new(),
+            selected: Vec::new(),
+            filter: ImportToolFilter::All,
+            query: TextInputState::default(),
+            cursor: 0,
+            scroll: 0,
+            visible_rows: 10,
+        }));
+        self.hovered = None;
+        self.actions.push(UiAction::Rpc(Request::DiscoverExternal {
+            tool: None,
+            limit: 60,
+            exclude_imported: false,
+        }));
+        self.dirty = true;
+    }
+
+    fn submit_import_modal(&mut self, launch: bool) {
+        let Overlay::ImportSessions(iv) = &self.overlay else {
+            return;
+        };
+        let filtered = iv.filtered_indices();
+        let mut to_import: Vec<ImportSessionItem> = Vec::new();
+        if !iv.selected.is_empty() {
+            for item in &iv.items {
+                if !item.already_imported
+                    && iv.selected.iter().any(|id| id == &item.external_id)
+                {
+                    to_import.push(ImportSessionItem {
+                        tool: item.tool.clone(),
+                        external_id: item.external_id.clone(),
+                        name: item.title.clone(),
+                        directory: item.directory.clone(),
+                        updated_at: item.updated_at,
+                    });
+                }
+            }
+        } else if let Some(&idx) = filtered.get(iv.cursor)
+            && let Some(item) = iv.items.get(idx)
+            && !item.already_imported
+        {
+            to_import.push(ImportSessionItem {
+                tool: item.tool.clone(),
+                external_id: item.external_id.clone(),
+                name: item.title.clone(),
+                directory: item.directory.clone(),
+                updated_at: item.updated_at,
+            });
+        }
+
+        if to_import.is_empty() {
+            self.notify("IMPORT", "select at least one unimported session");
+            return;
+        }
+
+        self.close_overlay();
+        self.actions.push(UiAction::Rpc(Request::ImportSessions {
+            items: to_import,
+            group_id: None,
+            launch,
+        }));
+    }
+
+    fn handle_import_key(&mut self, keycode: u32, mods: Modifiers, text: Option<char>) {
+        if keycode == KEY_ESC {
+            self.close_overlay();
+            return;
+        }
+
+        if matches!(keycode, KEY_ENTER | KEY_KPENTER) {
+            let launch = if let Overlay::ImportSessions(iv) = &self.overlay {
+                if iv.selected.is_empty() {
+                    !mods.shift
+                } else {
+                    mods.ctrl
+                }
+            } else {
+                false
+            };
+            self.submit_import_modal(launch);
+            return;
+        }
+
+        let Overlay::ImportSessions(iv) = &mut self.overlay else {
+            return;
+        };
+
+        let filtered = iv.filtered_indices();
+        let total = filtered.len();
+        let vis_rows = iv.visible_rows.max(1);
+
+        if mods.ctrl && !mods.alt {
+            match keycode {
+                KEY_SPACE => {
+                    if let Some(&idx) = filtered.get(iv.cursor)
+                        && let Some(item) = iv.items.get(idx)
+                        && !item.already_imported
+                    {
+                        if let Some(p) = iv.selected.iter().position(|id| id == &item.external_id) {
+                            iv.selected.remove(p);
+                        } else {
+                            iv.selected.push(item.external_id.clone());
+                        }
+                        self.dirty = true;
+                    }
+                    return;
+                }
+                KEY_A => {
+                    let unimported_ids: Vec<String> = filtered
+                        .iter()
+                        .filter_map(|&idx| iv.items.get(idx))
+                        .filter(|it| !it.already_imported)
+                        .map(|it| it.external_id.clone())
+                        .collect();
+                    let all_selected = !unimported_ids.is_empty()
+                        && unimported_ids
+                            .iter()
+                            .all(|id| iv.selected.iter().any(|s| s == id));
+                    if all_selected {
+                        iv.selected.retain(|s| !unimported_ids.contains(s));
+                    } else {
+                        for id in unimported_ids {
+                            if !iv.selected.contains(&id) {
+                                iv.selected.push(id);
+                            }
+                        }
+                    }
+                    self.dirty = true;
+                    return;
+                }
+                KEY_R => {
+                    iv.loading = true;
+                    self.actions.push(UiAction::Rpc(Request::DiscoverExternal {
+                        tool: None,
+                        limit: 60,
+                        exclude_imported: false,
+                    }));
+                    self.dirty = true;
+                    return;
+                }
+                _ => {
+                    // Delegate Ctrl+U / Ctrl+W / Ctrl+E / Ctrl+V to TextInputState.
+                    let outcome = iv.query.handle_key(keycode, mods, text, read_wayland_clipboard);
+                    if outcome == TextInputOutcome::Edited {
+                        iv.cursor = 0;
+                        iv.scroll = 0;
+                        self.dirty = true;
+                    } else if outcome == TextInputOutcome::CursorMoved {
+                        self.dirty = true;
+                    }
+                    return;
+                }
+            }
+        }
+
+        match keycode {
+            KEY_TAB => {
+                iv.filter = iv.filter.next();
+                iv.cursor = 0;
+                iv.scroll = 0;
+                self.dirty = true;
+            }
+            KEY_DOWN => {
+                if total > 0 {
+                    iv.cursor = (iv.cursor + 1).min(total - 1);
+                    if iv.cursor >= iv.scroll + vis_rows {
+                        iv.scroll = iv.cursor + 1 - vis_rows;
+                    }
+                    self.dirty = true;
+                }
+            }
+            KEY_UP => {
+                if total > 0 {
+                    iv.cursor = iv.cursor.saturating_sub(1);
+                    if iv.cursor < iv.scroll {
+                        iv.scroll = iv.cursor;
+                    }
+                    self.dirty = true;
+                }
+            }
+            KEY_PAGEDOWN => {
+                if total > 0 {
+                    let page = vis_rows.saturating_sub(1).max(1);
+                    iv.cursor = (iv.cursor + page).min(total - 1);
+                    if iv.cursor >= iv.scroll + vis_rows {
+                        iv.scroll = iv.cursor + 1 - vis_rows;
+                    }
+                    self.dirty = true;
+                }
+            }
+            KEY_PAGEUP => {
+                if total > 0 {
+                    let page = vis_rows.saturating_sub(1).max(1);
+                    iv.cursor = iv.cursor.saturating_sub(page);
+                    if iv.cursor < iv.scroll {
+                        iv.scroll = iv.cursor;
+                    }
+                    self.dirty = true;
+                }
+            }
+            _ => {
+                // Space and all regular characters type into the search input!
+                let outcome = iv.query.handle_key(keycode, mods, text, read_wayland_clipboard);
+                if outcome == TextInputOutcome::Edited {
+                    iv.cursor = 0;
+                    iv.scroll = 0;
+                    self.dirty = true;
+                } else if outcome == TextInputOutcome::CursorMoved {
+                    self.dirty = true;
+                }
+            }
+        }
+    }
+
+    fn save_cmdbar_history(&mut self) {
+        let Some(mode) = self.cmd_active_mode.take() else {
+            return;
+        };
+        let hist = self.cmdbar.replace_history(Vec::new());
+        match mode {
+            CmdMode::Ex => self.cmd_history_ex = hist,
+            CmdMode::Jump => self.cmd_history_jump = hist,
+            CmdMode::Prompt => self.cmd_history_prompt = hist,
+        }
+    }
+
+    fn load_cmdbar_history(&mut self, mode: CmdMode) {
+        self.save_cmdbar_history();
+        let next_hist = match mode {
+            CmdMode::Ex => std::mem::take(&mut self.cmd_history_ex),
+            CmdMode::Jump => std::mem::take(&mut self.cmd_history_jump),
+            CmdMode::Prompt => std::mem::take(&mut self.cmd_history_prompt),
+        };
+        let _ = self.cmdbar.replace_history(next_hist);
+        self.cmd_active_mode = Some(mode);
+    }
+
+    fn open_command_bar(&mut self, mode: CmdMode, initial: &str) {
+        if mode == CmdMode::Prompt
+            && self
+                .active_session()
+                .is_none_or(|s| !s.status.is_alive())
+        {
+            self.notify("SEND", "select a running session first");
+            return;
+        }
+        let prev_focus = self.focus;
+        self.load_cmdbar_history(mode);
+        self.cmdbar
+            .open(mode.prefix(), mode.label(), mode.placeholder(), initial);
+        self.refresh_command_bar_suggestions(mode);
+        self.overlay = Overlay::CommandBar { mode, prev_focus };
+        self.hovered = None;
+        self.dirty = true;
+    }
+
+    fn command_base_dir(&self) -> std::path::PathBuf {
+        if let Some(s) = self.active_session()
+            && !s.directory.is_empty()
+            && std::path::Path::new(&s.directory).is_dir()
+        {
+            return std::path::PathBuf::from(&s.directory);
+        }
+        if let Some(g) = self.selected_group()
+            && !g.directory.is_empty()
+            && std::path::Path::new(&g.directory).is_dir()
+        {
+            return std::path::PathBuf::from(&g.directory);
+        }
+        std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(home_dir_str()))
+    }
+
+    fn refresh_command_bar_suggestions(&mut self, mode: CmdMode) {
+        let pal = self.theme.palette();
+        let base_dir = self.command_base_dir();
+        let sugs = build_suggestions(mode, &self.cmdbar.input, &self.status, &base_dir, &pal);
+        self.cmdbar.set_suggestions(sugs);
+    }
+
+    fn handle_command_bar_key(&mut self, keycode: u32, mods: Modifiers, text: Option<char>) {
+        let Overlay::CommandBar { mode, prev_focus } = self.overlay else {
+            return;
+        };
+        // Wire Ctrl+V / Ctrl+Shift+V Wayland clipboard paste into command bar at caret.
+        if mods.ctrl && !mods.alt && keycode == KEY_V {
+            if let Some(clip) = read_wayland_clipboard()
+                && self.cmdbar.insert_text(&clip)
+            {
+                self.refresh_command_bar_suggestions(mode);
+                self.dirty = true;
+            }
+            return;
+        }
+        match self.cmdbar.handle_key(keycode, mods, text) {
+            CommandBarEvent::None => {}
+            CommandBarEvent::Changed => {
+                self.refresh_command_bar_suggestions(mode);
+                self.dirty = true;
+            }
+            CommandBarEvent::SelectionChanged => {
+                self.dirty = true;
+            }
+            CommandBarEvent::Cancel => {
+                self.save_cmdbar_history();
+                self.focus = prev_focus;
+                self.close_overlay();
+            }
+            CommandBarEvent::Submit(cmd) => {
+                self.save_cmdbar_history();
+                self.focus = prev_focus;
+                self.close_overlay();
+                self.execute_command_bar(mode, &cmd);
+            }
+        }
+    }
+
+    fn execute_command_bar(&mut self, mode: CmdMode, raw: &str) {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        match mode {
+            CmdMode::Jump => {
+                if let Some(sid) = trimmed.strip_prefix("__session:") {
+                    self.focus_session_by_key(sid, true);
+                } else if let Some(gid) = trimmed.strip_prefix("__group:") {
+                    if let Some(ridx) = self.rail_items.iter().position(|it| {
+                        matches!(it, RailItem::GroupHeader { group_idx }
+                            if self.status.groups.get(*group_idx).is_some_and(|g| g.id == gid))
+                    }) {
+                        self.selected_idx = ridx;
+                        self.focus = FocusMode::Nav;
+                        self.ensure_selected_visible();
+                    }
+                } else {
+                    self.focus_session_by_key(trimmed, true);
+                }
+            }
+            CmdMode::Prompt => {
+                if let Some(sid) = self
+                    .active_session()
+                    .filter(|s| s.status.is_alive())
+                    .map(|s| s.id.clone())
+                {
+                    self.actions.push(UiAction::Rpc(Request::SendPrompt {
+                        session_id: sid,
+                        prompt: trimmed.to_owned(),
+                    }));
+                }
+            }
+            CmdMode::Ex => {
+                let base_dir = self.command_base_dir();
+                match parse_ex_command(trimmed, &base_dir) {
+                ExAction::OpenNewSessionModal => self.open_new_session_modal(None),
+                ExAction::Spawn {
+                    tool,
+                    directory,
+                    name,
+                    worktree,
+                    saved_prompt,
+                } => {
+                    let (dir, group_id) = if let Some(explicit_dir) = directory {
+                        let matched_group = self
+                            .status
+                            .groups
+                            .iter()
+                            .find(|g| !g.directory.is_empty() && g.directory == explicit_dir)
+                            .map(|g| g.id.clone());
+                        (explicit_dir, matched_group)
+                    } else {
+                        let fallback_dir = self
+                            .active_session()
+                            .map(|s| s.directory.clone())
+                            .unwrap_or_else(|| base_dir.to_string_lossy().into_owned());
+                        let fallback_group = self
+                            .active_session()
+                            .map(|s| s.group_id.clone())
+                            .filter(|g| !g.is_empty());
+                        (fallback_dir, fallback_group)
+                    };
+                    self.actions.push(UiAction::Rpc(Request::CreateSession {
+                        name,
+                        tool: Some(tool),
+                        directory: Some(dir),
+                        group_id,
+                        prompt: None,
+                        saved_prompt,
+                        worktree,
+                    }));
+                }
+                ExAction::GoSession(target) => {
+                    self.focus_session_by_key(&target, true);
+                }
+                ExAction::SendToSession { target, prompt } => {
+                    if let Some(sid) = self.resolve_session_key(&target) {
+                        self.actions.push(UiAction::Rpc(Request::SendPrompt {
+                            session_id: sid,
+                            prompt,
+                        }));
+                    } else {
+                        self.notify("CMD", format!("session not found: {target}"));
+                    }
+                }
+                ExAction::PromptActive(prompt) => {
+                    if let Some(sid) = self
+                        .active_session()
+                        .filter(|s| s.status.is_alive())
+                        .map(|s| s.id.clone())
+                    {
+                        self.actions.push(UiAction::Rpc(Request::SendPrompt {
+                            session_id: sid,
+                            prompt,
+                        }));
+                    } else {
+                        self.notify("CMD", "no running session active");
+                    }
+                }
+                ExAction::OpenImport(filter) => {
+                    self.open_import_modal();
+                    if let Some(f) = filter
+                        && let Overlay::ImportSessions(iv) = &mut self.overlay
+                    {
+                        iv.filter = match f.as_str() {
+                            "claude" => ImportToolFilter::Claude,
+                            "agy" => ImportToolFilter::Agy,
+                            _ => ImportToolFilter::All,
+                        };
+                    }
+                }
+                ExAction::OpenDiff => self.open_diff_review(),
+                ExAction::Kill(target) => {
+                    let sid = target
+                        .as_deref()
+                        .and_then(|t| self.resolve_session_key(t))
+                        .or_else(|| {
+                            self.active_session()
+                                .filter(|s| s.status.is_alive())
+                                .map(|s| s.id.clone())
+                        });
+                    if let Some(sid) = sid {
+                        self.actions
+                            .push(UiAction::Rpc(Request::KillSession { session_id: sid }));
+                    } else {
+                        self.notify("CMD", "no running session to kill");
+                    }
+                }
+                ExAction::Revive(target) => {
+                    let sid = target
+                        .as_deref()
+                        .and_then(|t| self.resolve_session_key(t))
+                        .or_else(|| {
+                            self.active_session()
+                                .filter(|s| !s.status.is_alive())
+                                .map(|s| s.id.clone())
+                        });
+                    if let Some(sid) = sid {
+                        self.actions
+                            .push(UiAction::Rpc(Request::ReviveSession { session_id: sid }));
+                    } else {
+                        self.notify("CMD", "no stopped session to revive");
+                    }
+                }
+                ExAction::Restart(target) => {
+                    let resolved = target
+                        .as_deref()
+                        .and_then(|t| self.resolve_session_key(t))
+                        .and_then(|id| self.status.sessions.iter().find(|s| s.id == id).cloned())
+                        .or_else(|| self.active_session().cloned());
+                    if let Some(sess) = resolved {
+                        self.request_restart_session(&sess);
+                    } else {
+                        self.notify("CMD", "no session selected");
+                    }
+                }
+                ExAction::Rename(new_name) => {
+                    if self.focus == FocusMode::Nav
+                        && let Some(RailItem::GroupHeader { group_idx }) =
+                            self.rail_items.get(self.selected_idx).copied()
+                        && let Some(g) = self.status.groups.get(group_idx)
+                    {
+                        self.actions.push(UiAction::Rpc(Request::RenameGroup {
+                            group_id: g.id.clone(),
+                            name: new_name,
+                        }));
+                    } else if let Some(sid) = self.active_session().map(|s| s.id.clone()) {
+                        self.actions.push(UiAction::Rpc(Request::RenameSession {
+                            session_id: sid,
+                            name: new_name,
+                        }));
+                    } else {
+                        self.notify("CMD", "no session or group selected");
+                    }
+                }
+                ExAction::MoveToGroup(grp) => {
+                    let Some(sid) = self.active_session().map(|s| s.id.clone()) else {
+                        self.notify("CMD", "no session selected");
+                        return;
+                    };
+                    let target_gid = if grp.eq_ignore_ascii_case("root") {
+                        String::new()
+                    } else if let Some(g) = self
+                        .status
+                        .groups
+                        .iter()
+                        .find(|g| g.id == grp || g.name.eq_ignore_ascii_case(&grp))
+                    {
+                        g.id.clone()
+                    } else {
+                        self.notify("CMD", format!("group not found: {grp}"));
+                        return;
+                    };
+                    self.actions.push(UiAction::Rpc(Request::MoveSession {
+                        session_id: sid,
+                        group_id: target_gid,
+                    }));
+                }
+                ExAction::CreateGroup { name, directory } => {
+                    let dir = if directory.is_empty() {
+                        self.active_session()
+                            .map(|s| s.directory.clone())
+                            .unwrap_or_default()
+                    } else {
+                        directory
+                    };
+                    self.actions
+                        .push(UiAction::Rpc(Request::CreateGroup { name, directory: dir }));
+                }
+                ExAction::Delete(target) => {
+                    if target.is_none()
+                        && self.focus == FocusMode::Nav
+                        && let Some(RailItem::GroupHeader { group_idx }) =
+                            self.rail_items.get(self.selected_idx).copied()
+                        && let Some(g) = self.status.groups.get(group_idx).cloned()
+                    {
+                        self.open_confirm_delete_group(g.id, g.name);
+                        return;
+                    }
+                    let resolved = target
+                        .as_deref()
+                        .and_then(|t| self.resolve_session_key(t))
+                        .and_then(|id| {
+                            self.status
+                                .sessions
+                                .iter()
+                                .find(|s| s.id == id)
+                                .map(|s| (s.id.clone(), s.name.clone()))
+                        })
+                        .or_else(|| {
+                            self.active_session()
+                                .map(|s| (s.id.clone(), s.name.clone()))
+                        });
+                    if let Some((sid, sname)) = resolved {
+                        self.open_confirm_delete_session(sid, sname);
+                    } else {
+                        self.notify("CMD", "no session to delete");
+                    }
+                }
+                ExAction::SetTheme(kind) => {
+                    self.theme = kind;
+                    self.actions.push(UiAction::SaveTheme(kind));
+                    self.notify("THEME", kind.name());
+                }
+                ExAction::Opacity(op_action) => match op_action {
+                    OpacityAction::Show => {
+                        self.notify(
+                            "OPACITY",
+                            self.opacity.summary_for(VELTERM_OPACITY_ZONES),
+                        );
+                    }
+                    OpacityAction::ShowZone(zone) => {
+                        if let Some(val) = self.opacity.get_zone(&zone) {
+                            self.notify(
+                                "OPACITY",
+                                format!("{zone} = {val:.2} (:op {zone} <0.0..1.0|%>)"),
+                            );
+                        } else {
+                            self.notify_error("OPACITY", format!("unknown zone: {zone}"));
+                        }
+                    }
+                    OpacityAction::Preset(name) => {
+                        if let Some(cfg) = OpacityConfig::preset(&name) {
+                            self.opacity = cfg;
+                            self.dirty = true;
+                            self.actions.push(UiAction::SaveOpacity(cfg));
+                            self.notify(
+                                "OPACITY",
+                                format!(
+                                    "preset: {name} ({})",
+                                    cfg.summary_for(VELTERM_OPACITY_ZONES)
+                                ),
+                            );
+                        } else {
+                            self.notify_error("OPACITY", format!("unknown preset: {name}"));
+                        }
+                    }
+                    OpacityAction::Set { zone, value } => {
+                        if self.opacity.set_zone(&zone, value) {
+                            let cfg = self.opacity;
+                            self.dirty = true;
+                            self.actions.push(UiAction::SaveOpacity(cfg));
+                            self.notify(
+                                "OPACITY",
+                                format!("{zone} = {:.2}", value.clamp(0.0, 1.0)),
+                            );
+                        } else {
+                            self.notify_error("OPACITY", format!("unknown zone: {zone}"));
+                        }
+                    }
+                },
+                ExAction::ToggleRail => {
+                    self.show_rail = !self.show_rail;
+                    self.recompute_layout_metrics();
+                }
+                ExAction::QuickShell => self.spawn_quick_shell(),
+                ExAction::OpenHelp => self.overlay = Overlay::Help { scroll_y: 0.0 },
+                ExAction::QuitWindow => self.quit = true,
+                ExAction::QuitDaemon => {
+                    self.open_confirm_quit_daemon();
+                }
+                ExAction::Reconnect => {
+                    self.actions.push(UiAction::RespawnDaemon);
+                    self.notify("DAEMON", "reconnecting / respawning veltermd…");
+                }
+                ExAction::Error(msg) => self.notify("CMD", msg),
+            }
+            }
+        }
+    }
+
+    fn resolve_session_key(&self, key: &str) -> Option<String> {
+        let q = key.trim();
+        if q.is_empty() {
+            return None;
+        }
+        let low = q.to_ascii_lowercase();
+        self.status
+            .sessions
+            .iter()
+            .find(|s| !s.archived && s.id.eq_ignore_ascii_case(&low))
+            .or_else(|| {
+                self.status
+                    .sessions
+                    .iter()
+                    .find(|s| !s.archived && s.name.eq_ignore_ascii_case(&low))
+            })
+            .or_else(|| {
+                self.status
+                    .sessions
+                    .iter()
+                    .find(|s| !s.archived && s.name.to_ascii_lowercase().contains(&low))
+            })
+            .or_else(|| {
+                self.status
+                    .sessions
+                    .iter()
+                    .filter(|s| !s.archived)
+                    .filter_map(|s| fuzzy_match(q, &s.name).map(|(score, _)| (score, s)))
+                    .max_by_key(|(score, _)| *score)
+                    .map(|(_, s)| s)
+            })
+            .map(|s| s.id.clone())
+    }
+
+    fn focus_session_by_key(&mut self, key: &str, enter_term: bool) {
+        let Some(sid) = self.resolve_session_key(key) else {
+            self.notify("JUMP", format!("session not found: {key}"));
+            return;
+        };
+        if let Some(ridx) = self.rail_items.iter().position(|it| {
+            matches!(it, RailItem::SessionRow { sess_idx, .. }
+                if self.status.sessions.get(*sess_idx).is_some_and(|s| s.id == sid))
+        }) {
+            self.selected_idx = ridx;
+            self.ensure_selected_visible();
+        }
+        self.active_session_id = Some(sid.clone());
+        self.sync_active_attachment(false);
+        self.acknowledge_if_finished(&sid);
+        if enter_term
+            && self
+                .status
+                .sessions
+                .iter()
+                .any(|s| s.id == sid && s.status.is_alive())
+        {
+            self.focus = FocusMode::Term;
+        }
+        self.title_dirty = true;
+        self.dirty = true;
+    }
+
+    /// Steps to the next/previous session row in the rail (skipping group headers),
+    /// preserving `[TERM]` focus if already in `[TERM]`!
+    fn step_session_keeping_focus(&mut self, delta: isize) {
+        let session_rows: Vec<(usize, usize)> = self
+            .rail_items
+            .iter()
+            .enumerate()
+            .filter_map(|(ridx, item)| match *item {
+                RailItem::SessionRow { sess_idx, .. } => Some((ridx, sess_idx)),
+                RailItem::GroupHeader { .. } => None,
+            })
+            .collect();
+        if session_rows.is_empty() {
+            return;
+        }
+        let cur_pos = session_rows
+            .iter()
+            .position(|(ridx, _)| *ridx == self.selected_idx)
+            .or_else(|| {
+                let active = self.active_session_id.as_deref()?;
+                session_rows.iter().position(|(_, sidx)| {
+                    self.status
+                        .sessions
+                        .get(*sidx)
+                        .is_some_and(|s| s.id == active)
+                })
+            })
+            .unwrap_or(0);
+        let next_pos = ((cur_pos as isize + delta).rem_euclid(session_rows.len() as isize)) as usize;
+        let (ridx, sidx) = session_rows[next_pos];
+        self.selected_idx = ridx;
+        if let Some(sess) = self.status.sessions.get(sidx) {
+            let sid = sess.id.clone();
+            self.active_session_id = Some(sid.clone());
+            self.sync_active_attachment(false);
+            self.acknowledge_if_finished(&sid);
+        }
+        self.ensure_selected_visible();
+        self.title_dirty = true;
+        self.dirty = true;
+    }
+
+    fn handle_overlay_key(&mut self, keycode: u32, mods: Modifiers, text: Option<char>) {
+        if matches!(self.overlay, Overlay::CommandBar { .. }) {
+            self.handle_command_bar_key(keycode, mods, text);
+            return;
+        }
+        if matches!(self.overlay, Overlay::DiffReview(_)) {
+            self.handle_diff_review_key(keycode, mods, text);
+            return;
+        }
+        if matches!(self.overlay, Overlay::ImportSessions(_)) {
+            self.handle_import_key(keycode, mods, text);
+            return;
+        }
+
+        if keycode == KEY_ESC {
+            self.close_overlay();
+            return;
+        }
+
+        if let Overlay::Help { scroll_y } = &mut self.overlay {
+            match keycode {
+                KEY_J | KEY_DOWN => {
+                    *scroll_y += 28.0 * self.scale;
+                    self.dirty = true;
+                }
+                KEY_K | KEY_UP => {
+                    *scroll_y = (*scroll_y - 28.0 * self.scale).max(0.0);
+                    self.dirty = true;
+                }
+                KEY_PAGEDOWN => {
+                    *scroll_y += 140.0 * self.scale;
+                    self.dirty = true;
+                }
+                KEY_PAGEUP => {
+                    *scroll_y = (*scroll_y - 140.0 * self.scale).max(0.0);
+                    self.dirty = true;
+                }
+                KEY_Q | KEY_ENTER | KEY_SPACE => {
+                    self.close_overlay();
+                }
+                KEY_SLASH if mods.shift => {
+                    self.close_overlay();
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        if matches!(self.overlay, Overlay::ConfirmAction { .. }) {
+            if matches!(keycode, KEY_ENTER | KEY_KPENTER | KEY_Y) {
+                self.submit_overlay();
+            } else if keycode == KEY_N {
+                self.close_overlay();
+            }
+            return;
+        }
+
+        match &mut self.overlay {
+            Overlay::Rename { input, .. } => {
+                if matches!(keycode, KEY_ENTER | KEY_KPENTER) {
+                    self.submit_overlay();
+                    return;
+                }
+                if input.handle_key(keycode, mods, text, read_wayland_clipboard)
+                    != TextInputOutcome::Ignored
+                {
+                    self.dirty = true;
+                }
+                return;
+            }
+            Overlay::NewGroup {
+                name,
+                directory,
+                field,
+            } => {
+                match keycode {
+                    KEY_TAB => {
+                        *field = (*field + 1) % 2;
+                        self.dirty = true;
+                    }
+                    KEY_DOWN => {
+                        *field = (*field + 1).min(1);
+                        self.dirty = true;
+                    }
+                    KEY_UP => {
+                        *field = field.saturating_sub(1);
+                        self.dirty = true;
+                    }
+                    KEY_ENTER | KEY_KPENTER => self.submit_overlay(),
+                    _ => {
+                        let target = if *field == 0 { name } else { directory };
+                        if target.handle_key(keycode, mods, text, read_wayland_clipboard)
+                            != TextInputOutcome::Ignored
+                        {
+                            self.dirty = true;
+                        }
+                    }
+                }
+                return;
+            }
+            Overlay::NewSession { .. } => {}
+            Overlay::None
+            | Overlay::Help { .. }
+            | Overlay::ConfirmAction { .. }
+            | Overlay::DiffReview(_)
+            | Overlay::ImportSessions(_)
+            | Overlay::CommandBar { .. } => return,
+        }
+
+        let installed_tools = self.installed_tool_indices();
+        let group_count = self.status.groups.len() + 1;
+        let saved_count = self.status.saved_prompts.len() + 1;
+        let group_dirs: Vec<String> = self
+            .status
+            .groups
+            .iter()
+            .map(|g| {
+                if g.directory.is_empty() {
+                    String::new()
+                } else {
+                    shorten_home(&g.directory)
+                }
+            })
+            .collect();
+
+        if let Overlay::NewSession {
+            tool_idx,
+            name,
+            directory,
+            dir_edited,
+            group_idx,
+            prompt,
+            worktree,
+            saved_idx,
+            field,
+            ..
+        } = &mut self.overlay
+        {
+                let cycle_tool = |cur: usize, forward: bool| -> usize {
+                    if installed_tools.is_empty() {
+                        return 0;
+                    }
+                    let pos = installed_tools
+                        .iter()
+                        .position(|&i| i == cur)
+                        .unwrap_or(0);
+                    let next_pos = if forward {
+                        (pos + 1) % installed_tools.len()
+                    } else {
+                        (pos + installed_tools.len() - 1) % installed_tools.len()
+                    };
+                    installed_tools[next_pos]
+                };
+                let sync_group_dir = |gidx: usize, dir: &mut TextInputState, edited: bool| {
+                    if !edited
+                        && gidx > 0
+                        && let Some(gd) = group_dirs.get(gidx - 1)
+                        && !gd.is_empty()
+                    {
+                        dir.set(gd.clone());
+                    }
+                };
+
+                match keycode {
+                    KEY_TAB if mods.shift => {
+                        *field = (*field + 6) % 7;
+                        self.dirty = true;
+                    }
+                    KEY_TAB => {
+                        *field = (*field + 1) % 7;
+                        self.dirty = true;
+                    }
+                    KEY_DOWN => {
+                        *field = (*field + 1).min(6);
+                        self.dirty = true;
+                    }
+                    KEY_UP => {
+                        *field = field.saturating_sub(1);
+                        self.dirty = true;
+                    }
+                    KEY_LEFT if *field == 0 => {
+                        *tool_idx = cycle_tool(*tool_idx, false);
+                        self.dirty = true;
+                    }
+                    KEY_RIGHT if *field == 0 => {
+                        *tool_idx = cycle_tool(*tool_idx, true);
+                        self.dirty = true;
+                    }
+                    KEY_LEFT if *field == 3 => {
+                        *group_idx = (*group_idx + group_count - 1) % group_count;
+                        sync_group_dir(*group_idx, directory, *dir_edited);
+                        self.dirty = true;
+                    }
+                    KEY_RIGHT if *field == 3 => {
+                        *group_idx = (*group_idx + 1) % group_count;
+                        sync_group_dir(*group_idx, directory, *dir_edited);
+                        self.dirty = true;
+                    }
+                    KEY_LEFT | KEY_RIGHT if *field == 4 => {
+                        *worktree = !*worktree;
+                        self.dirty = true;
+                    }
+                    KEY_LEFT if *field == 5 => {
+                        *saved_idx = (*saved_idx + saved_count - 1) % saved_count;
+                        self.dirty = true;
+                    }
+                    KEY_RIGHT if *field == 5 => {
+                        *saved_idx = (*saved_idx + 1) % saved_count;
+                        self.dirty = true;
+                    }
+                    KEY_ENTER | KEY_KPENTER => self.submit_overlay(),
+                    _ => match *field {
+                        1 => {
+                            if name.handle_key(keycode, mods, text, read_wayland_clipboard)
+                                != TextInputOutcome::Ignored
+                            {
+                                self.dirty = true;
+                            }
+                        }
+                        2 => {
+                            let outcome =
+                                directory.handle_key(keycode, mods, text, read_wayland_clipboard);
+                            if outcome == TextInputOutcome::Edited {
+                                *dir_edited = true;
+                                self.dirty = true;
+                            } else if outcome == TextInputOutcome::CursorMoved {
+                                self.dirty = true;
+                            }
+                        }
+                        6 => {
+                            if prompt.handle_key(keycode, mods, text, read_wayland_clipboard)
+                                != TextInputOutcome::Ignored
+                            {
+                                self.dirty = true;
+                            }
+                        }
+                        0 if text == Some(' ') => {
+                            *tool_idx = cycle_tool(*tool_idx, true);
+                            self.dirty = true;
+                        }
+                        3 if text == Some(' ') => {
+                            *group_idx = (*group_idx + 1) % group_count;
+                            sync_group_dir(*group_idx, directory, *dir_edited);
+                            self.dirty = true;
+                        }
+                        4 if text == Some(' ') => {
+                            *worktree = !*worktree;
+                            self.dirty = true;
+                        }
+                        5 if text == Some(' ') => {
+                            *saved_idx = (*saved_idx + 1) % saved_count;
+                            self.dirty = true;
+                        }
+                        _ => {}
+                    },
+                }
+        }
+    }
+
+    fn submit_overlay(&mut self) {
+        match &mut self.overlay {
+            Overlay::NewGroup { name, field, .. } if name.as_str().trim().is_empty() => {
+                *field = 0;
+                self.notify("ERR", "group name required");
+                return;
+            }
+            Overlay::Rename { input, .. } if input.as_str().trim().is_empty() => {
+                self.notify("ERR", "name required");
+                return;
+            }
+            _ => {}
+        }
+
+        let ov = std::mem::replace(&mut self.overlay, Overlay::None);
+        self.hovered = None;
+        match ov {
+            Overlay::NewSession {
+                tool_idx,
+                name,
+                directory,
+                group_idx,
+                prompt,
+                worktree,
+                saved_idx,
+                ..
+            } => {
+                let tool = self
+                    .status
+                    .tools
+                    .get(tool_idx)
+                    .filter(|t| t.installed)
+                    .map(|t| t.id.clone())
+                    .or_else(|| Some(self.status.default_tool.clone()));
+                let group_id = if group_idx > 0 {
+                    self.status.groups.get(group_idx - 1).map(|g| g.id.clone())
+                } else {
+                    None
+                };
+                let saved_prompt = if saved_idx > 0 {
+                    self.status
+                        .saved_prompts
+                        .get(saved_idx - 1)
+                        .map(|p| p.name.clone())
+                } else {
+                    None
+                };
+                let name_t = name.as_str().trim();
+                let dir_t = directory.as_str().trim();
+                let prompt_t = prompt.as_str().trim();
+                self.actions.push(UiAction::Rpc(Request::CreateSession {
+                    name: (!name_t.is_empty()).then(|| name_t.to_owned()),
+                    tool,
+                    directory: (!dir_t.is_empty()).then(|| dir_t.to_owned()),
+                    group_id,
+                    prompt: (!prompt_t.is_empty()).then(|| prompt_t.to_owned()),
+                    saved_prompt,
+                    worktree,
+                }));
+            }
+            Overlay::NewGroup {
+                name, directory, ..
+            } => {
+                self.actions.push(UiAction::Rpc(Request::CreateGroup {
+                    name: name.as_str().trim().to_owned(),
+                    directory: directory.as_str().trim().to_owned(),
+                }));
+            }
+            Overlay::Rename {
+                target_id,
+                is_group,
+                input,
+            } => {
+                if is_group {
+                    self.actions.push(UiAction::Rpc(Request::RenameGroup {
+                        group_id: target_id,
+                        name: input.as_str().trim().to_owned(),
+                    }));
+                } else {
+                    self.actions.push(UiAction::Rpc(Request::RenameSession {
+                        session_id: target_id,
+                        name: input.as_str().trim().to_owned(),
+                    }));
+                }
+            }
+            Overlay::ConfirmAction { kind, .. } => match kind {
+                ConfirmKind::DeleteSession { session_id } => {
+                    self.actions
+                        .push(UiAction::Rpc(Request::DeleteSession { session_id }));
+                }
+                ConfirmKind::DeleteGroup { group_id } => {
+                    self.actions
+                        .push(UiAction::Rpc(Request::DeleteGroup { group_id }));
+                }
+                ConfirmKind::RestartSession { session_id } => {
+                    self.actions
+                        .push(UiAction::Rpc(Request::RestartSession { session_id }));
+                }
+                ConfirmKind::QuitDaemon => {
+                    self.actions.push(UiAction::Rpc(Request::Quit));
+                    self.quit = true;
+                }
+            },
+            Overlay::Help { .. }
+            | Overlay::None
+            | Overlay::DiffReview(_)
+            | Overlay::ImportSessions(_)
+            | Overlay::CommandBar { .. } => {}
+        }
+        self.dirty = true;
+    }
+
+    fn open_confirm_delete_session(&mut self, session_id: String, session_name: String) {
+        self.overlay = Overlay::ConfirmAction {
+            title: format!("Delete session \"{session_name}\"?"),
+            body: "Kills PTY process and cleans up worktree if clean.".to_owned(),
+            submit_label: "Delete".to_owned(),
+            destructive: true,
+            kind: ConfirmKind::DeleteSession { session_id },
+        };
+        self.hovered = None;
+        self.dirty = true;
+    }
+
+    fn open_confirm_delete_group(&mut self, group_id: String, group_name: String) {
+        self.overlay = Overlay::ConfirmAction {
+            title: format!("Delete group \"{group_name}\"?"),
+            body: "Removes the group folder; sessions inside move to ungrouped root.".to_owned(),
+            submit_label: "Delete group".to_owned(),
+            destructive: true,
+            kind: ConfirmKind::DeleteGroup { group_id },
+        };
+        self.hovered = None;
+        self.dirty = true;
+    }
+
+    fn request_restart_session(&mut self, sess: &Session) {
+        if sess.status.is_alive() {
+            self.overlay = Overlay::ConfirmAction {
+                title: format!("Restart live session \"{}\"?", sess.name),
+                body: "Kills the running PTY and starts a fresh conversation.".to_owned(),
+                submit_label: "Restart".to_owned(),
+                destructive: true,
+                kind: ConfirmKind::RestartSession {
+                    session_id: sess.id.clone(),
+                },
+            };
+            self.hovered = None;
+            self.dirty = true;
+        } else {
+            self.actions.push(UiAction::Rpc(Request::RestartSession {
+                session_id: sess.id.clone(),
+            }));
+        }
+    }
+
+    fn open_confirm_quit_daemon(&mut self) {
+        let alive = self
+            .status
+            .sessions
+            .iter()
+            .filter(|s| !s.archived && s.status.is_alive())
+            .count();
+        let body = if alive > 0 {
+            format!(
+                "Stops veltermd and terminates {}.",
+                plural(alive, "live session", "live sessions")
+            )
+        } else {
+            "Stops veltermd daemon completely.".to_owned()
+        };
+        self.overlay = Overlay::ConfirmAction {
+            title: "Shut down veltermd daemon?".to_owned(),
+            body,
+            submit_label: "Shut down".to_owned(),
+            destructive: true,
+            kind: ConfirmKind::QuitDaemon,
+        };
+        self.hovered = None;
+        self.dirty = true;
+    }
+
+    fn jump_selection(&mut self, target: usize) {
+        if self.rail_items.is_empty() {
+            return;
+        }
+        let next = target.min(self.rail_items.len() - 1);
+        if next != self.selected_idx {
+            self.selected_idx = next;
+            if let Some(RailItem::SessionRow { sess_idx, .. }) = self.rail_items.get(next).copied()
+                && let Some(sid) = self.status.sessions.get(sess_idx).map(|s| s.id.clone())
+            {
+                self.active_session_id = Some(sid.clone());
+                self.sync_active_attachment(false);
+                self.acknowledge_if_finished(&sid);
+                self.title_dirty = true;
+            }
+            self.ensure_selected_visible();
+            self.dirty = true;
+        }
+    }
+
+    fn move_selection(&mut self, delta: isize) {
+        if self.rail_items.is_empty() {
+            return;
+        }
+        let len = self.rail_items.len() as isize;
+        let next = (self.selected_idx as isize + delta).clamp(0, len - 1) as usize;
+        self.jump_selection(next);
+    }
+
+    fn jump_to_nth_session(&mut self, n: usize) {
+        let found = self
+            .rail_items
+            .iter()
+            .enumerate()
+            .filter(|(_, it)| matches!(it, RailItem::SessionRow { .. }))
+            .nth(n)
+            .map(|(ridx, _)| ridx);
+        if let Some(ridx) = found {
+            self.jump_selection(ridx);
+        }
+    }
+
+    fn jump_next_attention_or_focus(&mut self) {
+        let len = self.rail_items.len();
+        if len > 0 {
+            for offset in 1..=len {
+                let idx = (self.selected_idx + offset) % len;
+                if let RailItem::SessionRow { sess_idx, .. } = self.rail_items[idx]
+                    && let Some(s) = self.status.sessions.get(sess_idx)
+                    && matches!(
+                        s.status,
+                        SessionStatus::Waiting | SessionStatus::Finished | SessionStatus::Errored
+                    )
+                {
+                    self.jump_selection(idx);
+                    return;
+                }
+            }
+        }
+        if self.active_session().is_some_and(|s| s.status.is_alive()) {
+            self.focus = FocusMode::Term;
+            self.dirty = true;
+        }
+    }
+
+    fn ensure_selected_visible(&mut self) {
+        let vh = self.rail_viewport[3];
+        if vh <= 1.0 {
+            return;
+        }
+        let (y, row_h) = self.rail_item_bounds(self.selected_idx);
+        let max_s = (self.rail_content_h - vh).max(0.0);
+        if y < self.rail_scroll {
+            self.rail_scroll = y.clamp(0.0, max_s);
+        } else if y + row_h > self.rail_scroll + vh {
+            self.rail_scroll = (y + row_h - vh).clamp(0.0, max_s);
+        }
+    }
+
+    fn collapse_or_jump_group(&mut self) {
+        match self.rail_items.get(self.selected_idx).copied() {
+            Some(RailItem::GroupHeader { group_idx }) => {
+                if let Some(g) = self.status.groups.get(group_idx)
+                    && !g.collapsed
+                {
+                    self.actions.push(UiAction::Rpc(Request::ToggleGroup {
+                        group_id: g.id.clone(),
+                    }));
+                }
+            }
+            Some(RailItem::SessionRow {
+                sess_idx,
+                indented: true,
+            }) => {
+                if let Some(s) = self.status.sessions.get(sess_idx)
+                    && let Some(idx) = self.rail_items.iter().position(|it| {
+                        matches!(
+                            it,
+                            RailItem::GroupHeader { group_idx }
+                                if self.status.groups.get(*group_idx).is_some_and(|g| g.id == s.group_id)
+                        )
+                    })
+                {
+                    self.selected_idx = idx;
+                    self.ensure_selected_visible();
+                    self.dirty = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn activate_selected(&mut self) {
+        match self.rail_items.get(self.selected_idx).copied() {
+            Some(RailItem::GroupHeader { group_idx }) => {
+                if let Some(gid) = self.status.groups.get(group_idx).map(|g| g.id.clone()) {
+                    self.actions
+                        .push(UiAction::Rpc(Request::ToggleGroup { group_id: gid }));
+                }
+            }
+            Some(RailItem::SessionRow { sess_idx, .. }) => {
+                let Some((sid, alive)) = self
+                    .status
+                    .sessions
+                    .get(sess_idx)
+                    .map(|s| (s.id.clone(), s.status.is_alive()))
+                else {
+                    return;
+                };
+                self.select_session_by_idx(sess_idx);
+                self.acknowledge_if_finished(&sid);
+                if alive {
+                    self.focus = FocusMode::Term;
+                } else {
+                    self.notify("DEAD", "press v to revive or R to restart");
+                }
+                self.dirty = true;
+            }
+            None => self.open_new_session_modal(None),
+        }
+    }
+
+    fn acknowledge_if_finished(&mut self, session_id: &str) {
+        if self
+            .status
+            .sessions
+            .iter()
+            .any(|s| s.id == session_id && s.status == SessionStatus::Finished)
+        {
+            self.actions.push(UiAction::Rpc(Request::AcknowledgeSession {
+                session_id: session_id.to_owned(),
+            }));
+        }
+    }
+
+    fn open_new_session_modal(&mut self, preselect_group: Option<String>) {
+        let installed = self.installed_tool_indices();
+        let tool_idx = self
+            .status
+            .tools
+            .iter()
+            .position(|t| t.installed && t.id == self.status.default_tool)
+            .or_else(|| installed.first().copied())
+            .unwrap_or(0);
+        let group_idx = preselect_group
+            .as_deref()
+            .or_else(|| self.selected_group().map(|g| g.id.as_str()))
+            .and_then(|gid| self.status.groups.iter().position(|g| g.id == gid))
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        let default_dir = if group_idx > 0
+            && !self.status.groups[group_idx - 1].directory.is_empty()
+        {
+            shorten_home(&self.status.groups[group_idx - 1].directory)
+        } else if let Some(s) = self.active_session() {
+            shorten_home(&s.directory)
+        } else {
+            shorten_home(home_dir_str())
+        };
+
+        self.overlay = Overlay::NewSession {
+            tool_idx,
+            name: TextInputState::default(),
+            directory: TextInputState::new(default_dir),
+            dir_edited: false,
+            group_idx,
+            prompt: TextInputState::default(),
+            worktree: false,
+            saved_idx: 0,
+            field: 1,
+            scroll_y: 0.0,
+        };
+        self.hovered = None;
+        self.dirty = true;
+    }
+
+    fn open_new_group_modal(&mut self) {
+        let dir = self
+            .active_session()
+            .map(|s| shorten_home(&s.directory))
+            .unwrap_or_else(|| shorten_home(home_dir_str()));
+        self.overlay = Overlay::NewGroup {
+            name: TextInputState::default(),
+            directory: TextInputState::new(dir),
+            field: 0,
+        };
+        self.hovered = None;
+        self.dirty = true;
+    }
+
+    fn open_rename_modal(&mut self) {
+        match self.rail_items.get(self.selected_idx).copied() {
+            Some(RailItem::GroupHeader { group_idx }) => {
+                if let Some(g) = self.status.groups.get(group_idx) {
+                    self.overlay = Overlay::Rename {
+                        target_id: g.id.clone(),
+                        is_group: true,
+                        input: TextInputState::new(g.name.clone()),
+                    };
+                    self.hovered = None;
+                    self.dirty = true;
+                }
+            }
+            Some(RailItem::SessionRow { sess_idx, .. }) => {
+                if let Some(s) = self.status.sessions.get(sess_idx) {
+                    self.overlay = Overlay::Rename {
+                        target_id: s.id.clone(),
+                        is_group: false,
+                        input: TextInputState::new(s.name.clone()),
+                    };
+                    self.hovered = None;
+                    self.dirty = true;
+                }
+            }
+            None => {}
+        }
+    }
+
+    fn spawn_quick_shell(&mut self) {
+        let dir = self
+            .active_session()
+            .map(|s| s.directory.clone())
+            .or_else(|| {
+                self.selected_group()
+                    .filter(|g| !g.directory.is_empty())
+                    .map(|g| g.directory.clone())
+            })
+            .unwrap_or_else(|| home_dir_str().to_owned());
+        let group_id = self
+            .selected_group()
+            .map(|g| g.id.clone())
+            .or_else(|| self.active_session().map(|s| s.group_id.clone()))
+            .filter(|id| !id.is_empty());
+        self.actions.push(UiAction::Rpc(Request::CreateSession {
+            name: None,
+            tool: Some("shell".to_owned()),
+            directory: Some(dir),
+            group_id,
+            prompt: None,
+            saved_prompt: None,
+            worktree: false,
+        }));
+    }
+
+    fn cycle_theme(&mut self) {
+        self.theme = self.theme.next();
+        self.actions.push(UiAction::SaveTheme(self.theme));
+        self.notify("THEME", self.theme.name());
+        self.dirty = true;
+    }
+
+    pub fn populate_bench_data(&mut self) {
+        self.connected = true;
+        self.status = DaemonStatus {
+            groups: vec![
+                Group {
+                    id: "g1".into(),
+                    name: "workspace".into(),
+                    directory: "/home/user/projects".into(),
+                    collapsed: false,
+                },
+                Group {
+                    id: "g2".into(),
+                    name: "homelab".into(),
+                    directory: "/home/user/projects/k8s".into(),
+                    collapsed: false,
+                },
+            ],
+            sessions: vec![
+                Session {
+                    id: "s1".into(),
+                    name: "velterm-vk".into(),
+                    tool: "claude".into(),
+                    group_id: "g1".into(),
+                    directory: "/home/user/projects/velterm".into(),
+                    agent_session_id: None,
+                    worktree_branch: Some("ag/velterm-vk".into()),
+                    worktree_repo: None,
+                    status: SessionStatus::Working,
+                    summary: "Building 1-draw-call embedded terminal".into(),
+                    archived: false,
+                    created_at: now_secs().saturating_sub(120),
+                    updated_at: now_secs(),
+                },
+                Session {
+                    id: "s2".into(),
+                    name: "vellum-icons".into(),
+                    tool: "agy".into(),
+                    group_id: "g1".into(),
+                    directory: "/home/user/projects/vellum".into(),
+                    agent_session_id: None,
+                    worktree_branch: None,
+                    worktree_repo: None,
+                    status: SessionStatus::Waiting,
+                    summary: "Approve cargo test run?".into(),
+                    archived: false,
+                    created_at: now_secs().saturating_sub(420),
+                    updated_at: now_secs().saturating_sub(15),
+                },
+                Session {
+                    id: "s3".into(),
+                    name: "ingress-audit".into(),
+                    tool: "opencode".into(),
+                    group_id: "g2".into(),
+                    directory: "/home/user/projects/k8s".into(),
+                    agent_session_id: None,
+                    worktree_branch: None,
+                    worktree_repo: None,
+                    status: SessionStatus::Finished,
+                    summary: "Verified all 4 Traefik routes".into(),
+                    archived: false,
+                    created_at: now_secs().saturating_sub(900),
+                    updated_at: now_secs().saturating_sub(90),
+                },
+            ],
+            tools: vec![ToolInfo {
+                id: "claude".into(),
+                label: "Claude Code".into(),
+                badge: "CL".into(),
+                command: "claude".into(),
+                installed: true,
+                is_shell: false,
+            }],
+            saved_prompts: Vec::new(),
+            default_tool: "claude".into(),
+            window_open: true,
+            revision: 1,
+            protocol_version: velterm_core::protocol::PROTOCOL_VERSION,
+        };
+        self.rebuild_rail();
+        self.active_session_id = Some("s1".into());
+    }
+
+    pub fn build_draw_list(
+        &mut self,
+        text: &mut TextEngine,
+        dl: &mut DrawList,
+        term: Option<&EmbeddedTerm>,
+    ) {
+        let w = self.width as f32;
+        let h = self.height as f32;
+        let s = self.scale;
+        let pal = self.theme.palette();
+
+        self.recompute_layout_metrics();
+        let (cw, ch) = cell_metrics(text, self.term_font_px);
+        self.cell_w = cw;
+        self.cell_h = ch;
+
+        dl.begin(w, h);
+        self.hits.clear();
+        self.any_visible_throbber = false;
+
+        let rail_w = if self.show_rail {
+            (self.rail_width_logical * s).min(w * 0.48).round()
+        } else {
+            0.0
+        };
+        let main_x = rail_w;
+        let main_w = (w - rail_w).max(1.0);
+        let header_h = (HEADER_H * s).round();
+        let bar_h = (BAR_H * s).round();
+        let dock_y = (h - bar_h).max(header_h + 40.0);
+
+        let focused = self.window_focused;
+        let op = &self.opacity;
+        let alphas = ZoneAlphas {
+            terminal: op.effective(op.content, focused),
+            rail: op.effective(op.rail, focused),
+            header: op.effective(op.header, focused),
+            bar: op.effective(op.bar, focused),
+            overlays: op.effective(op.overlays, focused),
+            scrim: op.scrim.clamp(0.0, 1.0),
+            cell_bg: op.cell_bg.clamp(0.0, 1.0),
+        };
+
+        let mut ctx = RenderCtx {
+            text,
+            dl,
+            pal: &pal,
+            s,
+            alphas,
+        };
+
+        if self.show_rail {
+            self.draw_rail(&mut ctx, rail_w, dock_y, header_h);
+            let div_active = self.dragging_divider
+                || matches!(self.hovered, Some(HitTarget::RailDivider));
+            let div_col = if div_active {
+                to_u32(ctx.pal.acc)
+            } else {
+                to_u32(ctx.pal.bdr)
+            };
+            let div_w = if div_active {
+                (1.5 * s).max(1.5)
+            } else {
+                (1.0 * s).max(1.0)
+            };
+            ctx.dl.rect(rail_w - div_w, 0.0, div_w, dock_y, R_NONE, div_col);
+            self.hits.push(
+                [rail_w - 4.0 * s, 0.0, 8.0 * s, dock_y],
+                HitTarget::RailDivider,
+            );
+        }
+
+        self.draw_main_header(&mut ctx, main_x, main_w, header_h);
+
+        let offline_h = if self.connected {
+            0.0
+        } else {
+            let bh = (OFFLINE_BANNER_H * s).round();
+            self.draw_offline_banner(&mut ctx, [main_x, header_h, main_w, bh]);
+            bh
+        };
+        let pane_top = header_h + offline_h;
+        let pane_bg_h = (dock_y - pane_top).max(0.0);
+        if pane_bg_h > 0.0 {
+            ctx.dl.rect(
+                main_x,
+                pane_top,
+                main_w,
+                pane_bg_h,
+                R_NONE,
+                to_u32(with_alpha(ctx.pal.bg, ctx.alphas.terminal)),
+            );
+        }
+
+        self.hits.push(
+            [main_x, pane_top, main_w, (dock_y - pane_top).max(1.0)],
+            HitTarget::TermArea,
+        );
+
+        let active_idx = self
+            .active_session_id
+            .as_deref()
+            .and_then(|id| self.status.sessions.iter().position(|s| s.id == id));
+
+        let pane_rect = [main_x, pane_top, main_w, (dock_y - pane_top).max(40.0)];
+        if let Some(aidx) = active_idx {
+            let alive = self.status.sessions[aidx].status.is_alive();
+            if alive {
+                if let Some(t) = term {
+                    t.draw(
+                        ctx.text,
+                        ctx.dl,
+                        ctx.pal,
+                        self.term_rect,
+                        self.term_font_px,
+                        s,
+                        self.focus == FocusMode::Term,
+                        ctx.alphas.terminal,
+                        ctx.alphas.cell_bg,
+                    );
+                } else if let Some(err) = self.attach_error.clone() {
+                    self.draw_center_notice(&mut ctx, pane_rect, "Attach failed", &err, false);
+                } else {
+                    let msg = format!(
+                        "Connecting to {}…",
+                        self.status.sessions[aidx].name
+                    );
+                    self.draw_center_notice(&mut ctx, pane_rect, "Attaching", &msg, false);
+                }
+            } else {
+                let sname = self.status.sessions[aidx].name.clone();
+                let detail = self
+                    .attach_error
+                    .as_deref()
+                    .unwrap_or("Session stopped. Conversation history is preserved.")
+                    .to_owned();
+                self.draw_center_notice(&mut ctx, pane_rect, &sname, &detail, true);
+            }
+        } else {
+            self.draw_welcome_surface(&mut ctx, pane_rect);
+        }
+
+        // Single unified 26px Vim status + echo / command bar.
+        self.draw_bottom_dock(&mut ctx, w, dock_y, bar_h, term);
+
+        if !matches!(self.overlay, Overlay::None | Overlay::CommandBar { .. }) {
+            self.draw_overlay(&mut ctx, w, h);
+        }
+    }
+
+    fn draw_offline_banner(&mut self, ctx: &mut RenderCtx<'_>, rect: [f32; 4]) {
+        let RenderCtx {
+            text,
+            dl,
+            pal,
+            s,
+            alphas,
+        } = ctx;
+        let s = *s;
+        let alphas = *alphas;
+        let [x, y, w, h] = rect;
+        let bdr = (1.0 * s).max(1.0);
+        let bg = mix_rgba(pal.sec, pal.err, if pal.light { 0.14 } else { 0.18 });
+        dl.rect(x, y, w, h, R_NONE, to_u32(with_alpha(bg, alphas.header)));
+        dl.rect(x, y + h - bdr, w, bdr, R_NONE, to_u32(with_alpha(pal.err, 0.65)));
+
+        let btn_lbl = "Respawn daemon";
+        let btn_px = TEXT_XS * s;
+        let btn_w = text.measure(FontFace::MonoBold, btn_px, btn_lbl) + 18.0 * s;
+        let btn_h = (h - 10.0 * s).max(20.0 * s);
+        let btn_x = x + w - btn_w - 12.0 * s;
+        let btn_y = y + (h - btn_h) * 0.5;
+        let hov = matches!(self.hovered, Some(HitTarget::OfflineRespawnBtn));
+        let btn_fill = to_u32(if hov {
+            with_alpha(pal.err, 0.88)
+        } else {
+            pal.err
+        });
+        let btn_fg = if pal.light {
+            rgba(0xff, 0xff, 0xff, 255)
+        } else {
+            to_u32(pal.acc_fg)
+        };
+        dl.rect_bordered(
+            btn_x,
+            btn_y,
+            btn_w,
+            btn_h,
+            R_CTRL * s,
+            btn_fill,
+            bdr,
+            to_u32(pal.err),
+        );
+        text.draw_line(
+            dl,
+            FontFace::MonoBold,
+            btn_px,
+            btn_x + 9.0 * s,
+            baseline_center(btn_y, btn_h, btn_px),
+            btn_w - 12.0 * s,
+            btn_fg,
+            btn_lbl,
+        );
+        self.hits
+            .push([btn_x, btn_y, btn_w, btn_h], HitTarget::OfflineRespawnBtn);
+
+        let msg_px = TEXT_SM * s;
+        let msg_w = (btn_x - x - 24.0 * s).max(40.0 * s);
+        text.draw_elided(
+            dl,
+            FontFace::Mono,
+            msg_px,
+            x + 12.0 * s,
+            baseline_center(y, h, msg_px),
+            msg_w,
+            to_u32(pal.fg),
+            "Disconnected from veltermd — retrying automatically",
+        );
+    }
+
+    fn hover_hint(&self) -> Option<&'static str> {
+        match self.hovered {
+            Some(
+                HitTarget::RailNewSessionBtn
+                | HitTarget::RailEmptyNewSessionBtn
+                | HitTarget::WelcomeNewSessionBtn,
+            ) => Some("n · New session"),
+            Some(HitTarget::RailNewGroupBtn | HitTarget::WelcomeNewGroupBtn) => {
+                Some("g · New group")
+            }
+            Some(HitTarget::RailImportBtn | HitTarget::WelcomeImportBtn) => {
+                Some("Shift+I · Import sessions")
+            }
+            Some(HitTarget::WelcomeNewShellBtn) => Some("Shift+T · Quick shell"),
+            Some(HitTarget::ToggleRail) => Some("Ctrl+Shift+B · Toggle rail"),
+            Some(HitTarget::ActionDiff) => Some("Ctrl+Shift+D · Diff review"),
+            Some(HitTarget::ActionKillOrRevive | HitTarget::NoticeRevive) => {
+                Some("v · Revive session")
+            }
+            Some(HitTarget::NoticeRestart) => Some("R · Restart fresh"),
+            Some(HitTarget::NoticeDelete) => Some("Shift+D · Delete session"),
+            Some(HitTarget::ThemeBtn) => Some("t · Cycle theme"),
+            Some(HitTarget::HelpBtn) => Some("? · Keybindings"),
+            Some(HitTarget::GroupAddBtn(_)) => Some("New session in group"),
+            Some(HitTarget::OfflineRespawnBtn) => Some(":reconnect · Respawn daemon"),
+            _ => None,
+        }
+    }
+
+    fn draw_bottom_dock(
+        &mut self,
+        ctx: &mut RenderCtx<'_>,
+        w: f32,
+        dock_y: f32,
+        bar_h: f32,
+        term: Option<&EmbeddedTerm>,
+    ) {
+        let RenderCtx {
+            text,
+            dl,
+            pal,
+            s,
+            alphas,
+        } = ctx;
+        let s = *s;
+        let alphas = *alphas;
+        let bdr = (1.0 * s).max(1.0);
+        let cmd_active = matches!(self.overlay, Overlay::CommandBar { .. });
+
+        if cmd_active {
+            // Click anywhere above the bar to dismiss command mode cleanly.
+            self.hits.push([0.0, 0.0, w, dock_y], HitTarget::ModalBackdrop);
+            let hovered_row = match self.hovered {
+                Some(HitTarget::CmdBarRow(i)) => Some(i),
+                _ => None,
+            };
+            let bar_rect = [0.0, dock_y, w, bar_h];
+            let mut cmd_pal = *(*pal);
+            cmd_pal.bg = with_alpha(pal.bg, alphas.bar);
+            cmd_pal.sec = with_alpha(pal.sec, alphas.overlays);
+            if alphas.overlays < 0.999 {
+                cmd_pal.sel = with_alpha(pal.sel, (pal.sel[3] * alphas.overlays).max(0.22));
+                cmd_pal.hov = with_alpha(pal.hov, (pal.hov[3] * alphas.overlays).max(0.22));
+            }
+            let layout = self.cmdbar.draw_docked(
+                text,
+                dl,
+                &cmd_pal,
+                bar_rect,
+                dock_y,
+                s,
+                true,
+                None,
+                "",
+                hovered_row,
+            );
+            self.hits.push(layout.bar_rect, HitTarget::ModalBody);
+            if let Some(dr) = layout.drawer_rect {
+                self.hits.push(dr, HitTarget::ModalBody);
+            }
+            for (rect, idx) in layout.row_rects {
+                self.hits.push(rect, HitTarget::CmdBarRow(idx));
+            }
+            return;
+        }
+
+        // Single unified 26px Vim status + echo bar.
+        dl.rect(
+            0.0,
+            dock_y,
+            w,
+            bar_h,
+            R_NONE,
+            to_u32(with_alpha(pal.sec, alphas.bar)),
+        );
+        dl.rect(0.0, dock_y, w, bdr, R_NONE, to_u32(pal.bdr));
+
+        let xs_px = TEXT_XS * s;
+        let baseline = baseline_center(dock_y, bar_h, xs_px);
+
+        // Left: mode pill (solid pal.acc in TERM, quiet pal.sel in NAV — no double border).
+        let (mode_label, mode_bg, mode_fg) = match self.focus {
+            FocusMode::Term => ("TERM", to_u32(pal.acc), to_u32(pal.acc_fg)),
+            FocusMode::Nav => ("NAV", zone_tint_u32(pal.sel, alphas.bar), to_u32(pal.fg)),
+        };
+        let mode_w = (text.measure(FontFace::MonoBold, xs_px, mode_label) + 18.0 * s)
+            .max(52.0 * s);
+        dl.rect(0.0, dock_y + bdr, mode_w, bar_h - bdr, R_NONE, mode_bg);
+        text.draw_line(
+            dl,
+            FontFace::MonoBold,
+            xs_px,
+            9.0 * s,
+            baseline,
+            mode_w - 10.0 * s,
+            mode_fg,
+            mode_label,
+        );
+
+        // Right cluster: Help (12px), Theme (12px + name), individually colored status counters.
+        let help_rect = [w - 28.0 * s, dock_y + 3.0 * s, 22.0 * s, bar_h - 6.0 * s];
+        let help_hov = matches!(self.hovered, Some(HitTarget::HelpBtn));
+        if help_hov {
+            dl.rect(
+                help_rect[0],
+                help_rect[1],
+                help_rect[2],
+                help_rect[3],
+                R_CTRL * s,
+                zone_tint_u32(pal.hov, alphas.bar),
+            );
+        }
+        draw_icon_centered(
+            text,
+            dl,
+            AgIcon::Help,
+            help_rect[0] + help_rect[2] * 0.5,
+            help_rect[1] + help_rect[3] * 0.5,
+            12.0,
+            s,
+            to_u32(if help_hov { pal.fg } else { pal.mut_fg }),
+        );
+        self.hits.push(help_rect, HitTarget::HelpBtn);
+
+        let theme_name = self.theme.name();
+        let theme_w = text.measure(FontFace::Mono, xs_px, theme_name) + 28.0 * s;
+        let theme_x = help_rect[0] - theme_w - 4.0 * s;
+        let theme_rect = [theme_x, dock_y + 3.0 * s, theme_w, bar_h - 6.0 * s];
+        let theme_hov = matches!(self.hovered, Some(HitTarget::ThemeBtn));
+        if theme_hov {
+            dl.rect(
+                theme_rect[0],
+                theme_rect[1],
+                theme_rect[2],
+                theme_rect[3],
+                R_CTRL * s,
+                zone_tint_u32(pal.hov, alphas.bar),
+            );
+        }
+        draw_icon_centered(
+            text,
+            dl,
+            AgIcon::Theme,
+            theme_x + 11.0 * s,
+            dock_y + bar_h * 0.5,
+            12.0,
+            s,
+            to_u32(if theme_hov { pal.fg } else { pal.mut_fg }),
+        );
+        text.draw_line(
+            dl,
+            FontFace::Mono,
+            xs_px,
+            theme_x + 21.0 * s,
+            baseline,
+            theme_w - 24.0 * s,
+            to_u32(if theme_hov { pal.fg } else { pal.mut_fg }),
+            theme_name,
+        );
+        self.hits.push(theme_rect, HitTarget::ThemeBtn);
+
+        let c = self.status.counts();
+        let mut stat_segs: Vec<(String, u32)> = Vec::with_capacity(6);
+        if !self.connected {
+            stat_segs.push(("offline".to_owned(), to_u32(pal.err)));
+        } else if c.total == 0 {
+            stat_segs.push(("0 sessions".to_owned(), to_u32(pal.mut_fg)));
+        } else {
+            if c.working > 0 {
+                stat_segs.push((
+                    format!("{}w", c.working),
+                    status_color(SessionStatus::Working, pal),
+                ));
+            }
+            if c.waiting > 0 {
+                stat_segs.push((
+                    format!("{}!", c.waiting),
+                    status_color(SessionStatus::Waiting, pal),
+                ));
+            }
+            if c.finished > 0 {
+                stat_segs.push((
+                    format!("{}✓", c.finished),
+                    status_color(SessionStatus::Finished, pal),
+                ));
+            }
+            if c.errored > 0 {
+                stat_segs.push((
+                    format!("{}×", c.errored),
+                    status_color(SessionStatus::Errored, pal),
+                ));
+            }
+            if c.idle > 0 {
+                stat_segs.push((
+                    format!("{}i", c.idle),
+                    status_color(SessionStatus::Idle, pal),
+                ));
+            }
+            if c.dead > 0 {
+                stat_segs.push((
+                    format!("{}⊘", c.dead),
+                    status_color(SessionStatus::Dead, pal),
+                ));
+            }
+        }
+        let seg_gap = 6.0 * s;
+        let seg_widths: Vec<f32> = stat_segs
+            .iter()
+            .map(|(txt, _)| text.measure(FontFace::Mono, xs_px, txt))
+            .collect();
+        let stats_w: f32 = seg_widths.iter().sum::<f32>()
+            + seg_gap * (stat_segs.len().saturating_sub(1) as f32);
+        let stats_x = theme_x - stats_w - 14.0 * s;
+        if stats_x > mode_w + 80.0 * s {
+            let mut sx = stats_x;
+            for ((txt, col), sw) in stat_segs.iter().zip(seg_widths.iter()) {
+                text.draw_line(
+                    dl,
+                    FontFace::Mono,
+                    xs_px,
+                    sx,
+                    baseline,
+                    *sw + 4.0 * s,
+                    *col,
+                    txt,
+                );
+                sx += *sw + seg_gap;
+            }
+            dl.rect(
+                theme_x - 6.0 * s,
+                dock_y + 6.0 * s,
+                bdr,
+                bar_h - 12.0 * s,
+                R_NONE,
+                to_u32(pal.bdr),
+            );
+        }
+
+        // Left context: active tool name (plain pal.mut_fg, no boxed badge), cols×rows, ↑N.
+        let right_edge = (stats_x - 12.0 * s).max(mode_w + 40.0 * s);
+        let mut lx = mode_w + 10.0 * s;
+        if let Some(sess) = self.active_session() {
+            let tool_label = find_tool(&sess.tool)
+                .map(|t| t.label)
+                .unwrap_or(sess.tool.as_str());
+            let tw = text.measure(FontFace::Mono, xs_px, tool_label);
+            if lx + tw < right_edge {
+                text.draw_line(
+                    dl,
+                    FontFace::Mono,
+                    xs_px,
+                    lx,
+                    baseline,
+                    tw + 4.0 * s,
+                    to_u32(pal.mut_fg),
+                    tool_label,
+                );
+                lx += tw + 12.0 * s;
+            }
+            if let Some(t) = term
+                && sess.status.is_alive()
+            {
+                let grid = format!("{}×{}", t.cols, t.rows);
+                let gw = text.measure(FontFace::Mono, xs_px, &grid);
+                if lx + gw < right_edge {
+                    text.draw_line(
+                        dl,
+                        FontFace::Mono,
+                        xs_px,
+                        lx,
+                        baseline,
+                        gw + 4.0 * s,
+                        to_u32(pal.mut_fg),
+                        &grid,
+                    );
+                    lx += gw + 10.0 * s;
+                }
+                let sb_off = t.scrollback_offset();
+                if sb_off > 0 {
+                    let sb_txt = format!("↑{sb_off}");
+                    let sbw = text.measure(FontFace::MonoBold, xs_px, &sb_txt);
+                    if lx + sbw < right_edge {
+                        text.draw_line(
+                            dl,
+                            FontFace::MonoBold,
+                            xs_px,
+                            lx,
+                            baseline,
+                            sbw + 4.0 * s,
+                            to_u32(pal.fg),
+                            &sb_txt,
+                        );
+                        lx += sbw + 10.0 * s;
+                    }
+                }
+            } else {
+                let st_txt = format!("{} {}", sess.status.glyph(), sess.status.as_str());
+                let st_w = text.measure(FontFace::Mono, xs_px, &st_txt);
+                if lx + st_w < right_edge {
+                    text.draw_line(
+                        dl,
+                        FontFace::Mono,
+                        xs_px,
+                        lx,
+                        baseline,
+                        st_w + 4.0 * s,
+                        status_color(sess.status, pal),
+                        &st_txt,
+                    );
+                    lx += st_w + 10.0 * s;
+                }
+            }
+        }
+
+        // Middle echo slot: active toast OR hover hint, else quiet (or ": command · ? help" when empty).
+        let now = Instant::now();
+        if let Some(t) = &self.toast
+            && t.is_expired(now)
+        {
+            self.toast = None;
+        }
+        let mid_x = lx + if self.active_session().is_some() { 4.0 * s } else { 0.0 };
+        let mid_w = (right_edge - mid_x).max(0.0);
+        if mid_w > 32.0 * s {
+            if let Some(toast) = &self.toast {
+                let tag_col = if toast.is_error {
+                    to_u32(pal.err)
+                } else {
+                    to_u32(pal.fg)
+                };
+                let body_col = if toast.is_error {
+                    to_u32(pal.err)
+                } else {
+                    to_u32(pal.mut_fg)
+                };
+                let bracket = format!("[{}]", toast.tag);
+                let tw = text.draw_line(
+                    dl,
+                    FontFace::MonoBold,
+                    xs_px,
+                    mid_x,
+                    baseline,
+                    mid_w.min(110.0 * s),
+                    tag_col,
+                    &bracket,
+                );
+                let rem = (mid_w - tw - 6.0 * s).max(0.0);
+                if rem > 16.0 * s {
+                    text.draw_elided(
+                        dl,
+                        FontFace::Mono,
+                        xs_px,
+                        mid_x + tw + 6.0 * s,
+                        baseline,
+                        rem,
+                        body_col,
+                        &toast.detail,
+                    );
+                }
+            } else if let Some(hh) = self.hover_hint() {
+                text.draw_elided(
+                    dl,
+                    FontFace::Mono,
+                    xs_px,
+                    mid_x,
+                    baseline,
+                    mid_w,
+                    to_u32(pal.mut_fg),
+                    hh,
+                );
+            } else if self.active_session().is_none() {
+                text.draw_elided(
+                    dl,
+                    FontFace::Mono,
+                    xs_px,
+                    mid_x,
+                    baseline,
+                    mid_w,
+                    to_u32(pal.ph),
+                    ": command · ? help",
+                );
+            }
+        }
+
+        // Clicking the status/echo bar opens command mode cleanly.
+        if right_edge > mode_w {
+            self.hits
+                .push([mode_w, dock_y, right_edge - mode_w, bar_h], HitTarget::CmdBarOpen);
+        }
+    }
+
+    fn draw_rail(&mut self, ctx: &mut RenderCtx<'_>, rail_w: f32, h: f32, header_h: f32) {
+        let RenderCtx {
+            text,
+            dl,
+            pal,
+            s,
+            alphas,
+        } = ctx;
+        let s = *s;
+        let rail_a = alphas.rail;
+        let bdr = (1.0 * s).max(1.0);
+        dl.rect(0.0, 0.0, rail_w, h, R_NONE, to_u32(with_alpha(pal.sec, rail_a)));
+        dl.rect(0.0, header_h - bdr, rail_w, bdr, R_NONE, to_u32(pal.bdr));
+
+        draw_icon_centered(
+            text,
+            dl,
+            AgIcon::BrandMark,
+            18.0 * s,
+            header_h * 0.5,
+            16.0,
+            s,
+            to_u32(pal.fg),
+        );
+        let brand_px = TEXT_LG * s;
+        text.draw_line(
+            dl,
+            FontFace::MonoBold,
+            brand_px,
+            32.0 * s,
+            baseline_center(0.0, header_h, brand_px),
+            (rail_w - 115.0 * s).max(20.0 * s),
+            to_u32(pal.fg),
+            "velterm",
+        );
+
+        let btn_sz = 24.0 * s;
+        let btn_y = (header_h - btn_sz) * 0.5;
+        let mut bx = rail_w - 8.0 * s - btn_sz;
+
+        // Rail header icon buttons: Import (Shift+I), New Group (g), New Session (n).
+        // Theme switcher lives exclusively in the bottom statusline.
+        for (icon, target) in [
+            (AgIcon::Import, HitTarget::RailImportBtn),
+            (AgIcon::Folder, HitTarget::RailNewGroupBtn),
+            (AgIcon::Plus, HitTarget::RailNewSessionBtn),
+        ] {
+            let rect = [bx, btn_y, btn_sz, btn_sz];
+            let hov = self.hovered.as_ref() == Some(&target);
+            if hov {
+                dl.rect(
+                    rect[0],
+                    rect[1],
+                    rect[2],
+                    rect[3],
+                    R_CTRL * s,
+                    zone_tint_u32(pal.hov, rail_a),
+                );
+            }
+            draw_icon_centered(
+                text,
+                dl,
+                icon,
+                bx + btn_sz * 0.5,
+                btn_y + btn_sz * 0.5,
+                14.0,
+                s,
+                to_u32(if hov { pal.fg } else { pal.mut_fg }),
+            );
+            self.hits.push(rect, target);
+            bx -= btn_sz + 2.0 * s;
+        }
+
+        let list_y = header_h;
+        let list_h = (h - header_h).max(1.0);
+        self.rail_viewport = [0.0, list_y, rail_w, list_h];
+
+        let group_h = (GROUP_ROW_H * s).round();
+        let sess_h = (SESS_ROW_H * s).round();
+        let mut total_h = RAIL_TOP_PAD * s;
+        for &item in &self.rail_items {
+            total_h += match item {
+                RailItem::GroupHeader { .. } => group_h,
+                RailItem::SessionRow { .. } => sess_h,
+            };
+        }
+        total_h += 8.0 * s;
+        self.rail_content_h = total_h;
+        let max_scroll = (total_h - list_h).max(0.0);
+        self.rail_scroll = self.rail_scroll.clamp(0.0, max_scroll);
+
+        dl.push_clip(0.0, list_y, rail_w - bdr, list_h);
+
+        let active_drag = self.rail_drag.as_ref().filter(|d| d.active).cloned();
+        let drop_marker_idx = active_drag
+            .as_ref()
+            .filter(|d| !d.drop_to_root)
+            .map(|d| d.drop_rail_idx);
+
+        if self.rail_items.is_empty() {
+            let btn_w = (rail_w - 28.0 * s).max(80.0 * s);
+            let btn_h = 32.0 * s;
+            let bx = 14.0 * s;
+            let by = list_y + 18.0 * s;
+            let hov = matches!(self.hovered, Some(HitTarget::RailEmptyNewSessionBtn));
+            dl.rect_bordered(
+                bx,
+                by,
+                btn_w,
+                btn_h,
+                R_CTRL * s,
+                zone_tint_u32(if hov { pal.sel } else { pal.bg }, rail_a),
+                bdr,
+                to_u32(pal.bdr),
+            );
+            let sm_px = TEXT_SM * s;
+            text.draw_elided(
+                dl,
+                FontFace::Mono,
+                sm_px,
+                bx + 12.0 * s,
+                baseline_center(by, btn_h, sm_px),
+                btn_w - 24.0 * s,
+                to_u32(if hov { pal.fg } else { pal.mut_fg }),
+                "+ New session (n)",
+            );
+            self.hits.push_clipped(
+                [bx, by, btn_w, btn_h],
+                self.rail_viewport,
+                HitTarget::RailEmptyNewSessionBtn,
+            );
+        } else {
+            let now = now_secs();
+            let xs_px = TEXT_XS * s;
+            let md_px = TEXT_MD * s;
+            let mut cy = list_y + RAIL_TOP_PAD * s - self.rail_scroll;
+
+            for idx in 0..self.rail_items.len() {
+                if drop_marker_idx == Some(idx) {
+                    dl.rect(
+                        8.0 * s,
+                        cy - bdr,
+                        rail_w - 16.0 * s,
+                        (ACCENT_BAR_W * s).max(2.0),
+                        1.0 * s,
+                        to_u32(pal.acc),
+                    );
+                }
+                let item = self.rail_items[idx];
+                match item {
+                    RailItem::GroupHeader { group_idx } => {
+                        if cy + group_h >= list_y
+                            && cy <= list_y + list_h
+                            && let Some(g) = self.status.groups.get(group_idx)
+                        {
+                            let is_sel =
+                                idx == self.selected_idx && self.focus == FocusMode::Nav;
+                            let target = HitTarget::GroupRow(group_idx);
+                            let is_hov = self.hovered.as_ref() == Some(&target);
+                            if is_sel || is_hov {
+                                dl.rect(
+                                    6.0 * s,
+                                    cy + 1.0 * s,
+                                    rail_w - 13.0 * s,
+                                    group_h - 2.0 * s,
+                                    R_CTRL * s,
+                                    zone_tint_u32(if is_sel { pal.sel } else { pal.hov }, rail_a),
+                                );
+                            }
+                            if is_sel {
+                                dl.rect(
+                                    6.0 * s,
+                                    cy + 4.0 * s,
+                                    (ACCENT_BAR_W * s).max(2.0),
+                                    group_h - 8.0 * s,
+                                    1.0 * s,
+                                    to_u32(pal.acc),
+                                );
+                            }
+                            let chev = if g.collapsed {
+                                AgIcon::ChevronRight
+                            } else {
+                                AgIcon::ChevronDown
+                            };
+                            draw_icon_centered(
+                                text,
+                                dl,
+                                chev,
+                                15.0 * s,
+                                cy + group_h * 0.5,
+                                11.0,
+                                s,
+                                to_u32(pal.mut_fg),
+                            );
+                            let count = self
+                                .status
+                                .sessions
+                                .iter()
+                                .filter(|s| !s.archived && s.group_id == g.id)
+                                .count();
+                            let count_str = format!("({count})");
+                            let count_w = text.measure(FontFace::Mono, xs_px, &count_str) + 6.0 * s;
+                            let add_rect = [
+                                rail_w - 28.0 * s,
+                                cy + 4.0 * s,
+                                20.0 * s,
+                                group_h - 8.0 * s,
+                            ];
+                            let name_max = (add_rect[0] - count_w - 28.0 * s).max(20.0 * s);
+                            let upper = g.name.to_ascii_uppercase();
+                            let g_base = baseline_center(cy, group_h, xs_px);
+                            let nw = text.draw_elided(
+                                dl,
+                                FontFace::Mono,
+                                xs_px,
+                                25.0 * s,
+                                g_base,
+                                name_max,
+                                to_u32(if is_sel { pal.fg } else { pal.mut_fg }),
+                                &upper,
+                            );
+                            text.draw_line(
+                                dl,
+                                FontFace::Mono,
+                                xs_px,
+                                25.0 * s + nw + 5.0 * s,
+                                g_base,
+                                count_w,
+                                to_u32(pal.mut_fg),
+                                &count_str,
+                            );
+                            let add_target = HitTarget::GroupAddBtn(group_idx);
+                            let add_hov = self.hovered.as_ref() == Some(&add_target);
+                            if add_hov {
+                                dl.rect(
+                                    add_rect[0],
+                                    add_rect[1],
+                                    add_rect[2],
+                                    add_rect[3],
+                                    R_CTRL * s,
+                                    zone_tint_u32(pal.hov, rail_a),
+                                );
+                            }
+                            draw_icon_centered(
+                                text,
+                                dl,
+                                AgIcon::Plus,
+                                add_rect[0] + add_rect[2] * 0.5,
+                                add_rect[1] + add_rect[3] * 0.5,
+                                11.0,
+                                s,
+                                to_u32(if add_hov { pal.fg } else { pal.mut_fg }),
+                            );
+                            self.hits.push_clipped(
+                                [0.0, cy, rail_w - 30.0 * s, group_h],
+                                self.rail_viewport,
+                                target,
+                            );
+                            self.hits
+                                .push_clipped(add_rect, self.rail_viewport, add_target);
+                        }
+                        cy += group_h;
+                    }
+                    RailItem::SessionRow { sess_idx, indented } => {
+                        if cy + sess_h >= list_y
+                            && cy <= list_y + list_h
+                            && let Some(sess) = self.status.sessions.get(sess_idx)
+                        {
+                            let is_active =
+                                self.active_session_id.as_deref() == Some(sess.id.as_str());
+                            let is_sel = idx == self.selected_idx;
+                            let target = HitTarget::SessionRow(sess_idx);
+                            let is_hov = self.hovered.as_ref() == Some(&target);
+                            let is_drag_src = active_drag
+                                .as_ref()
+                                .is_some_and(|d| d.sess_id == sess.id);
+                            let dim = if is_drag_src { 0.38 } else { 1.0 };
+
+                            let row_x = if indented { 10.0 * s } else { 6.0 * s };
+                            let row_w = rail_w - row_x - 8.0 * s;
+
+                            if is_active || is_sel || is_hov {
+                                let base = if is_active || (is_sel && self.focus == FocusMode::Nav)
+                                {
+                                    zone_tint_u32(pal.sel, rail_a)
+                                } else {
+                                    zone_tint_u32(pal.hov, rail_a)
+                                };
+                                let fill = modulate_alpha(base, dim);
+                                dl.rect(
+                                    row_x,
+                                    cy + 1.0 * s,
+                                    row_w,
+                                    sess_h - 2.0 * s,
+                                    R_CTRL * s,
+                                    fill,
+                                );
+                            }
+                            let show_bar = if self.focus == FocusMode::Nav {
+                                is_sel
+                            } else {
+                                is_active
+                            };
+                            if show_bar {
+                                let bar_col = if self.focus == FocusMode::Nav {
+                                    to_u32(pal.acc)
+                                } else {
+                                    to_u32(with_alpha(pal.mut_fg, 0.72))
+                                };
+                                dl.rect(
+                                    row_x,
+                                    cy + 6.0 * s,
+                                    (ACCENT_BAR_W * s).max(2.0),
+                                    sess_h - 12.0 * s,
+                                    1.0 * s,
+                                    modulate_alpha(bar_col, dim),
+                                );
+                            }
+
+                            let st_col = modulate_alpha(status_color(sess.status, pal), dim);
+                            let glyph_cx = row_x + 14.0 * s;
+                            let glyph_cy = cy + 15.0 * s;
+                            if sess.status.is_active() {
+                                self.any_visible_throbber = true;
+                                draw_throbber(
+                                    dl,
+                                    glyph_cx,
+                                    glyph_cy,
+                                    11.5 * s,
+                                    self.anim_tick,
+                                    st_col,
+                                );
+                            } else {
+                                text.draw_line(
+                                    dl,
+                                    FontFace::Mono,
+                                    TEXT_SM * s,
+                                    glyph_cx - 4.0 * s,
+                                    glyph_cy + 4.0 * s,
+                                    14.0 * s,
+                                    st_col,
+                                    sess.status.glyph(),
+                                );
+                            }
+
+                            let badge = find_tool(&sess.tool).map(|t| t.badge).unwrap_or("AG");
+                            let age = format_age(sess.updated_at, now);
+                            let mut right_cursor = row_x + row_w - 8.0 * s;
+                            let line1_base = cy + 18.5 * s;
+
+                            // Quiet unboxed WAIT / ERR alongside muted {age} (no bordered pills).
+                            let attn_tag = match sess.status {
+                                SessionStatus::Waiting => Some("WAIT"),
+                                SessionStatus::Errored => Some("ERR"),
+                                _ => None,
+                            };
+                            if let Some(tag) = attn_tag
+                                && row_w > 155.0 * s
+                            {
+                                let age_w = text.measure(FontFace::Mono, xs_px, &age);
+                                let age_x = right_cursor - age_w;
+                                text.draw_line(
+                                    dl,
+                                    FontFace::Mono,
+                                    xs_px,
+                                    age_x,
+                                    line1_base,
+                                    age_w + 4.0 * s,
+                                    modulate_alpha(to_u32(pal.mut_fg), dim),
+                                    &age,
+                                );
+                                let tag_w = text.measure(FontFace::MonoBold, xs_px, tag);
+                                let tag_x = age_x - tag_w - 6.0 * s;
+                                text.draw_line(
+                                    dl,
+                                    FontFace::MonoBold,
+                                    xs_px,
+                                    tag_x,
+                                    line1_base,
+                                    tag_w + 4.0 * s,
+                                    st_col,
+                                    tag,
+                                );
+                                right_cursor = tag_x - 6.0 * s;
+                            } else {
+                                let meta = format!("{badge} {age}");
+                                let meta_w = text.measure(FontFace::Mono, xs_px, &meta);
+                                let meta_x = right_cursor - meta_w;
+                                text.draw_line(
+                                    dl,
+                                    FontFace::Mono,
+                                    xs_px,
+                                    meta_x,
+                                    line1_base,
+                                    meta_w + 4.0 * s,
+                                    modulate_alpha(to_u32(pal.mut_fg), dim),
+                                    &meta,
+                                );
+                                right_cursor = meta_x - 6.0 * s;
+                            }
+
+                            let name_col = modulate_alpha(
+                                if sess.status == SessionStatus::Dead {
+                                    to_u32(pal.mut_fg)
+                                } else {
+                                    to_u32(pal.fg)
+                                },
+                                dim,
+                            );
+                            let name_max = (right_cursor - (row_x + 25.0 * s)).max(12.0 * s);
+                            text.draw_elided(
+                                dl,
+                                FontFace::UiSemiBold,
+                                md_px,
+                                row_x + 25.0 * s,
+                                line1_base,
+                                name_max,
+                                name_col,
+                                &sess.name,
+                            );
+
+                            // Line 2: quiet inline `⎇ wt` plain text in pal.mut_fg before summary.
+                            let sub_x = row_x + 25.0 * s;
+                            let sub_max = (row_x + row_w - 8.0 * s - sub_x).max(16.0 * s);
+                            let sub_col = modulate_alpha(to_u32(pal.mut_fg), dim);
+                            let sub_base = cy + 34.5 * s;
+                            let body = if !sess.summary.is_empty() {
+                                sess.summary.as_str()
+                            } else {
+                                ""
+                            };
+                            let wt_prefix = if sess.worktree_branch.is_some() {
+                                if row_w > 210.0 * s { "⎇ wt · " } else { "⎇ " }
+                            } else {
+                                ""
+                            };
+                            if !body.is_empty() {
+                                if wt_prefix.is_empty() {
+                                    text.draw_elided(
+                                        dl, FontFace::Mono, xs_px, sub_x, sub_base, sub_max,
+                                        sub_col, body,
+                                    );
+                                } else {
+                                    let combined = format!("{wt_prefix}{body}");
+                                    text.draw_elided(
+                                        dl, FontFace::Mono, xs_px, sub_x, sub_base, sub_max,
+                                        sub_col, &combined,
+                                    );
+                                }
+                            } else {
+                                let short_dir = shorten_home(&sess.directory);
+                                if wt_prefix.is_empty() {
+                                    text.draw_elided(
+                                        dl, FontFace::Mono, xs_px, sub_x, sub_base, sub_max,
+                                        sub_col, &short_dir,
+                                    );
+                                } else {
+                                    let combined = format!("{wt_prefix}{short_dir}");
+                                    text.draw_elided(
+                                        dl, FontFace::Mono, xs_px, sub_x, sub_base, sub_max,
+                                        sub_col, &combined,
+                                    );
+                                }
+                            }
+
+                            self.hits.push_clipped(
+                                [row_x, cy, row_w, sess_h],
+                                self.rail_viewport,
+                                target,
+                            );
+                        }
+                        cy += sess_h;
+                    }
+                }
+            }
+            if drop_marker_idx == Some(self.rail_items.len()) {
+                dl.rect(
+                    8.0 * s,
+                    cy - bdr,
+                    rail_w - 16.0 * s,
+                    (ACCENT_BAR_W * s).max(2.0),
+                    1.0 * s,
+                    to_u32(pal.acc),
+                );
+            }
+        }
+
+        // Explicit ungrouped-root drop zone + floating drag pill while dragging a session row.
+        if let Some(drag) = active_drag {
+            let zone_h = 24.0 * s;
+            let zx = 6.0 * s;
+            let zy = list_y + 3.0 * s;
+            let zw = (rail_w - 14.0 * s).max(40.0 * s);
+            let zfill = if drag.drop_to_root {
+                to_u32(mix_rgba(pal.sec, pal.acc, 0.25))
+            } else {
+                to_u32(with_alpha(pal.bg, 0.92))
+            };
+            dl.rect_bordered(
+                zx,
+                zy,
+                zw,
+                zone_h,
+                R_CTRL * s,
+                zfill,
+                bdr,
+                to_u32(if drag.drop_to_root { pal.acc } else { pal.bdr }),
+            );
+            let xs_px = TEXT_XS * s;
+            text.draw_elided(
+                dl,
+                FontFace::MonoBold,
+                xs_px,
+                zx + 8.0 * s,
+                baseline_center(zy, zone_h, xs_px),
+                zw - 16.0 * s,
+                to_u32(if drag.drop_to_root {
+                    pal.fg
+                } else {
+                    pal.mut_fg
+                }),
+                "Drop here → Ungrouped root",
+            );
+
+            // Floating drag pill tracking pointer Y.
+            let pill_h = 26.0 * s;
+            let pill_w = (rail_w - 22.0 * s).max(80.0 * s);
+            let pill_x = 11.0 * s;
+            let pill_y = (self.mouse_y - pill_h * 0.5)
+                .clamp(list_y + 2.0 * s, (list_y + list_h - pill_h - 2.0 * s).max(list_y));
+            dl.rect(
+                pill_x + 2.0 * s,
+                pill_y + 3.0 * s,
+                pill_w,
+                pill_h,
+                R_CTRL * s,
+                rgba(0, 0, 0, if pal.light { 36 } else { 110 }),
+            );
+            dl.rect_bordered(
+                pill_x,
+                pill_y,
+                pill_w,
+                pill_h,
+                R_CTRL * s,
+                to_u32(pal.sel),
+                (1.5 * s).max(1.0),
+                to_u32(pal.acc),
+            );
+            let sm_px = TEXT_SM * s;
+            text.draw_elided(
+                dl,
+                FontFace::UiSemiBold,
+                sm_px,
+                pill_x + 10.0 * s,
+                baseline_center(pill_y, pill_h, sm_px),
+                pill_w - 20.0 * s,
+                to_u32(pal.fg),
+                &drag.sess_name,
+            );
+        }
+
+        self.rail_scrollbar = if total_h > list_h + 1.0 {
+            ScrollbarGeom::compute(
+                rail_w - 6.0 * s,
+                list_y + 4.0 * s,
+                3.5 * s,
+                (list_h - 8.0 * s).max(1.0),
+                total_h - 8.0 * s,
+                self.rail_scroll,
+                24.0 * s,
+            )
+        } else {
+            None
+        };
+        if let Some(sb) = self.rail_scrollbar {
+            let sb_active = self.dragging_rail_scrollbar.is_some()
+                || matches!(self.hovered, Some(HitTarget::RailScrollbar));
+            dl.rect(
+                sb.thumb[0],
+                sb.thumb[1],
+                sb.thumb[2],
+                sb.thumb[3],
+                1.75 * s,
+                to_u32(if sb_active {
+                    with_alpha(pal.fg, 0.72)
+                } else {
+                    with_alpha(pal.mut_fg, 0.48)
+                }),
+            );
+            self.hits.push(
+                [rail_w - 11.0 * s, list_y, 10.0 * s, list_h],
+                HitTarget::RailScrollbar,
+            );
+        }
+
+        dl.pop_clip();
+    }
+
+    fn draw_main_header(&mut self, ctx: &mut RenderCtx<'_>, x: f32, w: f32, header_h: f32) {
+        let RenderCtx {
+            text,
+            dl,
+            pal,
+            s,
+            alphas,
+        } = ctx;
+        let s = *s;
+        let header_a = alphas.header;
+        let bdr = (1.0 * s).max(1.0);
+        dl.rect(x, 0.0, w, header_h, R_NONE, to_u32(with_alpha(pal.bg, header_a)));
+        dl.rect(x, header_h - bdr, w, bdr, R_NONE, to_u32(pal.bdr));
+
+        let sb_rect = [x + 8.0 * s, (header_h - 24.0 * s) * 0.5, 24.0 * s, 24.0 * s];
+        let sb_hov = matches!(self.hovered, Some(HitTarget::ToggleRail));
+        if sb_hov {
+            dl.rect(
+                sb_rect[0],
+                sb_rect[1],
+                sb_rect[2],
+                sb_rect[3],
+                R_CTRL * s,
+                zone_tint_u32(pal.hov, header_a),
+            );
+        }
+        draw_icon_centered(
+            text,
+            dl,
+            AgIcon::Sidebar,
+            sb_rect[0] + sb_rect[2] * 0.5,
+            sb_rect[1] + sb_rect[3] * 0.5,
+            14.0,
+            s,
+            to_u32(if sb_hov { pal.fg } else { pal.mut_fg }),
+        );
+        self.hits.push(sb_rect, HitTarget::ToggleRail);
+
+        let active_idx = self
+            .active_session_id
+            .as_deref()
+            .and_then(|id| self.status.sessions.iter().position(|s| s.id == id));
+
+        let sm_px = TEXT_SM * s;
+        let Some(aidx) = active_idx else {
+            text.draw_line(
+                dl,
+                FontFace::Mono,
+                sm_px,
+                x + 40.0 * s,
+                baseline_center(0.0, header_h, sm_px),
+                (w - 50.0 * s).max(20.0 * s),
+                to_u32(pal.mut_fg),
+                "No active session",
+            );
+            return;
+        };
+
+        let sess_alive = self.status.sessions[aidx].status.is_alive();
+        let compact_btns = w < 460.0 * s;
+
+        let mut rx = x + w - 10.0 * s;
+        let btn_h = 24.0 * s;
+        let btn_y = (header_h - btn_h) * 0.5;
+        let btns_min_x = x + 40.0 * s;
+
+        // Calm borderless ghost workflow controls: Diff (always) + Revive (only when Dead).
+        let mut actions: Vec<(AgIcon, &str, HitTarget)> = Vec::with_capacity(2);
+        actions.push((AgIcon::Diff, "Diff", HitTarget::ActionDiff));
+        if !sess_alive {
+            actions.push((AgIcon::Revive, "Revive", HitTarget::ActionKillOrRevive));
+        }
+
+        for (icon, label, target) in actions {
+            let bw = if compact_btns {
+                24.0 * s
+            } else {
+                text.measure(FontFace::Mono, sm_px, label) + 28.0 * s
+            };
+            if rx - bw < btns_min_x {
+                break;
+            }
+            rx -= bw;
+            let rect = [rx, btn_y, bw, btn_h];
+            let hov = self.hovered.as_ref() == Some(&target);
+            if hov {
+                dl.rect(
+                    rect[0],
+                    rect[1],
+                    rect[2],
+                    rect[3],
+                    R_CTRL * s,
+                    zone_tint_u32(pal.hov, header_a),
+                );
+            }
+            let fg = to_u32(if hov { pal.fg } else { pal.mut_fg });
+            if compact_btns {
+                draw_icon_centered(
+                    text,
+                    dl,
+                    icon,
+                    rect[0] + bw * 0.5,
+                    rect[1] + btn_h * 0.5,
+                    12.0,
+                    s,
+                    fg,
+                );
+            } else {
+                draw_icon_centered(
+                    text,
+                    dl,
+                    icon,
+                    rect[0] + 11.0 * s,
+                    rect[1] + btn_h * 0.5,
+                    12.0,
+                    s,
+                    fg,
+                );
+                text.draw_line(
+                    dl,
+                    FontFace::Mono,
+                    sm_px,
+                    rect[0] + 21.0 * s,
+                    baseline_center(rect[1], btn_h, sm_px),
+                    bw - 24.0 * s,
+                    fg,
+                    label,
+                );
+            }
+            self.hits.push(rect, target);
+            rx -= 4.0 * s;
+        }
+
+        // Left: [ToggleRail] session_name  ⎇ branch  ~/dir_short
+        let mut lx = x + 38.0 * s;
+        let max_lx = (rx - 10.0 * s).max(lx);
+        let md_px = TEXT_MD * s;
+
+        if lx + 20.0 * s < max_lx {
+            let sess = &self.status.sessions[aidx];
+            let nw = text.draw_elided(
+                dl,
+                FontFace::UiSemiBold,
+                md_px,
+                lx,
+                baseline_center(0.0, header_h, md_px),
+                max_lx - lx,
+                to_u32(pal.fg),
+                &sess.name,
+            );
+            lx += nw + 12.0 * s;
+
+            if lx + 40.0 * s < max_lx {
+                let dir_short = shorten_home(&sess.directory);
+                let meta = match sess.worktree_branch.as_deref() {
+                    Some(b) => format!("⎇ {b}  {dir_short}"),
+                    None => dir_short,
+                };
+                text.draw_elided(
+                    dl,
+                    FontFace::Mono,
+                    sm_px,
+                    lx,
+                    baseline_center(0.0, header_h, sm_px),
+                    max_lx - lx,
+                    to_u32(pal.mut_fg),
+                    &meta,
+                );
+            }
+        }
+    }
+
+    fn draw_center_notice(
+        &mut self,
+        ctx: &mut RenderCtx<'_>,
+        rect: [f32; 4],
+        heading: &str,
+        body: &str,
+        show_dead_actions: bool,
+    ) {
+        let RenderCtx {
+            text,
+            dl,
+            pal,
+            s,
+            alphas,
+        } = ctx;
+        let s = *s;
+        let ovl_a = alphas.overlays;
+        let bdr = (1.0 * s).max(1.0);
+        let [x, y, w, h] = rect;
+        let cw = (480.0 * s).min(w - 36.0 * s).max(220.0 * s);
+        let ch = if show_dead_actions { 132.0 * s } else { 88.0 * s };
+        let cx = x + (w - cw) * 0.5;
+        let cy = y + (h - ch) * 0.5;
+        dl.rect_bordered(
+            cx,
+            cy,
+            cw,
+            ch,
+            R_SURFACE * s,
+            to_u32(with_alpha(pal.sec, ovl_a)),
+            bdr,
+            to_u32(pal.bdr),
+        );
+        text.draw_elided(
+            dl,
+            FontFace::UiSemiBold,
+            TEXT_MD * s,
+            cx + 20.0 * s,
+            cy + 30.0 * s,
+            cw - 40.0 * s,
+            to_u32(pal.fg),
+            heading,
+        );
+        text.draw_elided(
+            dl,
+            FontFace::Mono,
+            TEXT_SM * s,
+            cx + 20.0 * s,
+            cy + 56.0 * s,
+            cw - 40.0 * s,
+            to_u32(pal.mut_fg),
+            body,
+        );
+
+        if show_dead_actions {
+            let mut bx = cx + 20.0 * s;
+            let by = cy + 82.0 * s;
+            let bh = 28.0 * s;
+            let sm_px = TEXT_SM * s;
+            for (label, target, accent, danger) in [
+                ("Revive (v)", HitTarget::NoticeRevive, true, false),
+                ("Restart (R)", HitTarget::NoticeRestart, false, false),
+                ("Delete (Shift+D)", HitTarget::NoticeDelete, false, true),
+            ] {
+                let face = if accent {
+                    FontFace::MonoBold
+                } else {
+                    FontFace::Mono
+                };
+                let bw = text.measure(face, sm_px, label) + 22.0 * s;
+                if bx + bw > cx + cw - 16.0 * s {
+                    break;
+                }
+                let hov = self.hovered.as_ref() == Some(&target);
+                let (fill, bc, fg) = if accent {
+                    (
+                        to_u32(if hov { with_alpha(pal.acc, 0.85) } else { pal.acc }),
+                        to_u32(pal.acc),
+                        to_u32(pal.acc_fg),
+                    )
+                } else if danger {
+                    (
+                        to_u32(if hov { pal.sel } else { pal.bg }),
+                        to_u32(if hov { pal.err } else { pal.bdr }),
+                        to_u32(pal.err),
+                    )
+                } else {
+                    (
+                        to_u32(if hov { pal.sel } else { pal.bg }),
+                        to_u32(pal.bdr),
+                        to_u32(if hov { pal.fg } else { pal.mut_fg }),
+                    )
+                };
+                dl.rect_bordered(bx, by, bw, bh, R_CTRL * s, fill, bdr, bc);
+                text.draw_line(
+                    dl,
+                    face,
+                    sm_px,
+                    bx + 11.0 * s,
+                    baseline_center(by, bh, sm_px),
+                    bw - 16.0 * s,
+                    fg,
+                    label,
+                );
+                self.hits.push([bx, by, bw, bh], target);
+                bx += bw + 8.0 * s;
+            }
+        }
+    }
+
+    fn draw_welcome_surface(&mut self, ctx: &mut RenderCtx<'_>, rect: [f32; 4]) {
+        let RenderCtx {
+            text,
+            dl,
+            pal,
+            s,
+            alphas,
+        } = ctx;
+        let s = *s;
+        let term_a = alphas.terminal;
+        let bdr = (1.0 * s).max(1.0);
+        let [x, y, w, h] = rect;
+        let max_row_w = (w - 48.0 * s).max(180.0 * s);
+
+        let lg_px = TEXT_LG * s;
+        let sm_px = TEXT_SM * s;
+        let xs_px = TEXT_XS * s;
+
+        // Build detected tools subtitle (e.g. "claude · agy · shell").
+        let installed: Vec<&str> = self
+            .status
+            .tools
+            .iter()
+            .filter(|t| t.installed)
+            .map(|t| t.id.as_str())
+            .collect();
+        let tools_line = if installed.is_empty() {
+            "shell".to_owned()
+        } else {
+            installed.join(" · ")
+        };
+
+        // Measure inline action buttons and lay out into 1 or 2 centered rows.
+        let btn_defs = [
+            ("New session", HitTarget::WelcomeNewSessionBtn, true),
+            ("Import", HitTarget::WelcomeImportBtn, false),
+            ("Shell", HitTarget::WelcomeNewShellBtn, false),
+            ("New group", HitTarget::WelcomeNewGroupBtn, false),
+        ];
+        let gap = 8.0 * s;
+        let bh = 28.0 * s;
+        let measured: Vec<(&str, HitTarget, bool, f32)> = btn_defs
+            .into_iter()
+            .map(|(lbl, target, primary)| {
+                let face = if primary {
+                    FontFace::MonoBold
+                } else {
+                    FontFace::Mono
+                };
+                let bw = text.measure(face, sm_px, lbl) + 22.0 * s;
+                (lbl, target, primary, bw)
+            })
+            .collect();
+
+        let mut rows: Vec<Vec<usize>> = Vec::new();
+        let mut cur_row: Vec<usize> = Vec::new();
+        let mut cur_w = 0.0f32;
+        for (i, (_, _, _, bw)) in measured.iter().enumerate() {
+            let add_w = if cur_row.is_empty() { *bw } else { gap + *bw };
+            if !cur_row.is_empty() && cur_w + add_w > max_row_w {
+                rows.push(std::mem::take(&mut cur_row));
+                cur_w = *bw;
+                cur_row.push(i);
+            } else {
+                cur_w += add_w;
+                cur_row.push(i);
+            }
+        }
+        if !cur_row.is_empty() {
+            rows.push(cur_row);
+        }
+
+        let btns_block_h = rows.len() as f32 * bh + (rows.len().saturating_sub(1) as f32) * gap;
+        let total_h = 22.0 * s + 10.0 * s + 18.0 * s + 22.0 * s + btns_block_h + 22.0 * s + 16.0 * s;
+        let top_y = y + (h - total_h) * 0.5;
+        let center_x = x + w * 0.5;
+
+        // 1. Quiet borderless brand wordmark directly on pal.bg
+        let brand = "velterm";
+        let brand_w = text.measure(FontFace::MonoBold, lg_px, brand);
+        text.draw_line(
+            dl,
+            FontFace::MonoBold,
+            lg_px,
+            center_x - brand_w * 0.5,
+            top_y + 16.0 * s,
+            max_row_w,
+            to_u32(pal.fg),
+            brand,
+        );
+
+        // 2. Muted detected tools subtitle
+        let tools_w = text.measure(FontFace::Mono, sm_px, &tools_line).min(max_row_w);
+        text.draw_elided(
+            dl,
+            FontFace::Mono,
+            sm_px,
+            center_x - tools_w * 0.5,
+            top_y + 42.0 * s,
+            max_row_w,
+            to_u32(pal.mut_fg),
+            &tools_line,
+        );
+
+        // 3. Clean inline action buttons (wrapping cleanly on narrow windows)
+        let mut ry = top_y + 66.0 * s;
+        for row in rows {
+            let row_w: f32 = row.iter().map(|&i| measured[i].3).sum::<f32>()
+                + gap * (row.len().saturating_sub(1) as f32);
+            let mut bx = center_x - row_w * 0.5;
+            for idx in row {
+                let (label, target, primary, bw) = measured[idx].clone();
+                let hov = self.hovered.as_ref() == Some(&target);
+                let face = if primary {
+                    FontFace::MonoBold
+                } else {
+                    FontFace::Mono
+                };
+                if primary {
+                    let fill = to_u32(if hov {
+                        with_alpha(pal.acc, 0.85)
+                    } else {
+                        pal.acc
+                    });
+                    dl.rect_bordered(bx, ry, bw, bh, R_CTRL * s, fill, bdr, to_u32(pal.acc));
+                } else {
+                    dl.rect_bordered(
+                        bx,
+                        ry,
+                        bw,
+                        bh,
+                        R_CTRL * s,
+                        zone_tint_u32(if hov { pal.hov } else { pal.bg }, term_a),
+                        bdr,
+                        to_u32(pal.bdr),
+                    );
+                }
+                let fg = if primary {
+                    to_u32(pal.acc_fg)
+                } else if hov {
+                    to_u32(pal.fg)
+                } else {
+                    to_u32(pal.mut_fg)
+                };
+                text.draw_line(
+                    dl,
+                    face,
+                    sm_px,
+                    bx + 11.0 * s,
+                    baseline_center(ry, bh, sm_px),
+                    bw - 16.0 * s,
+                    fg,
+                    label,
+                );
+                self.hits.push([bx, ry, bw, bh], target);
+                bx += bw + gap;
+            }
+            ry += bh + gap;
+        }
+
+        // 4. Single quiet hint line
+        let hint = ": command · ? keys";
+        let hint_w = text.measure(FontFace::Mono, xs_px, hint).min(max_row_w);
+        text.draw_elided(
+            dl,
+            FontFace::Mono,
+            xs_px,
+            center_x - hint_w * 0.5,
+            ry + 18.0 * s,
+            max_row_w,
+            to_u32(pal.ph),
+            hint,
+        );
+    }
+
+    fn draw_overlay(&mut self, ctx: &mut RenderCtx<'_>, w: f32, h: f32) {
+        let s = ctx.s;
+        let ovl_a = ctx.alphas.overlays;
+        let base_scrim = if ctx.pal.light {
+            rgba(18, 16, 14, 90)
+        } else {
+            rgba(0, 0, 0, 150)
+        };
+        let scrim = modulate_alpha(base_scrim, ctx.alphas.scrim);
+        if (scrim & 0xFF) > 0 {
+            ctx.dl.rect(0.0, 0.0, w, h, 0.0, scrim);
+        }
+        self.hits.push([0.0, 0.0, w, h], HitTarget::ModalBackdrop);
+
+        let mut ov = std::mem::replace(&mut self.overlay, Overlay::None);
+        match &mut ov {
+            Overlay::DiffReview(dv) => {
+                let (vis_rows, file_pane_rect) = self.draw_diff_review_modal(ctx, w, h, dv);
+                dv.diff_visible_rows = vis_rows;
+                dv.file_pane_rect = file_pane_rect;
+            }
+            Overlay::ImportSessions(iv) => {
+                iv.visible_rows = self.draw_import_modal(ctx, w, h, iv);
+            }
+            Overlay::CommandBar { .. } | Overlay::None => {}
+            Overlay::NewSession {
+                tool_idx,
+                name,
+                directory,
+                group_idx,
+                prompt,
+                worktree,
+                saved_idx,
+                field,
+                scroll_y,
+                ..
+            } => {
+                let tool_idx = *tool_idx;
+                let group_idx = *group_idx;
+                let worktree = *worktree;
+                let saved_idx = *saved_idx;
+                let field = *field;
+                let bdr = (1.0 * s).max(1.0);
+                let mw = (560.0 * s).min(w - 36.0 * s).max(260.0 * s);
+                let chip_start_x = (w - mw) * 0.5 + 96.0 * s;
+                let chip_max_x = (w - mw) * 0.5 + mw - 20.0 * s;
+                let mut chip_rows = 1usize;
+                let mut probe_x = chip_start_x;
+                let sm_px = TEXT_SM * s;
+                for t in &self.status.tools {
+                    if !t.installed {
+                        continue;
+                    }
+                    let cw = ctx.text.measure(FontFace::MonoBold, sm_px, &t.id) + 16.0 * s;
+                    if probe_x + cw > chip_max_x && probe_x > chip_start_x {
+                        chip_rows += 1;
+                        probe_x = chip_start_x;
+                    }
+                    probe_x += cw + 6.0 * s;
+                }
+                let extra_chip_h = (chip_rows.saturating_sub(1) as f32) * 28.0 * s;
+                let header_h = 44.0 * s;
+                let footer_h = MODAL_FOOTER_H * s;
+                let natural_mh = 418.0 * s + extra_chip_h;
+                let mh = natural_mh.min((h - 32.0 * s).max(180.0 * s));
+                let mx = (w - mw) * 0.5;
+                let my = (h - mh) * 0.5;
+                let body_top = my + header_h;
+                let body_h = (mh - header_h - footer_h).max(40.0 * s);
+                let content_h = (natural_mh - header_h - footer_h).max(body_h);
+                let max_scroll = (content_h - body_h).max(0.0);
+                let clamped_scroll = scroll_y.clamp(0.0, max_scroll);
+                *scroll_y = clamped_scroll;
+
+                ctx.dl.rect_bordered(
+                    mx,
+                    my,
+                    mw,
+                    mh,
+                    R_SURFACE * s,
+                    to_u32(with_alpha(ctx.pal.sec, ovl_a)),
+                    bdr,
+                    to_u32(ctx.pal.bdr),
+                );
+                self.hits.push([mx, my, mw, mh], HitTarget::ModalBody);
+                let lg_px = TEXT_LG * s;
+                ctx.text.draw_line(
+                    ctx.dl,
+                    FontFace::UiSemiBold,
+                    lg_px,
+                    mx + 20.0 * s,
+                    baseline_center(my, header_h, lg_px),
+                    mw - 40.0 * s,
+                    to_u32(ctx.pal.fg),
+                    "New session",
+                );
+
+                let clip = [mx + 2.0 * s, body_top, mw - 4.0 * s, body_h];
+                ctx.dl.push_clip(clip[0], clip[1], clip[2], clip[3]);
+
+                let chip_h = 24.0 * s;
+                let chip_top = body_top + 4.0 * s - clamped_scroll;
+                let xs_px = TEXT_XS * s;
+                ctx.text.draw_line(
+                    ctx.dl,
+                    FontFace::Mono,
+                    xs_px,
+                    mx + 20.0 * s,
+                    baseline_center(chip_top, chip_h, xs_px),
+                    72.0 * s,
+                    to_u32(if field == 0 { ctx.pal.fg } else { ctx.pal.mut_fg }),
+                    "TOOL",
+                );
+                let mut tx = mx + 96.0 * s;
+                let mut ty = chip_top;
+                for i in 0..self.status.tools.len() {
+                    if !self.status.tools[i].installed {
+                        continue;
+                    }
+                    let sel = i == tool_idx;
+                    let face = if sel {
+                        FontFace::MonoBold
+                    } else {
+                        FontFace::Mono
+                    };
+                    let cw = ctx.text.measure(FontFace::MonoBold, sm_px, &self.status.tools[i].id)
+                        + 16.0 * s;
+                    if tx + cw > mx + mw - 20.0 * s && tx > mx + 96.0 * s {
+                        tx = mx + 96.0 * s;
+                        ty += 28.0 * s;
+                    }
+                    let target = HitTarget::ModalTool(i);
+                    let hov = self.hovered.as_ref() == Some(&target);
+                    let rect = [tx, ty, cw, chip_h];
+                    ctx.dl.rect_bordered(
+                        rect[0],
+                        rect[1],
+                        rect[2],
+                        rect[3],
+                        R_CTRL * s,
+                        to_u32(if sel {
+                            ctx.pal.sel
+                        } else if hov {
+                            ctx.pal.hov
+                        } else {
+                            ctx.pal.bg
+                        }),
+                        bdr,
+                        to_u32(if sel { ctx.pal.acc } else { ctx.pal.bdr }),
+                    );
+                    ctx.text.draw_line(
+                        ctx.dl,
+                        face,
+                        sm_px,
+                        tx + 8.0 * s,
+                        baseline_center(ty, chip_h, sm_px),
+                        cw - 12.0 * s,
+                        to_u32(if sel || hov {
+                            ctx.pal.fg
+                        } else {
+                            ctx.pal.mut_fg
+                        }),
+                        &self.status.tools[i].id,
+                    );
+                    self.hits.push_clipped(rect, clip, target);
+                    tx += cw + 6.0 * s;
+                }
+
+                let group_label: &str = if group_idx == 0 {
+                    "Ungrouped"
+                } else {
+                    self.status
+                        .groups
+                        .get(group_idx - 1)
+                        .map(|g| g.name.as_str())
+                        .unwrap_or("Ungrouped")
+                };
+                let wt_label = if worktree { "On (ag/<name>)" } else { "Off" };
+                let saved_label = if saved_idx == 0 {
+                    "None".to_owned()
+                } else {
+                    self.status
+                        .saved_prompts
+                        .get(saved_idx - 1)
+                        .map(|p| {
+                            let first = p.body.lines().next().unwrap_or("");
+                            if first.is_empty() {
+                                p.name.clone()
+                            } else {
+                                format!("{} — {first}", p.name)
+                            }
+                        })
+                        .unwrap_or_else(|| "None".to_owned())
+                };
+
+                let mut ry = ty + chip_h + 14.0 * s;
+                let rows: [(usize, &str, ModalFieldValue<'_>, &str); 6] = [
+                    (
+                        1,
+                        "NAME",
+                        ModalFieldValue::Editable(name),
+                        "auto from directory",
+                    ),
+                    (2, "DIR", ModalFieldValue::Editable(directory), "~/project"),
+                    (3, "GROUP", ModalFieldValue::Picker(group_label), ""),
+                    (
+                        4,
+                        "WORKTREE",
+                        ModalFieldValue::Toggle {
+                            checked: worktree,
+                            label: wt_label,
+                        },
+                        "",
+                    ),
+                    (5, "SAVED", ModalFieldValue::Picker(&saved_label), ""),
+                    (
+                        6,
+                        "PROMPT",
+                        ModalFieldValue::Editable(prompt),
+                        "optional starting prompt",
+                    ),
+                ];
+                for (fidx, lbl, val, ph) in rows {
+                    draw_modal_input(
+                        &mut self.hits,
+                        ctx,
+                        [mx + 20.0 * s, ry, mw - 40.0 * s],
+                        ModalInput {
+                            label: lbl,
+                            value: val,
+                            placeholder: ph,
+                            focused: field == fidx,
+                            field_idx: fidx,
+                        },
+                        Some(clip),
+                    );
+                    ry += 44.0 * s;
+                }
+                if max_scroll > 1.0
+                    && let Some(sb) = ScrollbarGeom::compute(
+                        mx + mw - 6.0 * s,
+                        body_top + 4.0 * s,
+                        3.0 * s,
+                        (body_h - 8.0 * s).max(1.0),
+                        content_h,
+                        clamped_scroll,
+                        20.0 * s,
+                    )
+                {
+                    ctx.dl.rect(
+                        sb.thumb[0],
+                        sb.thumb[1],
+                        sb.thumb[2],
+                        sb.thumb[3],
+                        1.5 * s,
+                        to_u32(with_alpha(ctx.pal.mut_fg, 0.5)),
+                    );
+                }
+                ctx.dl.pop_clip();
+
+                self.draw_modal_footer(
+                    ctx,
+                    [mx, my + mh - footer_h, mw],
+                    "Spawn",
+                    "Tab next · Space/←/→ cycle · Enter spawn",
+                    false,
+                );
+            }
+            Overlay::NewGroup {
+                name,
+                directory,
+                field,
+            } => {
+                let field = *field;
+                let bdr = (1.0 * s).max(1.0);
+                let header_h = 44.0 * s;
+                let footer_h = MODAL_FOOTER_H * s;
+                let mw = (460.0 * s).min(w - 36.0 * s).max(240.0 * s);
+                let mh = 212.0 * s;
+                let mx = (w - mw) * 0.5;
+                let my = (h - mh) * 0.5;
+                ctx.dl.rect_bordered(
+                    mx,
+                    my,
+                    mw,
+                    mh,
+                    R_SURFACE * s,
+                    to_u32(with_alpha(ctx.pal.sec, ovl_a)),
+                    bdr,
+                    to_u32(ctx.pal.bdr),
+                );
+                self.hits.push([mx, my, mw, mh], HitTarget::ModalBody);
+                let lg_px = TEXT_LG * s;
+                ctx.text.draw_line(
+                    ctx.dl,
+                    FontFace::UiSemiBold,
+                    lg_px,
+                    mx + 20.0 * s,
+                    baseline_center(my, header_h, lg_px),
+                    mw - 40.0 * s,
+                    to_u32(ctx.pal.fg),
+                    "New group",
+                );
+                draw_modal_input(
+                    &mut self.hits,
+                    ctx,
+                    [mx + 20.0 * s, my + 54.0 * s, mw - 40.0 * s],
+                    ModalInput {
+                        label: "NAME",
+                        value: ModalFieldValue::Editable(name),
+                        placeholder: "e.g. mysway",
+                        focused: field == 0,
+                        field_idx: 0,
+                    },
+                    None,
+                );
+                draw_modal_input(
+                    &mut self.hits,
+                    ctx,
+                    [mx + 20.0 * s, my + 102.0 * s, mw - 40.0 * s],
+                    ModalInput {
+                        label: "DIR",
+                        value: ModalFieldValue::Editable(directory),
+                        placeholder: "default project directory",
+                        focused: field == 1,
+                        field_idx: 1,
+                    },
+                    None,
+                );
+                self.draw_modal_footer(
+                    ctx,
+                    [mx, my + mh - footer_h, mw],
+                    "Create",
+                    "Tab next · Enter create · Esc cancel",
+                    false,
+                );
+            }
+            Overlay::Rename {
+                is_group, input, ..
+            } => {
+                let is_group = *is_group;
+                let bdr = (1.0 * s).max(1.0);
+                let header_h = 44.0 * s;
+                let footer_h = MODAL_FOOTER_H * s;
+                let mw = (420.0 * s).min(w - 36.0 * s).max(240.0 * s);
+                let mh = 160.0 * s;
+                let mx = (w - mw) * 0.5;
+                let my = (h - mh) * 0.5;
+                ctx.dl.rect_bordered(
+                    mx,
+                    my,
+                    mw,
+                    mh,
+                    R_SURFACE * s,
+                    to_u32(with_alpha(ctx.pal.sec, ovl_a)),
+                    bdr,
+                    to_u32(ctx.pal.bdr),
+                );
+                self.hits.push([mx, my, mw, mh], HitTarget::ModalBody);
+                let lg_px = TEXT_LG * s;
+                ctx.text.draw_line(
+                    ctx.dl,
+                    FontFace::UiSemiBold,
+                    lg_px,
+                    mx + 20.0 * s,
+                    baseline_center(my, header_h, lg_px),
+                    mw - 40.0 * s,
+                    to_u32(ctx.pal.fg),
+                    if is_group {
+                        "Rename group"
+                    } else {
+                        "Rename session"
+                    },
+                );
+                draw_modal_input(
+                    &mut self.hits,
+                    ctx,
+                    [mx + 20.0 * s, my + 54.0 * s, mw - 40.0 * s],
+                    ModalInput {
+                        label: "NAME",
+                        value: ModalFieldValue::Editable(input),
+                        placeholder: "new name",
+                        focused: true,
+                        field_idx: 0,
+                    },
+                    None,
+                );
+                self.draw_modal_footer(
+                    ctx,
+                    [mx, my + mh - footer_h, mw],
+                    "Rename",
+                    "Enter rename · Ctrl+U clear · Esc cancel",
+                    false,
+                );
+            }
+            Overlay::ConfirmAction {
+                title,
+                body,
+                submit_label,
+                destructive,
+                ..
+            } => {
+                let destructive = *destructive;
+                let bdr = (1.0 * s).max(1.0);
+                let footer_h = MODAL_FOOTER_H * s;
+                let mw = (440.0 * s).min(w - 36.0 * s).max(240.0 * s);
+                let body_max_w = (mw - 40.0 * s).max(80.0 * s);
+                let sm_px = TEXT_SM * s;
+                let (line1, line2) =
+                    wrap_two_lines(ctx.text, FontFace::Mono, sm_px, body, body_max_w);
+                let mh = if line2.is_some() { 156.0 * s } else { 138.0 * s };
+                let mx = (w - mw) * 0.5;
+                let my = (h - mh) * 0.5;
+                ctx.dl.rect_bordered(
+                    mx,
+                    my,
+                    mw,
+                    mh,
+                    R_SURFACE * s,
+                    to_u32(with_alpha(ctx.pal.sec, ovl_a)),
+                    bdr,
+                    to_u32(ctx.pal.bdr),
+                );
+                self.hits.push([mx, my, mw, mh], HitTarget::ModalBody);
+                ctx.text.draw_elided(
+                    ctx.dl,
+                    FontFace::UiSemiBold,
+                    TEXT_LG * s,
+                    mx + 20.0 * s,
+                    my + 32.0 * s,
+                    body_max_w,
+                    to_u32(ctx.pal.fg),
+                    title,
+                );
+                ctx.text.draw_elided(
+                    ctx.dl,
+                    FontFace::Mono,
+                    sm_px,
+                    mx + 20.0 * s,
+                    my + 60.0 * s,
+                    body_max_w,
+                    to_u32(ctx.pal.mut_fg),
+                    &line1,
+                );
+                if let Some(l2) = &line2 {
+                    ctx.text.draw_elided(
+                        ctx.dl,
+                        FontFace::Mono,
+                        sm_px,
+                        mx + 20.0 * s,
+                        my + 78.0 * s,
+                        body_max_w,
+                        to_u32(ctx.pal.mut_fg),
+                        l2,
+                    );
+                }
+                self.draw_modal_footer(
+                    ctx,
+                    [mx, my + mh - footer_h, mw],
+                    submit_label,
+                    "Enter / y confirm · Esc / n cancel",
+                    destructive,
+                );
+            }
+            Overlay::Help { scroll_y } => {
+                let rows = [
+                    ("Ctrl+Shift+H/J/K/L", "Focus rail/terminal or step sessions"),
+                    ("Ctrl+Shift+: / :", "Command bar with fuzzy autocomplete"),
+                    ("Ctrl+Shift+/ / /", "Fuzzy jump to session or group"),
+                    ("Ctrl+Shift+D", "Git diff review (c/e/d comment · Shift+C send)"),
+                    ("Ctrl+Shift+B", "Toggle session rail"),
+                    ("j / k / ↑ / ↓", "Move in rail (1–9 jump, Home/End/Shift+G, Tab)"),
+                    ("h / l / Enter / i", "Fold group / enter terminal"),
+                    ("Space / >", "Send prompt to active session"),
+                    ("n / Shift+T / g / Shift+I", "New session / shell / group / import"),
+                    ("Drag rail row", "Reorder sessions or move across groups"),
+                    ("x / v / R / Shift+D / r", "Stop / revive / restart / delete / rename"),
+                    ("Drag / Ctrl+Shift+C", "Select terminal text / copy selection"),
+                    ("Ctrl+Shift+V", "Paste clipboard into terminal"),
+                    ("Shift+PgUp / PgDn", "Scroll terminal scrollback"),
+                    (":opacity / :op", "Per-region transparency (solid|frosted|glass|zone val)"),
+                    ("t / q / :qa", "Cycle theme / close window / stop daemon"),
+                ];
+                let bdr = (1.0 * s).max(1.0);
+                let mw = (600.0 * s).min(w - 36.0 * s).max(260.0 * s);
+                let header_h = 44.0 * s;
+                let footer_h = 30.0 * s;
+                let row_h = 24.0 * s;
+                let content_h = rows.len() as f32 * row_h + 12.0 * s;
+                let natural_mh = header_h + content_h + footer_h;
+                let mh = natural_mh.min((h - 32.0 * s).max(180.0 * s));
+                let mx = (w - mw) * 0.5;
+                let my = (h - mh) * 0.5;
+                let body_top = my + header_h;
+                let body_h = (mh - header_h - footer_h).max(40.0 * s);
+                let max_scroll = (content_h - body_h).max(0.0);
+                let clamped_scroll = scroll_y.clamp(0.0, max_scroll);
+                *scroll_y = clamped_scroll;
+
+                ctx.dl.rect_bordered(
+                    mx,
+                    my,
+                    mw,
+                    mh,
+                    R_SURFACE * s,
+                    to_u32(with_alpha(ctx.pal.sec, ovl_a)),
+                    bdr,
+                    to_u32(ctx.pal.bdr),
+                );
+                self.hits.push([mx, my, mw, mh], HitTarget::ModalBody);
+                let lg_px = TEXT_LG * s;
+                ctx.text.draw_line(
+                    ctx.dl,
+                    FontFace::UiSemiBold,
+                    lg_px,
+                    mx + 20.0 * s,
+                    baseline_center(my, header_h, lg_px),
+                    mw - 70.0 * s,
+                    to_u32(ctx.pal.fg),
+                    "Keybindings",
+                );
+                let close_rect = [mx + mw - 36.0 * s, my + 10.0 * s, 24.0 * s, 24.0 * s];
+                let close_hov = matches!(self.hovered, Some(HitTarget::ModalCloseBtn));
+                if close_hov {
+                    ctx.dl.rect(
+                        close_rect[0],
+                        close_rect[1],
+                        close_rect[2],
+                        close_rect[3],
+                        R_CTRL * s,
+                        to_u32(ctx.pal.hov),
+                    );
+                }
+                draw_icon_centered(
+                    ctx.text,
+                    ctx.dl,
+                    AgIcon::Close,
+                    close_rect[0] + close_rect[2] * 0.5,
+                    close_rect[1] + close_rect[3] * 0.5,
+                    12.0,
+                    s,
+                    to_u32(if close_hov { ctx.pal.fg } else { ctx.pal.mut_fg }),
+                );
+                self.hits.push(close_rect, HitTarget::ModalCloseBtn);
+
+                ctx.dl.push_clip(mx + 2.0 * s, body_top, mw - 4.0 * s, body_h);
+                let mut ry = body_top + 4.0 * s - clamped_scroll;
+                let xs_px = TEXT_XS * s;
+                let sm_px = TEXT_SM * s;
+                for (k, desc) in rows {
+                    if ry + row_h >= body_top && ry <= body_top + body_h {
+                        ctx.text.draw_line(
+                            ctx.dl,
+                            FontFace::MonoBold,
+                            xs_px,
+                            mx + 20.0 * s,
+                            baseline_center(ry, row_h, xs_px),
+                            172.0 * s,
+                            to_u32(ctx.pal.fg),
+                            k,
+                        );
+                        ctx.text.draw_elided(
+                            ctx.dl,
+                            FontFace::UiRegular,
+                            sm_px,
+                            mx + 198.0 * s,
+                            baseline_center(ry, row_h, sm_px),
+                            (mw - 218.0 * s).max(40.0 * s),
+                            to_u32(ctx.pal.mut_fg),
+                            desc,
+                        );
+                    }
+                    ry += row_h;
+                }
+                if max_scroll > 1.0
+                    && let Some(sb) = ScrollbarGeom::compute(
+                        mx + mw - 6.0 * s,
+                        body_top + 4.0 * s,
+                        3.0 * s,
+                        (body_h - 8.0 * s).max(1.0),
+                        content_h,
+                        clamped_scroll,
+                        20.0 * s,
+                    )
+                {
+                    ctx.dl.rect(
+                        sb.thumb[0],
+                        sb.thumb[1],
+                        sb.thumb[2],
+                        sb.thumb[3],
+                        1.5 * s,
+                        to_u32(with_alpha(ctx.pal.mut_fg, 0.5)),
+                    );
+                }
+                ctx.dl.pop_clip();
+
+                ctx.dl
+                    .rect(mx, my + mh - footer_h, mw, bdr, R_NONE, to_u32(ctx.pal.bdr));
+                ctx.text.draw_line(
+                    ctx.dl,
+                    FontFace::Mono,
+                    xs_px,
+                    mx + 20.0 * s,
+                    baseline_center(my + mh - footer_h, footer_h, xs_px),
+                    mw - 40.0 * s,
+                    to_u32(ctx.pal.mut_fg),
+                    "Esc / q / ? close · j/k scroll",
+                );
+            }
+        }
+        self.overlay = ov;
+    }
+
+    fn draw_diff_review_modal(
+        &mut self,
+        ctx: &mut RenderCtx<'_>,
+        w: f32,
+        h: f32,
+        dv: &DiffViewState,
+    ) -> (usize, [f32; 4]) {
+        let RenderCtx {
+            text,
+            dl,
+            pal,
+            s,
+            alphas,
+        } = ctx;
+        let s = *s;
+        let alphas = *alphas;
+        let ovl_a = alphas.overlays;
+        let bdr = (1.0 * s).max(1.0);
+        let margin = (24.0 * s).round();
+        let mw = (w - margin * 2.0).max(320.0 * s);
+        let mh = (h - margin * 2.0).max(240.0 * s);
+        let mx = margin;
+        let my = margin;
+        let top_h = (42.0 * s).round();
+        let bot_h = if dv.composing.is_some() {
+            (72.0 * s).round()
+        } else if dv.confirm_discard {
+            (MODAL_FOOTER_H * s).round()
+        } else {
+            (32.0 * s).round()
+        };
+
+        self.hits.push([mx, my, mw, mh], HitTarget::ModalBody);
+
+        // Clip all inner bars & panes inside the modal interior so rounded corners stay crisp.
+        dl.push_clip(mx + bdr, my + bdr, mw - bdr * 2.0, mh - bdr * 2.0);
+
+        // Top bar (disjoint from file list, diff viewport, and bottom bar — zero double-blending).
+        dl.rect(
+            mx + bdr,
+            my + bdr,
+            mw - bdr * 2.0,
+            top_h - bdr,
+            R_NONE,
+            to_u32(with_alpha(pal.sec, ovl_a)),
+        );
+        dl.rect(mx, my + top_h - bdr, mw, bdr, R_NONE, to_u32(pal.bdr));
+
+        let branch = dv
+            .diff
+            .as_ref()
+            .map(|d| d.branch.as_str())
+            .unwrap_or("...");
+        let file_count = dv.diff.as_ref().map_or(0, |d| d.files.len());
+        let title = format!(
+            "Diff review · {} ({branch}) · {}",
+            dv.session_name,
+            plural(file_count, "file", "files")
+        );
+
+        // Top-right buttons: [Close], [Refresh], [Send review (N)] with hover states.
+        let mut rx = mx + mw - 12.0 * s;
+        let bh = 26.0 * s;
+        let by = my + (top_h - bh) * 0.5;
+
+        let close_rect = [rx - 26.0 * s, by, 26.0 * s, bh];
+        let close_hov = matches!(self.hovered, Some(HitTarget::ModalCloseBtn));
+        if close_hov {
+            dl.rect(
+                close_rect[0],
+                close_rect[1],
+                close_rect[2],
+                close_rect[3],
+                R_CTRL * s,
+                to_u32(pal.hov),
+            );
+        }
+        draw_icon_centered(
+            text,
+            dl,
+            AgIcon::Close,
+            close_rect[0] + 13.0 * s,
+            close_rect[1] + bh * 0.5,
+            12.0,
+            s,
+            to_u32(if close_hov { pal.fg } else { pal.mut_fg }),
+        );
+        self.hits.push(close_rect, HitTarget::ModalCloseBtn);
+        rx -= 32.0 * s;
+
+        let ref_rect = [rx - 26.0 * s, by, 26.0 * s, bh];
+        let ref_hov = matches!(self.hovered, Some(HitTarget::DiffRefresh));
+        if ref_hov {
+            dl.rect(
+                ref_rect[0],
+                ref_rect[1],
+                ref_rect[2],
+                ref_rect[3],
+                R_CTRL * s,
+                to_u32(pal.hov),
+            );
+        }
+        draw_icon_centered(
+            text,
+            dl,
+            AgIcon::Restart,
+            ref_rect[0] + 13.0 * s,
+            ref_rect[1] + bh * 0.5,
+            12.0,
+            s,
+            to_u32(if ref_hov { pal.fg } else { pal.mut_fg }),
+        );
+        self.hits.push(ref_rect, HitTarget::DiffRefresh);
+        rx -= 34.0 * s;
+
+        let send_lbl = format!("Send review ({})", dv.comments.len());
+        let sm_px = TEXT_SM * s;
+        let has_comments = !dv.comments.is_empty();
+        let send_face = if has_comments {
+            FontFace::MonoBold
+        } else {
+            FontFace::Mono
+        };
+        let sw = text.measure(send_face, sm_px, &send_lbl) + 20.0 * s;
+        let send_rect = [rx - sw, by, sw, bh];
+        let send_hov = matches!(self.hovered, Some(HitTarget::DiffSendReview));
+        let send_fill = if has_comments {
+            to_u32(if send_hov {
+                with_alpha(pal.acc, 0.85)
+            } else {
+                pal.acc
+            })
+        } else if send_hov {
+            to_u32(pal.sel)
+        } else {
+            to_u32(pal.bg)
+        };
+        dl.rect_bordered(
+            send_rect[0],
+            send_rect[1],
+            send_rect[2],
+            send_rect[3],
+            R_CTRL * s,
+            send_fill,
+            bdr,
+            to_u32(if has_comments { pal.acc } else { pal.bdr }),
+        );
+        text.draw_line(
+            dl,
+            send_face,
+            sm_px,
+            send_rect[0] + 10.0 * s,
+            baseline_center(send_rect[1], bh, sm_px),
+            sw - 14.0 * s,
+            to_u32(if has_comments {
+                pal.acc_fg
+            } else if send_hov {
+                pal.fg
+            } else {
+                pal.mut_fg
+            }),
+            &send_lbl,
+        );
+        self.hits.push(send_rect, HitTarget::DiffSendReview);
+
+        let lg_px = TEXT_LG * s;
+        text.draw_elided(
+            dl,
+            FontFace::UiSemiBold,
+            lg_px,
+            mx + 14.0 * s,
+            baseline_center(my, top_h, lg_px),
+            (send_rect[0] - mx - 24.0 * s).max(40.0 * s),
+            to_u32(pal.fg),
+            &title,
+        );
+
+        // Content area: scrollable file list (left) + unified diff lines (right), strictly disjoint.
+        let body_y = my + top_h;
+        let body_h = (mh - top_h - bot_h).max(40.0 * s);
+        let files_w = (240.0 * s).min(mw * 0.32).round();
+        let file_pane_rect = [mx, body_y, files_w, body_h];
+
+        dl.rect(
+            mx + bdr,
+            body_y,
+            files_w - bdr,
+            body_h,
+            0.0,
+            to_u32(with_alpha(pal.sec, ovl_a)),
+        );
+        dl.rect(mx + files_w - bdr, body_y, bdr, body_h, 0.0, to_u32(pal.bdr));
+
+        let diff_x = mx + files_w;
+        let diff_w = (mw - files_w - bdr).max(80.0 * s);
+        dl.rect(
+            diff_x,
+            body_y,
+            diff_w,
+            body_h,
+            R_NONE,
+            to_u32(with_alpha(pal.bg, ovl_a)),
+        );
+
+        let lpx = (12.0 * s).round().max(10.0);
+        let lrow_h = (lpx * 1.48).round();
+        let measured_vis_rows = ((body_h - 8.0 * s) / lrow_h).floor().max(1.0) as usize;
+
+        if dv.loading {
+            draw_throbber(
+                dl,
+                diff_x + 26.0 * s,
+                body_y + 28.0 * s,
+                14.0 * s,
+                self.anim_tick,
+                to_u32(pal.fg),
+            );
+            text.draw_line(
+                dl,
+                FontFace::Mono,
+                sm_px,
+                diff_x + 42.0 * s,
+                body_y + 32.0 * s,
+                diff_w - 56.0 * s,
+                to_u32(pal.mut_fg),
+                "Loading git diff…",
+            );
+        } else if let Some(diff) = &dv.diff {
+            if diff.files.is_empty() {
+                text.draw_line(
+                    dl,
+                    FontFace::Mono,
+                    sm_px,
+                    diff_x + 24.0 * s,
+                    body_y + 38.0 * s,
+                    diff_w - 48.0 * s,
+                    to_u32(pal.mut_fg),
+                    "Working tree clean — no uncommitted changes to review.",
+                );
+            } else {
+                // Scrollable left file list with left-elided paths, colored +N/-M, and [N] comment counts.
+                let frow_h = (30.0 * s).round();
+                let vis_files = ((body_h - 8.0 * s) / frow_h).floor().max(1.0) as usize;
+                let f_start = dv.file_scroll.min(diff.files.len().saturating_sub(vis_files));
+                let f_clip = [mx + bdr, body_y, files_w - bdr * 2.0, body_h];
+                let xs_px = TEXT_XS * s;
+                dl.push_clip(f_clip[0], f_clip[1], f_clip[2], f_clip[3]);
+
+                for (slot, fi) in (f_start..diff.files.len()).enumerate() {
+                    let f = &diff.files[fi];
+                    let fy = body_y + 4.0 * s + slot as f32 * frow_h;
+                    if fy > body_y + body_h {
+                        break;
+                    }
+                    let sel = fi == dv.file_idx;
+                    let target = HitTarget::DiffFileRow(fi);
+                    let hov = self.hovered.as_ref() == Some(&target);
+                    if sel || hov {
+                        dl.rect(
+                            mx + 5.0 * s,
+                            fy,
+                            files_w - 11.0 * s,
+                            frow_h - 2.0 * s,
+                            R_CTRL * s,
+                            to_u32(if sel { pal.sel } else { pal.hov }),
+                        );
+                    }
+                    if sel {
+                        dl.rect(
+                            mx + 5.0 * s,
+                            fy + 5.0 * s,
+                            (ACCENT_BAR_W * s).max(2.0),
+                            frow_h - 12.0 * s,
+                            1.0 * s,
+                            to_u32(pal.acc),
+                        );
+                    }
+
+                    let f_base_xs = baseline_center(fy, frow_h - 2.0 * s, xs_px);
+                    let f_base_sm = baseline_center(fy, frow_h - 2.0 * s, sm_px);
+                    let mut rx_f = mx + files_w - 10.0 * s;
+                    let del_s = format!("-{}", f.deletions);
+                    let del_w = text.measure(FontFace::Mono, xs_px, &del_s);
+                    rx_f -= del_w;
+                    text.draw_line(
+                        dl,
+                        FontFace::Mono,
+                        xs_px,
+                        rx_f,
+                        f_base_xs,
+                        del_w + 2.0 * s,
+                        to_u32(pal.err),
+                        &del_s,
+                    );
+                    rx_f -= 4.0 * s;
+
+                    let add_s = format!("+{}", f.additions);
+                    let add_w = text.measure(FontFace::Mono, xs_px, &add_s);
+                    rx_f -= add_w;
+                    text.draw_line(
+                        dl,
+                        FontFace::Mono,
+                        xs_px,
+                        rx_f,
+                        f_base_xs,
+                        add_w + 2.0 * s,
+                        to_u32(pal.ok),
+                        &add_s,
+                    );
+                    rx_f -= 6.0 * s;
+
+                    let file_comments = dv
+                        .comments
+                        .iter()
+                        .filter(|c| c.file_path == f.path)
+                        .count();
+                    if file_comments > 0 {
+                        let cbadge = format!("[{file_comments}]");
+                        let cbw = text.measure(FontFace::MonoBold, xs_px, &cbadge);
+                        rx_f -= cbw;
+                        text.draw_line(
+                            dl,
+                            FontFace::MonoBold,
+                            xs_px,
+                            rx_f,
+                            f_base_xs,
+                            cbw + 2.0 * s,
+                            to_u32(pal.fg),
+                            &cbadge,
+                        );
+                        rx_f -= 6.0 * s;
+                    }
+
+                    let path_max = (rx_f - (mx + 12.0 * s)).max(24.0 * s);
+                    let elided = elide_left_path(text, FontFace::Mono, sm_px, &f.path, path_max);
+                    text.draw_line(
+                        dl,
+                        FontFace::Mono,
+                        sm_px,
+                        mx + 12.0 * s,
+                        f_base_sm,
+                        path_max,
+                        to_u32(if sel { pal.fg } else { pal.mut_fg }),
+                        &elided,
+                    );
+                    self.hits.push_clipped([mx, fy, files_w, frow_h], f_clip, target);
+                }
+
+                draw_row_scrollbar(
+                    &mut RenderCtx {
+                        text,
+                        dl,
+                        pal,
+                        s,
+                        alphas,
+                    },
+                    [mx + files_w - 5.0 * s, body_y + 4.0 * s, 2.5 * s, (body_h - 8.0 * s).max(1.0)],
+                    diff.files.len(),
+                    vis_files,
+                    f_start,
+                    0.5,
+                );
+                dl.pop_clip();
+
+                // Draw active file's diff lines.
+                if let Some(file) = diff.files.get(dv.file_idx) {
+                    let add_bg = if pal.light {
+                        rgba(0x28, 0x73, 0x48, 32)
+                    } else {
+                        rgba(0x4a, 0xde, 0x80, 26)
+                    };
+                    let del_bg = if pal.light {
+                        rgba(0xc4, 0x45, 0x36, 32)
+                    } else {
+                        rgba(0xe5, 0x6b, 0x5f, 28)
+                    };
+                    let hunk_bg = to_u32(pal.sec);
+                    let d_clip = [diff_x, body_y, diff_w, body_h];
+                    dl.push_clip(d_clip[0], d_clip[1], d_clip[2], d_clip[3]);
+
+                    let mut ly = body_y + 4.0 * s;
+                    for (li, line) in file.lines.iter().enumerate().skip(dv.scroll_lines) {
+                        if ly > body_y + body_h {
+                            break;
+                        }
+                        let is_cur = li == dv.line_idx;
+                        let row_target = HitTarget::DiffLineRow(li);
+                        let is_hov = self.hovered.as_ref() == Some(&row_target);
+                        let bg = match line.kind {
+                            DiffLineKind::Add => Some(add_bg),
+                            DiffLineKind::Del => Some(del_bg),
+                            DiffLineKind::Hunk => Some(hunk_bg),
+                            DiffLineKind::Context => None,
+                        };
+                        if let Some(c) = bg {
+                            dl.rect(diff_x, ly, diff_w, lrow_h, R_NONE, c);
+                        }
+                        if is_cur || is_hov {
+                            dl.rect(
+                                diff_x,
+                                ly,
+                                diff_w,
+                                lrow_h,
+                                R_NONE,
+                                to_u32(with_alpha(pal.hov, if is_cur { 0.85 } else { 0.55 })),
+                            );
+                        }
+                        if is_cur {
+                            dl.rect(
+                                diff_x,
+                                ly,
+                                (ACCENT_BAR_W * s).max(2.0),
+                                lrow_h,
+                                R_NONE,
+                                to_u32(pal.acc),
+                            );
+                        }
+
+                        let gutter = match (line.old_line, line.new_line) {
+                            (Some(o), Some(n)) => format!("{o:>4} {n:>4} "),
+                            (Some(o), None) => format!("{o:>4}      "),
+                            (None, Some(n)) => format!("     {n:>4} "),
+                            (None, None) => "          ".to_owned(),
+                        };
+                        let gw = text.draw_line(
+                            dl,
+                            FontFace::Mono,
+                            lpx,
+                            diff_x + 8.0 * s,
+                            ly + lrow_h * 0.76,
+                            96.0 * s,
+                            to_u32(pal.mut_fg),
+                            &gutter,
+                        );
+                        let (pfx, lcol) = match line.kind {
+                            DiffLineKind::Add => ("+", to_u32(pal.ok)),
+                            DiffLineKind::Del => ("-", to_u32(pal.err)),
+                            DiffLineKind::Hunk => ("", to_u32(pal.acc)),
+                            DiffLineKind::Context => (" ", to_u32(pal.fg)),
+                        };
+                        let raw_disp = if pfx.is_empty() {
+                            line.text.clone()
+                        } else {
+                            format!("{pfx}{}", line.text)
+                        };
+                        let disp = if dv.h_scroll > 0 {
+                            let tail: String = raw_disp.chars().skip(dv.h_scroll).collect();
+                            format!("«{tail}")
+                        } else {
+                            raw_disp
+                        };
+                        text.draw_elided(
+                            dl,
+                            FontFace::Mono,
+                            lpx,
+                            diff_x + 12.0 * s + gw,
+                            ly + lrow_h * 0.76,
+                            (diff_w - gw - 24.0 * s).max(20.0 * s),
+                            lcol,
+                            &disp,
+                        );
+                        self.hits.push_clipped([diff_x, ly, diff_w, lrow_h], d_clip, row_target);
+                        ly += lrow_h;
+
+                        // Inline rendered review comments keyed strictly by (file_path, line_idx).
+                        // Quiet pal.sec fill + 2px left pal.acc stripe + pal.fg text + AgIcon::Close.
+                        for (ci, c) in dv.comments.iter().enumerate() {
+                            if c.file_path == file.path && c.line_idx == li {
+                                let c_h = (28.0 * s).round();
+                                let card_x = diff_x + 16.0 * s;
+                                let card_y = ly + 1.0 * s;
+                                let card_w = (diff_w - 32.0 * s).max(100.0 * s);
+                                let card_h = c_h - 2.0 * s;
+                                dl.rect(
+                                    card_x,
+                                    card_y,
+                                    card_w,
+                                    card_h,
+                                    R_CTRL * s,
+                                    to_u32(pal.sec),
+                                );
+                                dl.rect(
+                                    card_x,
+                                    card_y,
+                                    (ACCENT_BAR_W * s).max(2.0),
+                                    card_h,
+                                    1.0 * s,
+                                    to_u32(pal.acc),
+                                );
+
+                                // Inline Delete (AgIcon::Close) & Edit buttons on right of comment card.
+                                let del_rect = [
+                                    card_x + card_w - 24.0 * s,
+                                    card_y + 3.0 * s,
+                                    20.0 * s,
+                                    card_h - 6.0 * s,
+                                ];
+                                let del_hov =
+                                    self.hovered.as_ref() == Some(&HitTarget::DiffCommentDelete(ci));
+                                if del_hov {
+                                    dl.rect(
+                                        del_rect[0],
+                                        del_rect[1],
+                                        del_rect[2],
+                                        del_rect[3],
+                                        R_CTRL * s,
+                                        to_u32(pal.hov),
+                                    );
+                                }
+                                draw_icon_centered(
+                                    text,
+                                    dl,
+                                    AgIcon::Close,
+                                    del_rect[0] + del_rect[2] * 0.5,
+                                    del_rect[1] + del_rect[3] * 0.5,
+                                    10.5,
+                                    s,
+                                    to_u32(if del_hov { pal.err } else { pal.mut_fg }),
+                                );
+                                self.hits.push_clipped(
+                                    del_rect,
+                                    d_clip,
+                                    HitTarget::DiffCommentDelete(ci),
+                                );
+
+                                let xs_px = TEXT_XS * s;
+                                let edit_w = text.measure(FontFace::Mono, xs_px, "Edit") + 12.0 * s;
+                                let edit_rect = [
+                                    del_rect[0] - edit_w - 4.0 * s,
+                                    card_y + 3.0 * s,
+                                    edit_w,
+                                    card_h - 6.0 * s,
+                                ];
+                                let edit_hov =
+                                    self.hovered.as_ref() == Some(&HitTarget::DiffCommentEdit(ci));
+                                if edit_hov {
+                                    dl.rect(
+                                        edit_rect[0],
+                                        edit_rect[1],
+                                        edit_rect[2],
+                                        edit_rect[3],
+                                        R_CTRL * s,
+                                        to_u32(pal.hov),
+                                    );
+                                }
+                                text.draw_line(
+                                    dl,
+                                    FontFace::Mono,
+                                    xs_px,
+                                    edit_rect[0] + 6.0 * s,
+                                    baseline_center(edit_rect[1], edit_rect[3], xs_px),
+                                    edit_w - 8.0 * s,
+                                    to_u32(if edit_hov { pal.fg } else { pal.mut_fg }),
+                                    "Edit",
+                                );
+                                self.hits.push_clipped(
+                                    edit_rect,
+                                    d_clip,
+                                    HitTarget::DiffCommentEdit(ci),
+                                );
+
+                                let ctag = format!("#{} ", ci + 1);
+                                let cbase = baseline_center(card_y, card_h, sm_px);
+                                let tag_w = text.draw_line(
+                                    dl,
+                                    FontFace::Mono,
+                                    sm_px,
+                                    card_x + 10.0 * s,
+                                    cbase,
+                                    40.0 * s,
+                                    to_u32(pal.mut_fg),
+                                    &ctag,
+                                );
+                                text.draw_elided(
+                                    dl,
+                                    FontFace::Mono,
+                                    sm_px,
+                                    card_x + 10.0 * s + tag_w,
+                                    cbase,
+                                    (edit_rect[0] - (card_x + 10.0 * s + tag_w) - 8.0 * s)
+                                        .max(40.0 * s),
+                                    to_u32(pal.fg),
+                                    &c.body,
+                                );
+                                ly += c_h;
+                            }
+                        }
+                    }
+
+                    draw_row_scrollbar(
+                        &mut RenderCtx {
+                            text,
+                            dl,
+                            pal,
+                            s,
+                            alphas,
+                        },
+                        [
+                            diff_x + diff_w - 5.0 * s,
+                            body_y + 4.0 * s,
+                            2.5 * s,
+                            (body_h - 8.0 * s).max(1.0),
+                        ],
+                        file.lines.len(),
+                        measured_vis_rows,
+                        dv.scroll_lines,
+                        0.5,
+                    );
+                    dl.pop_clip();
+                }
+            }
+        }
+
+        // Bottom bar: discard confirmation, comment composer, or diff keymap legend.
+        let bot_y = my + mh - bot_h;
+        dl.rect(
+            mx + bdr,
+            bot_y,
+            mw - bdr * 2.0,
+            bot_h - bdr,
+            R_NONE,
+            to_u32(with_alpha(pal.sec, ovl_a)),
+        );
+        dl.rect(mx, bot_y, mw, bdr, R_NONE, to_u32(pal.bdr));
+
+        if dv.confirm_discard {
+            let btn_h = 28.0 * s;
+            let btn_y = bot_y + 10.0 * s;
+            let discard_lbl = "Discard";
+            let dw = text.measure(FontFace::MonoBold, sm_px, discard_lbl) + 22.0 * s;
+            let dr = [mx + mw - dw - 14.0 * s, btn_y, dw, btn_h];
+            let dhov = matches!(self.hovered, Some(HitTarget::DiffConfirmDiscard));
+            let dfg = if pal.light {
+                rgba(0xff, 0xff, 0xff, 255)
+            } else {
+                to_u32(pal.acc_fg)
+            };
+            dl.rect_bordered(
+                dr[0],
+                dr[1],
+                dr[2],
+                dr[3],
+                R_CTRL * s,
+                to_u32(if dhov {
+                    with_alpha(pal.err, 0.85)
+                } else {
+                    pal.err
+                }),
+                bdr,
+                to_u32(pal.err),
+            );
+            text.draw_line(
+                dl,
+                FontFace::MonoBold,
+                sm_px,
+                dr[0] + 11.0 * s,
+                baseline_center(dr[1], btn_h, sm_px),
+                dw - 14.0 * s,
+                dfg,
+                discard_lbl,
+            );
+            self.hits.push(dr, HitTarget::DiffConfirmDiscard);
+
+            let keep_lbl = "Keep editing";
+            let kw = text.measure(FontFace::Mono, sm_px, keep_lbl) + 20.0 * s;
+            let kr = [dr[0] - kw - 8.0 * s, btn_y, kw, btn_h];
+            let khov = matches!(self.hovered, Some(HitTarget::DiffCancelDiscard));
+            dl.rect_bordered(
+                kr[0],
+                kr[1],
+                kr[2],
+                kr[3],
+                R_CTRL * s,
+                to_u32(if khov { pal.sel } else { pal.bg }),
+                bdr,
+                to_u32(pal.bdr),
+            );
+            text.draw_line(
+                dl,
+                FontFace::Mono,
+                sm_px,
+                kr[0] + 10.0 * s,
+                baseline_center(kr[1], btn_h, sm_px),
+                kw - 12.0 * s,
+                to_u32(if khov { pal.fg } else { pal.mut_fg }),
+                keep_lbl,
+            );
+            self.hits.push(kr, HitTarget::DiffCancelDiscard);
+
+            let msg = format!(
+                "Discard {} unsent? (Enter/y discard · Esc/n keep)",
+                plural(dv.comments.len(), "comment", "comments")
+            );
+            text.draw_elided(
+                dl,
+                FontFace::Mono,
+                sm_px,
+                mx + 14.0 * s,
+                baseline_center(bot_y, bot_h, sm_px),
+                (kr[0] - mx - 24.0 * s).max(60.0 * s),
+                to_u32(pal.fg),
+                &msg,
+            );
+        } else if let Some(comp) = &dv.composing {
+            let lnum = dv
+                .diff
+                .as_ref()
+                .and_then(|d| d.files.get(dv.file_idx))
+                .and_then(|f| f.lines.get(comp.line_idx))
+                .and_then(|l| l.new_line.or(l.old_line))
+                .unwrap_or(1);
+            let action_word = if comp.editing_comment_idx.is_some() {
+                "Edit comment"
+            } else {
+                "Comment"
+            };
+            let hdr = format!("{action_word} on line {lnum} · Enter save · Esc cancel");
+            text.draw_line(
+                dl,
+                FontFace::Mono,
+                TEXT_XS * s,
+                mx + 14.0 * s,
+                bot_y + 18.0 * s,
+                mw - 28.0 * s,
+                to_u32(pal.mut_fg),
+                &hdr,
+            );
+            let input_rect = [mx + 14.0 * s, bot_y + 28.0 * s, mw - 28.0 * s, 32.0 * s];
+            dl.rect_bordered(
+                input_rect[0],
+                input_rect[1],
+                input_rect[2],
+                input_rect[3],
+                R_CTRL * s,
+                to_u32(pal.bg),
+                bdr,
+                to_u32(pal.acc),
+            );
+            draw_text_input_field(
+                &mut RenderCtx {
+                    text,
+                    dl,
+                    pal,
+                    s,
+                    alphas,
+                },
+                input_rect,
+                TEXT_MD * s,
+                ModalFieldValue::Editable(&comp.input),
+                "Type review comment…",
+                true,
+            );
+            self.hits.push(input_rect, HitTarget::DiffCommentInput);
+        } else {
+            let h_hint = if dv.h_scroll > 0 {
+                format!("h/l pan ({}) · ", dv.h_scroll)
+            } else {
+                "h/l pan · ".to_owned()
+            };
+            let legend = format!(
+                "j/k scroll · {h_hint}Tab/[ ] file · c comment · e edit · d del · Shift+C send · r refresh · Esc close"
+            );
+            let xs_px = TEXT_XS * s;
+            text.draw_elided(
+                dl,
+                FontFace::Mono,
+                xs_px,
+                mx + 14.0 * s,
+                baseline_center(bot_y, bot_h, xs_px),
+                mw - 28.0 * s,
+                to_u32(pal.mut_fg),
+                &legend,
+            );
+        }
+
+        dl.pop_clip();
+
+        // Draw crisp rounded outer border on top so corners are never overwritten by inner bars.
+        dl.rect_bordered(mx, my, mw, mh, R_SURFACE * s, 0, bdr, to_u32(pal.bdr));
+
+        (measured_vis_rows, file_pane_rect)
+    }
+
+    fn draw_import_modal(
+        &mut self,
+        ctx: &mut RenderCtx<'_>,
+        w: f32,
+        h: f32,
+        iv: &ImportViewState,
+    ) -> usize {
+        let RenderCtx {
+            text,
+            dl,
+            pal,
+            s,
+            alphas,
+        } = ctx;
+        let s = *s;
+        let alphas = *alphas;
+        let ovl_a = alphas.overlays;
+        let mw = (w - 64.0 * s).clamp(380.0 * s, 860.0 * s);
+        let mh = (h - 68.0 * s).clamp(300.0 * s, 640.0 * s);
+        let mx = (w - mw) * 0.5;
+        let my = (h - mh) * 0.5;
+        let bdr = (1.0 * s).max(1.0);
+        let xs_px = TEXT_XS * s;
+        let sm_px = TEXT_SM * s;
+        let md_px = TEXT_MD * s;
+        let lg_px = TEXT_LG * s;
+
+        dl.rect_bordered(
+            mx,
+            my,
+            mw,
+            mh,
+            R_SURFACE * s,
+            to_u32(with_alpha(pal.sec, ovl_a)),
+            bdr,
+            to_u32(pal.bdr),
+        );
+        self.hits.push([mx, my, mw, mh], HitTarget::ModalBody);
+
+        // Two-tier header:
+        // Row 1: Title + Refresh + Close
+        let top_h = 42.0 * s;
+        dl.rect(mx, my + top_h, mw, bdr, R_NONE, to_u32(pal.bdr));
+
+        let close_rect = [mx + mw - 36.0 * s, my + (top_h - 24.0 * s) * 0.5, 24.0 * s, 24.0 * s];
+        let close_hov = matches!(self.hovered, Some(HitTarget::ModalCloseBtn));
+        if close_hov {
+            dl.rect(
+                close_rect[0],
+                close_rect[1],
+                close_rect[2],
+                close_rect[3],
+                R_CTRL * s,
+                to_u32(pal.hov),
+            );
+        }
+        draw_icon_centered(
+            text,
+            dl,
+            AgIcon::Close,
+            close_rect[0] + close_rect[2] * 0.5,
+            close_rect[1] + close_rect[3] * 0.5,
+            12.0,
+            s,
+            to_u32(if close_hov { pal.fg } else { pal.mut_fg }),
+        );
+        self.hits.push(close_rect, HitTarget::ModalCloseBtn);
+
+        let ref_label = "Refresh";
+        let ref_w = text.measure(FontFace::Mono, xs_px, ref_label) + 16.0 * s;
+        let ref_rect = [
+            close_rect[0] - ref_w - 8.0 * s,
+            my + (top_h - 24.0 * s) * 0.5,
+            ref_w,
+            24.0 * s,
+        ];
+        let ref_hov = matches!(self.hovered, Some(HitTarget::ImportRefresh));
+        dl.rect_bordered(
+            ref_rect[0],
+            ref_rect[1],
+            ref_rect[2],
+            ref_rect[3],
+            R_CTRL * s,
+            to_u32(if ref_hov { pal.sel } else { pal.bg }),
+            bdr,
+            to_u32(pal.bdr),
+        );
+        text.draw_line(
+            dl,
+            FontFace::Mono,
+            xs_px,
+            ref_rect[0] + 8.0 * s,
+            baseline_center(ref_rect[1], ref_rect[3], xs_px),
+            ref_rect[2] - 12.0 * s,
+            to_u32(if ref_hov { pal.fg } else { pal.mut_fg }),
+            ref_label,
+        );
+        self.hits.push(ref_rect, HitTarget::ImportRefresh);
+
+        text.draw_elided(
+            dl,
+            FontFace::UiSemiBold,
+            lg_px,
+            mx + 16.0 * s,
+            baseline_center(my, top_h, lg_px),
+            (ref_rect[0] - mx - 24.0 * s).max(80.0 * s),
+            to_u32(pal.fg),
+            "Import sessions",
+        );
+
+        // Row 2: Filter tabs (All / Claude / Agy) + Search input side-by-side.
+        let row2_y = my + top_h + 8.0 * s;
+        let row2_h = 28.0 * s;
+        let mut px = mx + 14.0 * s;
+        for (label, f) in [
+            ("All", ImportToolFilter::All),
+            ("Claude", ImportToolFilter::Claude),
+            ("Agy", ImportToolFilter::Agy),
+        ] {
+            let active = iv.filter == f;
+            let face = if active {
+                FontFace::MonoBold
+            } else {
+                FontFace::Mono
+            };
+            let pw = text.measure(FontFace::MonoBold, xs_px, label) + 16.0 * s;
+            let target = HitTarget::ImportFilter(f);
+            let hov = self.hovered.as_ref() == Some(&target);
+            let fill = if active {
+                to_u32(pal.sel)
+            } else if hov {
+                to_u32(pal.hov)
+            } else {
+                to_u32(pal.bg)
+            };
+            let fg = if active || hov {
+                to_u32(pal.fg)
+            } else {
+                to_u32(pal.mut_fg)
+            };
+            dl.rect_bordered(
+                px,
+                row2_y + 1.0 * s,
+                pw,
+                row2_h - 2.0 * s,
+                R_CTRL * s,
+                fill,
+                bdr,
+                to_u32(if active { pal.acc } else { pal.bdr }),
+            );
+            text.draw_line(
+                dl,
+                face,
+                xs_px,
+                px + 8.0 * s,
+                baseline_center(row2_y + 1.0 * s, row2_h - 2.0 * s, xs_px),
+                pw - 10.0 * s,
+                fg,
+                label,
+            );
+            self.hits.push([px, row2_y + 1.0 * s, pw, row2_h - 2.0 * s], target);
+            px += pw + 6.0 * s;
+        }
+
+        let search_x = px + 6.0 * s;
+        let search_w = (mx + mw - 14.0 * s - search_x).max(80.0 * s);
+        let search_rect = [search_x, row2_y, search_w, row2_h];
+        dl.rect_bordered(
+            search_rect[0],
+            search_rect[1],
+            search_rect[2],
+            search_rect[3],
+            R_CTRL * s,
+            to_u32(pal.bg),
+            bdr,
+            to_u32(pal.bdr),
+        );
+        draw_text_input_field(
+            &mut RenderCtx {
+                text,
+                dl,
+                pal,
+                s,
+                alphas,
+            },
+            search_rect,
+            sm_px,
+            ModalFieldValue::Editable(&iv.query),
+            "Filter by title, project, or ID…",
+            true,
+        );
+        self.hits.push(search_rect, HitTarget::ImportSearchInput);
+
+        // Session list area
+        let list_y = row2_y + row2_h + 10.0 * s;
+        let bot_h = MODAL_FOOTER_H * s;
+        let list_h = (mh - (list_y - my) - bot_h).max(80.0 * s);
+        let row_h = 42.0 * s;
+        let vis_count = ((list_h / row_h).floor() as usize).max(1);
+
+        let filtered = iv.filtered_indices();
+        let now = now_secs();
+        let list_clip = [mx + 8.0 * s, list_y, mw - 16.0 * s, list_h];
+        let mono_pal = is_monochrome_palette(pal);
+
+        dl.push_clip(list_clip[0], list_clip[1], list_clip[2], list_clip[3]);
+        if iv.loading {
+            draw_throbber(
+                dl,
+                mx + 26.0 * s,
+                list_y + 24.0 * s,
+                14.0 * s,
+                self.anim_tick,
+                to_u32(pal.fg),
+            );
+            text.draw_line(
+                dl,
+                FontFace::Mono,
+                sm_px,
+                mx + 42.0 * s,
+                list_y + 28.0 * s,
+                mw - 56.0 * s,
+                to_u32(pal.mut_fg),
+                "Scanning ~/.claude and ~/.gemini/antigravity-cli…",
+            );
+        } else if filtered.is_empty() {
+            text.draw_line(
+                dl,
+                FontFace::Mono,
+                sm_px,
+                mx + 20.0 * s,
+                list_y + 28.0 * s,
+                mw - 40.0 * s,
+                to_u32(pal.mut_fg),
+                "No matching Claude or Agy sessions found.",
+            );
+        } else {
+            let has_sb = filtered.len() > vis_count;
+            let sb_reserve = if has_sb { 8.0 * s } else { 0.0 };
+            let start = iv.scroll.min(filtered.len().saturating_sub(1));
+            let end = (start + vis_count + 1).min(filtered.len());
+
+            for (slot, vis_idx) in (start..end).enumerate() {
+                let item_idx = filtered[vis_idx];
+                let Some(item) = iv.items.get(item_idx) else {
+                    continue;
+                };
+                let ry = list_y + slot as f32 * row_h;
+                if ry + row_h < list_y || ry > list_y + list_h {
+                    continue;
+                }
+                let row_rect = [
+                    mx + 12.0 * s,
+                    ry + 2.0 * s,
+                    mw - 24.0 * s - sb_reserve,
+                    row_h - 4.0 * s,
+                ];
+                let is_cur = vis_idx == iv.cursor;
+                let is_checked = iv.selected.iter().any(|id| id == &item.external_id);
+                let target = HitTarget::ImportRow(item_idx);
+                let hov = self.hovered.as_ref() == Some(&target);
+
+                // Universal list selection idiom: borderless pal.sel + 2px left pal.acc bar.
+                if is_cur || hov {
+                    dl.rect(
+                        row_rect[0],
+                        row_rect[1],
+                        row_rect[2],
+                        row_rect[3],
+                        R_CTRL * s,
+                        to_u32(if is_cur { pal.sel } else { pal.hov }),
+                    );
+                }
+                if is_cur {
+                    dl.rect(
+                        row_rect[0],
+                        row_rect[1] + 5.0 * s,
+                        (ACCENT_BAR_W * s).max(2.0),
+                        row_rect[3] - 10.0 * s,
+                        1.0 * s,
+                        to_u32(pal.acc),
+                    );
+                }
+
+                // Checkbox / imported mark
+                let box_str = if item.already_imported {
+                    "✓"
+                } else if is_checked {
+                    "[x]"
+                } else {
+                    "[ ]"
+                };
+                let box_col = if item.already_imported {
+                    to_u32(pal.mut_fg)
+                } else if is_checked {
+                    to_u32(pal.acc)
+                } else {
+                    to_u32(pal.mut_fg)
+                };
+                text.draw_line(
+                    dl,
+                    FontFace::Mono,
+                    sm_px,
+                    row_rect[0] + 10.0 * s,
+                    baseline_center(row_rect[1], row_rect[3], sm_px),
+                    28.0 * s,
+                    box_col,
+                    box_str,
+                );
+
+                // Plain unboxed tool tag (`CL` / `AG`), harmonized for Monolith and Paper.
+                let badge = if item.tool == "claude" { "CL" } else { "AG" };
+                let badge_x = row_rect[0] + 40.0 * s;
+                let badge_col = if mono_pal {
+                    if item.tool == "claude" {
+                        to_u32(pal.fg)
+                    } else {
+                        to_u32(pal.mut_fg)
+                    }
+                } else if pal.light {
+                    // Harmonize Paper's CL & AG tags with terracotta pal.acc (slate + plum).
+                    if item.tool == "claude" {
+                        rgba(0x3b, 0x52, 0x6b, 255)
+                    } else {
+                        rgba(0x6e, 0x3a, 0x87, 255)
+                    }
+                } else if item.tool == "claude" {
+                    rgba(0x8a, 0xb0, 0xd0, 255)
+                } else {
+                    rgba(0xb7, 0x94, 0xe8, 255)
+                };
+                text.draw_line(
+                    dl,
+                    FontFace::MonoBold,
+                    xs_px,
+                    badge_x,
+                    row_rect[1] + 16.5 * s,
+                    24.0 * s,
+                    badge_col,
+                    badge,
+                );
+
+                // Age on right
+                let age = if item.updated_at > 0 {
+                    format_age(item.updated_at, now)
+                } else {
+                    "-".to_owned()
+                };
+                let age_w = text.measure(FontFace::Mono, xs_px, &age);
+                let status_tag = if item.already_imported {
+                    "imported"
+                } else {
+                    ""
+                };
+                let tag_w = if status_tag.is_empty() {
+                    0.0
+                } else {
+                    text.measure(FontFace::Mono, xs_px, status_tag) + 12.0 * s
+                };
+                text.draw_line(
+                    dl,
+                    FontFace::Mono,
+                    xs_px,
+                    row_rect[0] + row_rect[2] - age_w - 10.0 * s,
+                    row_rect[1] + 16.5 * s,
+                    age_w + 4.0 * s,
+                    to_u32(pal.mut_fg),
+                    &age,
+                );
+                if !status_tag.is_empty() {
+                    text.draw_line(
+                        dl,
+                        FontFace::Mono,
+                        xs_px,
+                        row_rect[0] + row_rect[2] - age_w - tag_w - 8.0 * s,
+                        row_rect[1] + 16.5 * s,
+                        tag_w,
+                        to_u32(pal.ok),
+                        status_tag,
+                    );
+                }
+
+                // Title (line 1) & shortened dir + UTF-8 safe short id (line 2)
+                let text_x = badge_x + 26.0 * s;
+                let text_w = (row_rect[2] - (text_x - row_rect[0]) - age_w - tag_w - 22.0 * s)
+                    .max(80.0 * s);
+                text.draw_elided(
+                    dl,
+                    FontFace::UiSemiBold,
+                    md_px,
+                    text_x,
+                    row_rect[1] + 16.5 * s,
+                    text_w,
+                    to_u32(if item.already_imported {
+                        pal.mut_fg
+                    } else {
+                        pal.fg
+                    }),
+                    &item.title,
+                );
+                let short_id: String = item.external_id.chars().take(8).collect();
+                let sub = format!("{}  ·  {}", shorten_home(&item.directory), short_id);
+                text.draw_elided(
+                    dl,
+                    FontFace::Mono,
+                    xs_px,
+                    text_x,
+                    row_rect[1] + 32.0 * s,
+                    (row_rect[2] - (text_x - row_rect[0]) - 16.0 * s).max(80.0 * s),
+                    to_u32(pal.mut_fg),
+                    &sub,
+                );
+
+                self.hits.push_clipped(row_rect, list_clip, target);
+            }
+
+            if has_sb {
+                draw_row_scrollbar(
+                    &mut RenderCtx {
+                        text,
+                        dl,
+                        pal,
+                        s,
+                        alphas,
+                    },
+                    [mx + mw - 12.0 * s, list_y + 4.0 * s, 3.0 * s, (list_h - 8.0 * s).max(1.0)],
+                    filtered.len(),
+                    vis_count,
+                    start,
+                    0.55,
+                );
+            }
+        }
+        dl.pop_clip();
+
+        // Unified 48px modal footer (10px top/bottom padding around 28px buttons).
+        let bot_y = my + mh - bot_h;
+        dl.rect(mx, bot_y, mw, bdr, R_NONE, to_u32(pal.bdr));
+        let btn_h = 28.0 * s;
+        let btn_y = bot_y + 10.0 * s;
+
+        let n_sel = iv.selected.len();
+        let primary_label = if n_sel > 0 {
+            format!("Import {n_sel} (dormant)")
+        } else {
+            "Import & resume".to_owned()
+        };
+        let primary_launch = n_sel == 0;
+        let pw = text.measure(FontFace::MonoBold, sm_px, &primary_label) + 22.0 * s;
+        let pr = [mx + mw - pw - 14.0 * s, btn_y, pw, btn_h];
+        let phov = self.hovered.as_ref() == Some(&HitTarget::ImportSubmit(primary_launch));
+        dl.rect_bordered(
+            pr[0],
+            pr[1],
+            pr[2],
+            pr[3],
+            R_CTRL * s,
+            to_u32(if phov {
+                with_alpha(pal.acc, 0.85)
+            } else {
+                pal.acc
+            }),
+            bdr,
+            to_u32(pal.acc),
+        );
+        text.draw_line(
+            dl,
+            FontFace::MonoBold,
+            sm_px,
+            pr[0] + 11.0 * s,
+            baseline_center(pr[1], btn_h, sm_px),
+            pr[2] - 14.0 * s,
+            to_u32(pal.acc_fg),
+            &primary_label,
+        );
+        self.hits.push(pr, HitTarget::ImportSubmit(primary_launch));
+
+        let sec_label = if n_sel > 0 {
+            format!("Resume {n_sel}")
+        } else {
+            "Import dormant".to_owned()
+        };
+        let sec_launch = n_sel > 0;
+        let sw = text.measure(FontFace::Mono, sm_px, &sec_label) + 20.0 * s;
+        let sr = [pr[0] - sw - 8.0 * s, btn_y, sw, btn_h];
+        let shov = self.hovered.as_ref() == Some(&HitTarget::ImportSubmit(sec_launch));
+        dl.rect_bordered(
+            sr[0],
+            sr[1],
+            sr[2],
+            sr[3],
+            R_CTRL * s,
+            to_u32(if shov { pal.sel } else { pal.bg }),
+            bdr,
+            to_u32(pal.bdr),
+        );
+        text.draw_line(
+            dl,
+            FontFace::Mono,
+            sm_px,
+            sr[0] + 10.0 * s,
+            baseline_center(sr[1], btn_h, sm_px),
+            sr[2] - 12.0 * s,
+            to_u32(if shov { pal.fg } else { pal.mut_fg }),
+            &sec_label,
+        );
+        self.hits.push(sr, HitTarget::ImportSubmit(sec_launch));
+
+        let hint_w = (sr[0] - mx - 24.0 * s).max(80.0 * s);
+        text.draw_elided(
+            dl,
+            FontFace::Mono,
+            xs_px,
+            mx + 14.0 * s,
+            baseline_center(bot_y, bot_h, xs_px),
+            hint_w,
+            to_u32(pal.mut_fg),
+            "Tab filter · Ctrl+Space check · Ctrl+A all · Enter import · Esc close",
+        );
+
+        vis_count
+    }
+
+    fn draw_modal_footer(
+        &mut self,
+        ctx: &mut RenderCtx<'_>,
+        bounds: [f32; 3],
+        submit_label: &str,
+        hint: &str,
+        destructive: bool,
+    ) {
+        let RenderCtx {
+            text, dl, pal, s, ..
+        } = ctx;
+        let s = *s;
+        let bdr = (1.0 * s).max(1.0);
+        let [mx, footer_y, mw] = bounds;
+        let footer_h = MODAL_FOOTER_H * s;
+        let btn_h = 28.0 * s;
+        let btn_y = footer_y + 10.0 * s;
+        let sm_px = TEXT_SM * s;
+        let xs_px = TEXT_XS * s;
+
+        dl.rect(mx, footer_y, mw, bdr, R_NONE, to_u32(pal.bdr));
+
+        let sub_w = text.measure(FontFace::MonoBold, sm_px, submit_label) + 24.0 * s;
+        let sub_rect = [mx + mw - 20.0 * s - sub_w, btn_y, sub_w, btn_h];
+        let sub_hov = matches!(self.hovered, Some(HitTarget::ModalSubmit));
+        let sub_base = if destructive { pal.err } else { pal.acc };
+        let sub_fill = to_u32(if sub_hov {
+            with_alpha(sub_base, 0.85)
+        } else {
+            sub_base
+        });
+        let sub_fg = if destructive {
+            if pal.light {
+                rgba(0xff, 0xff, 0xff, 255)
+            } else {
+                to_u32(pal.acc_fg)
+            }
+        } else {
+            to_u32(pal.acc_fg)
+        };
+        dl.rect_bordered(
+            sub_rect[0],
+            sub_rect[1],
+            sub_rect[2],
+            sub_rect[3],
+            R_CTRL * s,
+            sub_fill,
+            bdr,
+            to_u32(sub_base),
+        );
+        text.draw_line(
+            dl,
+            FontFace::MonoBold,
+            sm_px,
+            sub_rect[0] + 12.0 * s,
+            baseline_center(sub_rect[1], btn_h, sm_px),
+            sub_w - 16.0 * s,
+            sub_fg,
+            submit_label,
+        );
+        self.hits.push(sub_rect, HitTarget::ModalSubmit);
+
+        let can_w = text.measure(FontFace::Mono, sm_px, "Cancel") + 22.0 * s;
+        let can_rect = [sub_rect[0] - can_w - 8.0 * s, btn_y, can_w, btn_h];
+        let can_hov = matches!(self.hovered, Some(HitTarget::ModalCancel));
+        dl.rect_bordered(
+            can_rect[0],
+            can_rect[1],
+            can_rect[2],
+            can_rect[3],
+            R_CTRL * s,
+            to_u32(if can_hov { pal.sel } else { pal.bg }),
+            bdr,
+            to_u32(pal.bdr),
+        );
+        text.draw_line(
+            dl,
+            FontFace::Mono,
+            sm_px,
+            can_rect[0] + 11.0 * s,
+            baseline_center(can_rect[1], btn_h, sm_px),
+            can_w - 16.0 * s,
+            to_u32(if can_hov { pal.fg } else { pal.mut_fg }),
+            "Cancel",
+        );
+        self.hits.push(can_rect, HitTarget::ModalCancel);
+
+        let hint_max = (can_rect[0] - (mx + 28.0 * s)).max(0.0);
+        if hint_max > 24.0 * s {
+            text.draw_elided(
+                dl,
+                FontFace::Mono,
+                xs_px,
+                mx + 20.0 * s,
+                baseline_center(footer_y, footer_h, xs_px),
+                hint_max,
+                to_u32(pal.mut_fg),
+                hint,
+            );
+        }
+    }
+}
+
+fn draw_modal_input(
+    hits: &mut HitList<HitTarget>,
+    ctx: &mut RenderCtx<'_>,
+    bounds: [f32; 3],
+    spec: ModalInput<'_>,
+    clip: Option<[f32; 4]>,
+) {
+    let [x, y, w] = bounds;
+    let s = ctx.s;
+    let bdr = (1.0 * s).max(1.0);
+    let xs_px = TEXT_XS * s;
+    let sm_px = TEXT_SM * s;
+    let md_px = TEXT_MD * s;
+    let bh = 30.0 * s;
+
+    ctx.text.draw_line(
+        ctx.dl,
+        FontFace::Mono,
+        xs_px,
+        x,
+        baseline_center(y, bh, xs_px),
+        72.0 * s,
+        to_u32(if spec.focused {
+            ctx.pal.fg
+        } else {
+            ctx.pal.mut_fg
+        }),
+        spec.label,
+    );
+    let bx = x + 76.0 * s;
+    let bw = (w - 76.0 * s).max(60.0 * s);
+    let rect = [bx, y, bw, bh];
+
+    match spec.value {
+        ModalFieldValue::Editable(_) => {
+            ctx.dl.rect_bordered(
+                bx,
+                y,
+                bw,
+                bh,
+                R_CTRL * s,
+                to_u32(ctx.pal.bg),
+                bdr,
+                to_u32(if spec.focused { ctx.pal.acc } else { ctx.pal.bdr }),
+            );
+            draw_text_input_field(ctx, rect, md_px, spec.value, spec.placeholder, spec.focused);
+        }
+        ModalFieldValue::Picker(label) => {
+            ctx.dl.rect_bordered(
+                bx,
+                y,
+                bw,
+                bh,
+                R_CTRL * s,
+                to_u32(if spec.focused { ctx.pal.sel } else { ctx.pal.bg }),
+                bdr,
+                to_u32(if spec.focused { ctx.pal.acc } else { ctx.pal.bdr }),
+            );
+            let chev = "‹ ›";
+            let chev_w = ctx.text.measure(FontFace::Mono, sm_px, chev);
+            ctx.text.draw_line(
+                ctx.dl,
+                FontFace::Mono,
+                sm_px,
+                bx + bw - chev_w - 10.0 * s,
+                baseline_center(y, bh, sm_px),
+                chev_w + 4.0 * s,
+                to_u32(ctx.pal.mut_fg),
+                chev,
+            );
+            ctx.text.draw_elided(
+                ctx.dl,
+                FontFace::Mono,
+                sm_px,
+                bx + 10.0 * s,
+                baseline_center(y, bh, sm_px),
+                (bw - chev_w - 28.0 * s).max(20.0 * s),
+                to_u32(ctx.pal.fg),
+                label,
+            );
+        }
+        ModalFieldValue::Toggle { checked, label } => {
+            // Borderless inline toggle/checkbox row (never masquerades as a text input).
+            if spec.focused {
+                ctx.dl.rect(bx, y, bw, bh, R_CTRL * s, to_u32(ctx.pal.sel));
+            }
+            let box_sz = 14.0 * s;
+            let box_x = bx + 4.0 * s;
+            let box_y = y + (bh - box_sz) * 0.5;
+            ctx.dl.rect_bordered(
+                box_x,
+                box_y,
+                box_sz,
+                box_sz,
+                (R_CTRL * 0.5) * s,
+                to_u32(if checked { ctx.pal.acc } else { ctx.pal.bg }),
+                bdr,
+                to_u32(if checked || spec.focused {
+                    ctx.pal.acc
+                } else {
+                    ctx.pal.bdr
+                }),
+            );
+            if checked {
+                let mark_px = TEXT_XS * s;
+                let mw = ctx.text.measure(FontFace::MonoBold, mark_px, "✓");
+                ctx.text.draw_line(
+                    ctx.dl,
+                    FontFace::MonoBold,
+                    mark_px,
+                    box_x + (box_sz - mw) * 0.5,
+                    baseline_center(box_y, box_sz, mark_px),
+                    box_sz,
+                    to_u32(ctx.pal.acc_fg),
+                    "✓",
+                );
+            }
+            ctx.text.draw_elided(
+                ctx.dl,
+                FontFace::Mono,
+                sm_px,
+                box_x + box_sz + 8.0 * s,
+                baseline_center(y, bh, sm_px),
+                (bw - box_sz - 16.0 * s).max(20.0 * s),
+                to_u32(if checked || spec.focused {
+                    ctx.pal.fg
+                } else {
+                    ctx.pal.mut_fg
+                }),
+                label,
+            );
+        }
+    }
+
+    if let Some(c) = clip {
+        hits.push_clipped(rect, c, HitTarget::ModalField(spec.field_idx));
+    } else {
+        hits.push(rect, HitTarget::ModalField(spec.field_idx));
+    }
+}
+
+fn draw_text_input_field(
+    ctx: &mut RenderCtx<'_>,
+    rect: [f32; 4],
+    font_px: f32,
+    value: ModalFieldValue<'_>,
+    placeholder: &str,
+    focused: bool,
+) {
+    let RenderCtx {
+        text, dl, pal, s, ..
+    } = ctx;
+    let s = *s;
+    let [bx, by, bw, bh] = rect;
+    let inner_x = bx + 10.0 * s;
+    let inner_w = (bw - 20.0 * s).max(20.0 * s);
+    let baseline = baseline_center(by, bh, font_px);
+    let caret_pad = (bh * 0.2).max(4.0 * s);
+
+    let (raw_text, editable_cursor) = match value {
+        ModalFieldValue::Editable(inp) => (inp.as_str(), Some(inp.cursor_byte())),
+        ModalFieldValue::Picker(s_val) | ModalFieldValue::Toggle { label: s_val, .. } => {
+            (s_val, None)
+        }
+    };
+    let show_caret = editable_cursor.is_some();
+
+    dl.push_clip(
+        inner_x - 2.0 * s,
+        by + 1.0 * s,
+        inner_w + 4.0 * s,
+        bh - 2.0 * s,
+    );
+    if raw_text.is_empty() {
+        if focused && show_caret {
+            dl.rect(
+                inner_x,
+                by + caret_pad,
+                (1.8 * s).max(1.5),
+                (bh - caret_pad * 2.0).max(8.0 * s),
+                1.0 * s,
+                to_u32(pal.acc),
+            );
+            if !placeholder.is_empty() {
+                text.draw_elided(
+                    dl,
+                    FontFace::Mono,
+                    font_px,
+                    inner_x + 4.0 * s,
+                    baseline,
+                    (inner_w - 6.0 * s).max(10.0 * s),
+                    to_u32(pal.ph),
+                    placeholder,
+                );
+            }
+        } else if !placeholder.is_empty() {
+            text.draw_elided(
+                dl,
+                FontFace::Mono,
+                font_px,
+                inner_x,
+                baseline,
+                inner_w,
+                to_u32(pal.ph),
+                placeholder,
+            );
+        }
+    } else if focused
+        && let Some(cursor_byte) = editable_cursor
+    {
+        let before = &raw_text[..cursor_byte];
+        let before_w = text.measure(FontFace::Mono, font_px, before);
+        let scroll_x = (before_w - (inner_w - 16.0 * s)).max(0.0);
+        let draw_x = inner_x - scroll_x;
+        text.draw_line(
+            dl,
+            FontFace::Mono,
+            font_px,
+            draw_x,
+            baseline,
+            inner_w + scroll_x,
+            to_u32(pal.fg),
+            raw_text,
+        );
+        let caret_x = (draw_x + before_w).clamp(inner_x, inner_x + inner_w - 2.0 * s);
+        dl.rect(
+            caret_x,
+            by + caret_pad,
+            (1.8 * s).max(1.5),
+            (bh - caret_pad * 2.0).max(8.0 * s),
+            1.0 * s,
+            to_u32(pal.acc),
+        );
+    } else {
+        text.draw_elided(
+            dl,
+            FontFace::Mono,
+            font_px,
+            inner_x,
+            baseline,
+            inner_w,
+            to_u32(pal.fg),
+            raw_text,
+        );
+    }
+    dl.pop_clip();
+}
+
+/// Left-elides a file path so the basename stays visible (`…/app.rs`), UTF-8 char-boundary safe.
+fn elide_left_path(
+    text: &mut TextEngine,
+    face: FontFace,
+    px: f32,
+    path: &str,
+    max_w: f32,
+) -> String {
+    if text.measure(face, px, path) <= max_w {
+        return path.to_owned();
+    }
+    let ell_w = text.measure(face, px, "…");
+    let budget = max_w - ell_w;
+    if budget <= 0.0 {
+        return "…".to_owned();
+    }
+    for (byte_idx, _) in path.char_indices().skip(1) {
+        let tail = &path[byte_idx..];
+        if text.measure(face, px, tail) <= budget {
+            let mut out = String::with_capacity('…'.len_utf8() + tail.len());
+            out.push('…');
+            out.push_str(tail);
+            return out;
+        }
+    }
+    "…".to_owned()
+}
+
+fn digit_key_index(keycode: u32) -> Option<usize> {
+    match keycode {
+        KEY_1 => Some(0),
+        KEY_2 => Some(1),
+        KEY_3 => Some(2),
+        KEY_4 => Some(3),
+        KEY_5 => Some(4),
+        KEY_6 => Some(5),
+        KEY_7 => Some(6),
+        KEY_8 => Some(7),
+        KEY_9 => Some(8),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use velterm_core::model::{DiffFile, DiffLine};
+
+    #[test]
+    fn text_input_state_caret_utf8_and_readline_chords() {
+        let mut inp = TextInputState::new("héllo/wörld");
+        assert_eq!(inp.cursor, 11);
+
+        // Move left across multi-byte UTF-8 chars and insert in middle.
+        assert!(inp.move_left()); // before 'd'
+        assert!(inp.move_left()); // before 'l'
+        assert!(inp.move_left()); // before 'r'
+        assert!(inp.move_left()); // before 'ö'
+        assert!(inp.insert_char('!'));
+        assert_eq!(inp.as_str(), "héllo/w!örld");
+        assert_eq!(inp.cursor, 8);
+
+        // Delete forward removes 'ö' safely.
+        assert!(inp.delete_forward());
+        assert_eq!(inp.as_str(), "héllo/w!rld");
+
+        // Ctrl+W deletes previous word up to '/'.
+        assert!(inp.delete_prev_word());
+        assert_eq!(inp.as_str(), "héllo/rld");
+        assert_eq!(inp.cursor, 6);
+
+        // Ctrl+U deletes to start of line.
+        assert!(inp.delete_to_start());
+        assert_eq!(inp.as_str(), "rld");
+        assert_eq!(inp.cursor, 0);
+
+        // Ctrl+E moves to end, Ctrl+A moves to start.
+        assert!(inp.move_end());
+        assert_eq!(inp.cursor, 3);
+        assert!(inp.move_home());
+        assert_eq!(inp.cursor, 0);
+
+        // Ctrl+V paste collapses newlines and inserts at caret.
+        let out = inp.handle_key(
+            KEY_V,
+            Modifiers {
+                ctrl: true,
+                ..Default::default()
+            },
+            None,
+            || Some("foo\nbar".to_owned()),
+        );
+        assert_eq!(out, TextInputOutcome::Edited);
+        assert_eq!(inp.as_str(), "foo barrld");
+    }
+
+    #[test]
+    fn diff_review_comments_keyed_by_line_idx_and_exclude_hunk_headers() {
+        let mut app = AppState::new(ThemeKind::Monolith, 1200, 800, 1.0, None);
+        app.connected = true;
+        app.overlay = Overlay::DiffReview(Box::new(DiffViewState {
+            session_id: "s1".into(),
+            session_name: "demo".into(),
+            loading: false,
+            diff: Some(SessionDiff {
+                session_id: "s1".into(),
+                repo_root: "/tmp".into(),
+                branch: "main".into(),
+                truncated: false,
+                files: vec![DiffFile {
+                    path: "src/app.rs".into(),
+                    status: "M".into(),
+                    additions: 1,
+                    deletions: 1,
+                    lines: vec![
+                        DiffLine {
+                            kind: DiffLineKind::Hunk,
+                            old_line: None,
+                            new_line: None,
+                            text: "@@ -10,1 +10,1 @@".into(),
+                        },
+                        DiffLine {
+                            kind: DiffLineKind::Del,
+                            old_line: Some(10),
+                            new_line: None,
+                            text: "let old = 1;".into(),
+                        },
+                        DiffLine {
+                            kind: DiffLineKind::Add,
+                            old_line: None,
+                            new_line: Some(10),
+                            text: "let new = 2;".into(),
+                        },
+                    ],
+                }],
+            }),
+            file_idx: 0,
+            file_scroll: 0,
+            file_pane_rect: [0.0; 4],
+            line_idx: 0, // Hunk header
+            scroll_lines: 0,
+            h_scroll: 0,
+            diff_visible_rows: 20,
+            comments: Vec::new(),
+            composing: None,
+            confirm_discard: false,
+        }));
+
+        // Pressing 'c' on Hunk header (line_idx=0) must NOT open composer.
+        app.handle_key(KEY_C, Modifiers::default(), Some('c'));
+        if let Overlay::DiffReview(dv) = &app.overlay {
+            assert!(dv.composing.is_none());
+        } else {
+            panic!("expected DiffReview");
+        }
+
+        // Move down to Del line (line_idx=1, old_line=10) and add comment.
+        app.handle_key(KEY_J, Modifiers::default(), Some('j'));
+        app.handle_key(KEY_C, Modifiers::default(), Some('c'));
+        app.handle_key(0, Modifiers::default(), Some('x'));
+        app.handle_key(KEY_ENTER, Modifiers::default(), None);
+
+        if let Overlay::DiffReview(dv) = &app.overlay {
+            assert_eq!(dv.comments.len(), 1);
+            assert_eq!(dv.comments[0].line_idx, 1);
+            assert_eq!(dv.comments[0].line_num, 10);
+            // Add line (line_idx=2) also has line_num=10, but must NOT match line_idx=1!
+            let on_del = dv
+                .comments
+                .iter()
+                .filter(|c| c.file_path == "src/app.rs" && c.line_idx == 1)
+                .count();
+            let on_add = dv
+                .comments
+                .iter()
+                .filter(|c| c.file_path == "src/app.rs" && c.line_idx == 2)
+                .count();
+            assert_eq!(on_del, 1);
+            assert_eq!(on_add, 0);
+        } else {
+            panic!("expected DiffReview");
+        }
+
+        // Pressing Esc with unsent comments asks for confirmation instead of closing immediately.
+        app.handle_key(KEY_ESC, Modifiers::default(), None);
+        assert!(matches!(&app.overlay, Overlay::DiffReview(dv) if dv.confirm_discard));
+    }
+
+    #[test]
+    fn qa_opens_confirmation_and_emits_quit_request_on_confirm() {
+        let mut app = AppState::new(ThemeKind::Monolith, 1200, 800, 1.0, None);
+        app.connected = true;
+        app.execute_command_bar(CmdMode::Ex, "qa");
+        assert!(!app.quit);
+        assert!(matches!(
+            app.overlay,
+            Overlay::ConfirmAction {
+                kind: ConfirmKind::QuitDaemon,
+                ..
+            }
+        ));
+        // Confirm with Enter -> emits Request::Quit and sets app.quit = true.
+        app.handle_key(KEY_ENTER, Modifiers::default(), None);
+        assert!(app.quit);
+        let actions = app.take_actions();
+        assert!(actions
+            .iter()
+            .any(|a| matches!(a, UiAction::Rpc(Request::Quit))));
+    }
+
+    #[test]
+    fn command_bar_history_isolated_per_mode_and_fuzzy_go_resolves() {
+        let mut app = AppState::new(ThemeKind::Monolith, 1200, 800, 1.0, None);
+        app.populate_bench_data();
+
+        // Fuzzy `:go` resolves `vlvk` -> `velterm-vk` (id "s1").
+        assert_eq!(app.resolve_session_key("vlvk").as_deref(), Some("s1"));
+
+        // Ex history stays isolated from Jump history, and internal tokens are never saved.
+        app.open_command_bar(CmdMode::Ex, "theme Paper");
+        app.handle_key(KEY_ENTER, Modifiers::default(), None);
+
+        app.open_command_bar(CmdMode::Jump, "velterm");
+        app.handle_key(KEY_ENTER, Modifiers::default(), None);
+
+        app.open_command_bar(CmdMode::Ex, "");
+        assert!(app.cmdbar.history().iter().any(|h| h == "theme Paper"));
+        assert!(!app.cmdbar.history().iter().any(|h| h.starts_with("__")));
+    }
+
+    #[test]
+    fn term_key_does_not_force_immediate_dirty_render() {
+        let mut app = AppState::new(ThemeKind::Monolith, 1200, 800, 1.0, None);
+        app.populate_bench_data();
+        app.focus = FocusMode::Term;
+        app.dirty = false;
+        let _ = app.take_actions();
+
+        app.handle_key(KEY_A, Modifiers::default(), Some('a'));
+        assert!(
+            !app.dirty,
+            "TermKey must not force an immediate mid-redraw Vulkan render before PTY echoes"
+        );
+        let actions = app.take_actions();
+        assert!(matches!(actions.as_slice(), [UiAction::TermKey { .. }]));
+    }
+
+    #[test]
+    fn diff_comment_delete_shifts_editing_index_and_closes_when_deleted() {
+        let mut app = AppState::new(ThemeKind::Monolith, 1200, 800, 1.0, None);
+        app.overlay = Overlay::DiffReview(Box::new(DiffViewState {
+            session_id: "s1".into(),
+            session_name: "demo".into(),
+            loading: false,
+            diff: None,
+            file_idx: 0,
+            file_scroll: 0,
+            file_pane_rect: [0.0; 4],
+            line_idx: 0,
+            scroll_lines: 0,
+            h_scroll: 0,
+            diff_visible_rows: 20,
+            comments: vec![
+                ReviewComment {
+                    file_path: "a.rs".into(),
+                    line_idx: 1,
+                    line_num: 1,
+                    body: "c0".into(),
+                },
+                ReviewComment {
+                    file_path: "a.rs".into(),
+                    line_idx: 2,
+                    line_num: 2,
+                    body: "c1".into(),
+                },
+                ReviewComment {
+                    file_path: "a.rs".into(),
+                    line_idx: 3,
+                    line_num: 3,
+                    body: "c2".into(),
+                },
+            ],
+            composing: Some(DiffCommentCompose {
+                line_idx: 3,
+                editing_comment_idx: Some(2),
+                input: TextInputState::new("c2-edited"),
+            }),
+            confirm_discard: false,
+        }));
+
+        // Delete comment 0 while editing comment 2 -> editing_comment_idx shifts to 1.
+        app.hits
+            .push([0.0, 0.0, 20.0, 20.0], HitTarget::DiffCommentDelete(0));
+        app.handle_left_click(10.0, 10.0);
+        if let Overlay::DiffReview(dv) = &app.overlay {
+            assert_eq!(dv.comments.len(), 2);
+            assert_eq!(
+                dv.composing.as_ref().and_then(|c| c.editing_comment_idx),
+                Some(1)
+            );
+        } else {
+            panic!("expected DiffReview");
+        }
+
+        // Delete the currently edited comment (now at index 1) -> composer closes.
+        app.hits.clear();
+        app.hits
+            .push([0.0, 0.0, 20.0, 20.0], HitTarget::DiffCommentDelete(1));
+        app.handle_left_click(10.0, 10.0);
+        if let Overlay::DiffReview(dv) = &app.overlay {
+            assert_eq!(dv.comments.len(), 1);
+            assert!(dv.composing.is_none());
+        } else {
+            panic!("expected DiffReview");
+        }
+    }
+
+    #[test]
+    fn diff_reload_clamps_out_of_bounds_indices_and_clears_composing() {
+        let mut app = AppState::new(ThemeKind::Monolith, 1200, 800, 1.0, None);
+        app.overlay = Overlay::DiffReview(Box::new(DiffViewState {
+            session_id: "s1".into(),
+            session_name: "demo".into(),
+            loading: true,
+            diff: None,
+            file_idx: 0,
+            file_scroll: 9,
+            file_pane_rect: [0.0; 4],
+            line_idx: 42,
+            scroll_lines: 35,
+            h_scroll: 0,
+            diff_visible_rows: 10,
+            comments: Vec::new(),
+            composing: Some(DiffCommentCompose {
+                line_idx: 42,
+                editing_comment_idx: None,
+                input: TextInputState::new("draft"),
+            }),
+            confirm_discard: false,
+        }));
+
+        app.handle_response(Response::Diff(Box::new(SessionDiff {
+            session_id: "s1".into(),
+            repo_root: "/tmp".into(),
+            branch: "main".into(),
+            truncated: false,
+            files: vec![DiffFile {
+                path: "src/lib.rs".into(),
+                status: "M".into(),
+                additions: 1,
+                deletions: 0,
+                lines: vec![
+                    DiffLine {
+                        kind: DiffLineKind::Hunk,
+                        old_line: None,
+                        new_line: None,
+                        text: "@@ -1,1 +1,2 @@".into(),
+                    },
+                    DiffLine {
+                        kind: DiffLineKind::Add,
+                        old_line: None,
+                        new_line: Some(2),
+                        text: "+ok".into(),
+                    },
+                ],
+            }],
+        })));
+
+        if let Overlay::DiffReview(dv) = &app.overlay {
+            assert!(!dv.loading);
+            assert_eq!(dv.file_idx, 0);
+            assert_eq!(dv.file_scroll, 0);
+            assert_eq!(dv.line_idx, 1);
+            assert_eq!(dv.scroll_lines, 0);
+            assert!(dv.composing.is_none());
+        } else {
+            panic!("expected DiffReview");
+        }
+    }
+
+    #[test]
+    fn intentional_switch_to_dead_session_does_not_arm_auto_detach_guard() {
+        let mut app = AppState::new(ThemeKind::Monolith, 1200, 800, 1.0, None);
+        let mk_sess = |id: &str, name: &str, status: SessionStatus| Session {
+            id: id.into(),
+            name: name.into(),
+            tool: "claude".into(),
+            group_id: String::new(),
+            directory: "/tmp".into(),
+            agent_session_id: None,
+            worktree_branch: None,
+            worktree_repo: None,
+            status,
+            summary: String::new(),
+            archived: false,
+            created_at: 0,
+            updated_at: 0,
+        };
+        app.status = DaemonStatus {
+            sessions: vec![
+                mk_sess("live", "live-sess", SessionStatus::Idle),
+                mk_sess("dead", "dead-sess", SessionStatus::Dead),
+            ],
+            ..Default::default()
+        };
+        app.rebuild_rail();
+        app.active_session_id = Some("live".into());
+        app.attached_session = Some("live".into());
+        app.selected_idx = 0;
+        app.focus = FocusMode::Term;
+        app.auto_detached_at = None;
+
+        // Intentional Ctrl+Shift+J onto dead session drops focus to NAV without arming auto_detached_at.
+        app.handle_key(
+            KEY_J,
+            Modifiers {
+                ctrl: true,
+                shift: true,
+                alt: false,
+            },
+            None,
+        );
+        assert_eq!(app.active_session_id.as_deref(), Some("dead"));
+        assert_eq!(app.focus, FocusMode::Nav);
+        assert!(
+            app.auto_detached_at.is_none(),
+            "intentional switch to dead session must not trigger false-positive exit guard"
+        );
+
+        // Pressing q closes immediately instead of showing a spurious exit-guard toast.
+        app.handle_key(KEY_Q, Modifiers::default(), Some('q'));
+        assert!(app.quit);
+    }
+
+    #[test]
+    fn pointer_leave_emits_mouse_release_when_term_mouse_button_held() {
+        let mut app = AppState::new(ThemeKind::Monolith, 1200, 800, 1.0, None);
+        app.recompute_layout_metrics();
+        app.cell_w = 8.0;
+        app.cell_h = 16.0;
+        app.mouse_x = app.term_rect[0] + 24.0;
+        app.mouse_y = app.term_rect[1] + 32.0;
+        app.term_mouse_button = Some(0);
+
+        app.handle_event(WaylandEvent::PointerLeave);
+        assert!(app.term_mouse_button.is_none());
+        let actions = app.take_actions();
+        assert!(actions.iter().any(|a| matches!(
+            a,
+            UiAction::TermMouseButton {
+                button_code: 0,
+                pressed: false,
+                col: 3,
+                row: 2,
+                ..
+            }
+        )));
+        assert!(actions.iter().any(|a| matches!(a, UiAction::TermPointerLeave)));
+    }
+
+    #[test]
+    fn term_pointer_motion_and_ctrl_click_hyperlink_emit_expected_actions() {
+        let mut app = AppState::new(ThemeKind::Monolith, 1200, 800, 1.0, None);
+        app.populate_bench_data();
+        app.recompute_layout_metrics();
+        app.cell_w = 8.0;
+        app.cell_h = 16.0;
+        app.focus = FocusMode::Term;
+        app.term_mouse_reporting = true;
+        let _ = app.take_actions();
+
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Default::default()
+        };
+        app.modifiers = ctrl;
+        app.term_mouse_button = Some(0);
+        let px = app.term_rect[0] + 16.0; // col 2
+        let py = app.term_rect[1] + 32.0; // row 2
+
+        app.handle_event(WaylandEvent::PointerMove { x: px, y: py });
+        let actions = app.take_actions();
+        assert!(actions.iter().any(|a| matches!(
+            a,
+            UiAction::TermMouseMotion {
+                col: 2,
+                row: 2,
+                held_button: Some(0),
+                modifiers,
+            } if modifiers.ctrl
+        )));
+        assert!(actions.iter().any(|a| matches!(
+            a,
+            UiAction::TermHoverUpdate {
+                cell: Some((2, 2)),
+                ctrl: true,
+            }
+        )));
+
+        // Ctrl+LeftClick inside TermArea emits TermOpenHyperlink.
+        app.hits.clear();
+        app.hits.push(app.term_rect, HitTarget::TermArea);
+        app.handle_event(WaylandEvent::PointerButton {
+            button: BTN_LEFT,
+            pressed: true,
+            x: px,
+            y: py,
+        });
+        let click_actions = app.take_actions();
+        assert!(click_actions.iter().any(|a| matches!(
+            a,
+            UiAction::TermOpenHyperlink { row: 2, col: 2 }
+        )));
+    }
+
+    #[test]
+    fn rail_drag_and_drop_reorders_session_and_moves_between_groups() {
+        let mut app = AppState::new(ThemeKind::Monolith, 1200, 800, 1.0, None);
+        let mk_sess = |id: &str, name: &str, group_id: &str| Session {
+            id: id.into(),
+            name: name.into(),
+            tool: "claude".into(),
+            group_id: group_id.into(),
+            directory: "/tmp".into(),
+            agent_session_id: None,
+            worktree_branch: None,
+            worktree_repo: None,
+            status: SessionStatus::Idle,
+            summary: String::new(),
+            archived: false,
+            created_at: 0,
+            updated_at: 0,
+        };
+        app.status = DaemonStatus {
+            groups: vec![
+                Group {
+                    id: "g1".into(),
+                    name: "backend".into(),
+                    directory: "/tmp/be".into(),
+                    collapsed: false,
+                },
+                Group {
+                    id: "g2".into(),
+                    name: "frontend".into(),
+                    directory: "/tmp/fe".into(),
+                    collapsed: false,
+                },
+            ],
+            sessions: vec![
+                mk_sess("s1", "root-one", ""),
+                mk_sess("s2", "be-one", "g1"),
+                mk_sess("s3", "fe-one", "g2"),
+            ],
+            ..Default::default()
+        };
+        app.rebuild_rail();
+        // Rail order: [0]=s1(root), [1]=g1(hdr), [2]=s2(g1), [3]=g2(hdr), [4]=s3(g2)
+        app.rail_viewport = [0.0, 40.0, 258.0, 600.0];
+        app.rail_scroll = 0.0;
+
+        // 1) Drag s3 onto g1 header (rail_idx=1) -> moves s3 to top of g1 before s2.
+        let (s3_y, s3_h) = app.rail_item_bounds(4);
+        let s3_click_y = app.rail_viewport[1] + s3_y + s3_h * 0.5;
+        let (g1_y, _g1_h) = app.rail_item_bounds(1);
+        let g1_drop_y = app.rail_viewport[1] + g1_y + 4.0;
+        app.hits.clear();
+        app.hits
+            .push([0.0, s3_click_y - 10.0, 250.0, 20.0], HitTarget::SessionRow(2));
+        let _ = app.take_actions();
+
+        app.handle_event(WaylandEvent::PointerButton {
+            button: BTN_LEFT,
+            pressed: true,
+            x: 80.0,
+            y: s3_click_y,
+        });
+        app.handle_event(WaylandEvent::PointerMove {
+            x: 80.0,
+            y: g1_drop_y,
+        });
+        assert!(app.rail_drag.as_ref().is_some_and(|d| d.active && !d.drop_to_root));
+        app.handle_event(WaylandEvent::PointerButton {
+            button: BTN_LEFT,
+            pressed: false,
+            x: 80.0,
+            y: g1_drop_y,
+        });
+        let actions = app.take_actions();
+        assert!(actions.iter().any(|a| matches!(
+            a,
+            UiAction::Rpc(Request::ReorderSession {
+                session_id,
+                target_group_id,
+                before_session_id,
+            }) if session_id == "s3"
+                && target_group_id == "g1"
+                && before_session_id.as_deref() == Some("s2")
+        )));
+
+        // 2) Drag s2 into the top root drop zone -> moves s2 to root before s1.
+        let (s2_y, s2_h) = app.rail_item_bounds(2);
+        let s2_click_y = app.rail_viewport[1] + s2_y + s2_h * 0.5;
+        let root_drop_y = app.rail_viewport[1] + 8.0;
+        app.hits.clear();
+        app.hits
+            .push([0.0, s2_click_y - 10.0, 250.0, 20.0], HitTarget::SessionRow(1));
+        app.handle_event(WaylandEvent::PointerButton {
+            button: BTN_LEFT,
+            pressed: true,
+            x: 80.0,
+            y: s2_click_y,
+        });
+        app.handle_event(WaylandEvent::PointerMove {
+            x: 80.0,
+            y: root_drop_y,
+        });
+        assert!(app.rail_drag.as_ref().is_some_and(|d| d.active && d.drop_to_root));
+        app.handle_event(WaylandEvent::PointerButton {
+            button: BTN_LEFT,
+            pressed: false,
+            x: 80.0,
+            y: root_drop_y,
+        });
+        let actions = app.take_actions();
+        assert!(actions.iter().any(|a| matches!(
+            a,
+            UiAction::Rpc(Request::ReorderSession {
+                session_id,
+                target_group_id,
+                before_session_id,
+            }) if session_id == "s2"
+                && target_group_id.is_empty()
+                && before_session_id.as_deref() == Some("s1")
+        )));
+
+        // 3) Drag s1 onto s3 row (rail_idx=4) -> reorders s1 into g2 before s3.
+        let (s1_y, s1_h) = app.rail_item_bounds(0);
+        let s1_click_y = app.rail_viewport[1] + s1_y + s1_h * 0.5;
+        let s3_drop_y = app.rail_viewport[1] + s3_y + 4.0;
+        app.hits.clear();
+        app.hits
+            .push([0.0, s1_click_y - 10.0, 250.0, 20.0], HitTarget::SessionRow(0));
+        app.handle_event(WaylandEvent::PointerButton {
+            button: BTN_LEFT,
+            pressed: true,
+            x: 80.0,
+            y: s1_click_y,
+        });
+        app.handle_event(WaylandEvent::PointerMove {
+            x: 80.0,
+            y: s3_drop_y,
+        });
+        app.handle_event(WaylandEvent::PointerButton {
+            button: BTN_LEFT,
+            pressed: false,
+            x: 80.0,
+            y: s3_drop_y,
+        });
+        let actions = app.take_actions();
+        assert!(actions.iter().any(|a| matches!(
+            a,
+            UiAction::Rpc(Request::ReorderSession {
+                session_id,
+                target_group_id,
+                before_session_id,
+            }) if session_id == "s1"
+                && target_group_id == "g2"
+                && before_session_id.as_deref() == Some("s3")
+        )));
+    }
+
+    #[test]
+    fn new_session_modal_interaction_and_submit_emits_create_session_rpc() {
+        use velterm_core::config::SavedPrompt;
+
+        let mut app = AppState::new(ThemeKind::Monolith, 1200, 800, 1.0, None);
+        app.status = DaemonStatus {
+            tools: vec![
+                ToolInfo {
+                    id: "claude".into(),
+                    label: "Claude".into(),
+                    badge: "CL".into(),
+                    command: "claude".into(),
+                    installed: true,
+                    is_shell: false,
+                },
+                ToolInfo {
+                    id: "codex".into(),
+                    label: "Codex".into(),
+                    badge: "CX".into(),
+                    command: "codex".into(),
+                    installed: true,
+                    is_shell: false,
+                },
+            ],
+            groups: vec![Group {
+                id: "g1".into(),
+                name: "infra".into(),
+                directory: "/tmp/infra".into(),
+                collapsed: false,
+            }],
+            saved_prompts: vec![SavedPrompt {
+                name: "review".into(),
+                body: "Review recent diff".into(),
+            }],
+            default_tool: "claude".into(),
+            ..Default::default()
+        };
+
+        app.open_new_session_modal(None);
+        // Starts on field 1 (name). Type "api".
+        for ch in ['a', 'p', 'i'] {
+            app.handle_key(0, Modifiers::default(), Some(ch));
+        }
+        // Shift+Tab back to field 0 (tool), press Right to select "codex".
+        app.handle_key(
+            KEY_TAB,
+            Modifiers {
+                shift: true,
+                ..Default::default()
+            },
+            None,
+        );
+        app.handle_key(KEY_RIGHT, Modifiers::default(), None);
+
+        // Tab to field 1 (name) -> field 2 (dir) -> field 3 (group), press Right to select g1.
+        // Because dir_edited is false, directory should auto-populate with g1's directory.
+        app.handle_key(KEY_TAB, Modifiers::default(), None);
+        app.handle_key(KEY_TAB, Modifiers::default(), None);
+        app.handle_key(KEY_TAB, Modifiers::default(), None);
+        app.handle_key(KEY_RIGHT, Modifiers::default(), None);
+
+        // Tab to field 4 (worktree), press Space to enable worktree.
+        app.handle_key(KEY_TAB, Modifiers::default(), None);
+        app.handle_key(KEY_SPACE, Modifiers::default(), Some(' '));
+
+        // Tab to field 5 (saved prompt), press Right to select "review".
+        app.handle_key(KEY_TAB, Modifiers::default(), None);
+        app.handle_key(KEY_RIGHT, Modifiers::default(), None);
+
+        // Tab to field 6 (prompt), type "go".
+        app.handle_key(KEY_TAB, Modifiers::default(), None);
+        app.handle_key(0, Modifiers::default(), Some('g'));
+        app.handle_key(0, Modifiers::default(), Some('o'));
+
+        // Submit with Enter.
+        app.handle_key(KEY_ENTER, Modifiers::default(), None);
+        assert!(matches!(app.overlay, Overlay::None));
+
+        let actions = app.take_actions();
+        assert!(actions.iter().any(|a| matches!(
+            a,
+            UiAction::Rpc(Request::CreateSession {
+                name,
+                tool,
+                directory,
+                group_id,
+                prompt,
+                saved_prompt,
+                worktree,
+            }) if name.as_deref() == Some("api")
+                && tool.as_deref() == Some("codex")
+                && directory.as_deref() == Some("/tmp/infra")
+                && group_id.as_deref() == Some("g1")
+                && prompt.as_deref() == Some("go")
+                && saved_prompt.as_deref() == Some("review")
+                && *worktree
+        )));
+    }
+
+    #[test]
+    fn import_sessions_modal_toggle_filter_and_submit_emits_import_rpc() {
+        let mut app = AppState::new(ThemeKind::Monolith, 1200, 800, 1.0, None);
+        app.open_import_modal();
+
+        // Opening modal immediately requests DiscoverExternal.
+        let init_actions = app.take_actions();
+        assert!(init_actions
+            .iter()
+            .any(|a| matches!(a, UiAction::Rpc(Request::DiscoverExternal { .. }))));
+
+        app.handle_response(Response::ExternalSessions {
+            sessions: vec![
+                ExternalSession {
+                    tool: "claude".into(),
+                    external_id: "ext-1".into(),
+                    title: "Fix Vulkan sync".into(),
+                    preview: String::new(),
+                    directory: "/tmp/velterm".into(),
+                    updated_at: 100,
+                    already_imported: false,
+                },
+                ExternalSession {
+                    tool: "agy".into(),
+                    external_id: "ext-2".into(),
+                    title: "Refactor parser".into(),
+                    preview: String::new(),
+                    directory: "/tmp/parser".into(),
+                    updated_at: 200,
+                    already_imported: false,
+                },
+                ExternalSession {
+                    tool: "claude".into(),
+                    external_id: "ext-3".into(),
+                    title: "Old session".into(),
+                    preview: String::new(),
+                    directory: "/tmp/old".into(),
+                    updated_at: 50,
+                    already_imported: true,
+                },
+            ],
+        });
+
+        // Toggle row 0 (ext-1) via click, attempt to toggle already_imported row 2 (ignored).
+        app.hits.clear();
+        app.hits.push([0.0, 0.0, 400.0, 30.0], HitTarget::ImportRow(0));
+        app.hits.push([0.0, 30.0, 400.0, 30.0], HitTarget::ImportRow(2));
+        app.handle_left_click(20.0, 15.0);
+        app.handle_left_click(20.0, 45.0);
+
+        if let Overlay::ImportSessions(iv) = &app.overlay {
+            assert_eq!(iv.selected, vec!["ext-1".to_owned()]);
+        } else {
+            panic!("expected ImportSessions overlay");
+        }
+
+        // Filter to Agy, then toggle the visible agy item (ext-2) via Ctrl+Space.
+        app.hits.clear();
+        app.hits.push(
+            [0.0, 0.0, 100.0, 24.0],
+            HitTarget::ImportFilter(ImportToolFilter::Agy),
+        );
+        app.handle_left_click(10.0, 10.0);
+        if let Overlay::ImportSessions(iv) = &app.overlay {
+            assert_eq!(iv.filtered_indices(), vec![1]);
+        } else {
+            panic!("expected ImportSessions overlay");
+        }
+        app.handle_key(
+            KEY_SPACE,
+            Modifiers {
+                ctrl: true,
+                ..Default::default()
+            },
+            None,
+        );
+        if let Overlay::ImportSessions(iv) = &app.overlay {
+            assert_eq!(iv.selected, vec!["ext-1".to_owned(), "ext-2".to_owned()]);
+        } else {
+            panic!("expected ImportSessions overlay");
+        }
+
+        // Submit with Enter (selected non-empty + no Ctrl => launch = false).
+        app.handle_key(KEY_ENTER, Modifiers::default(), None);
+        assert!(matches!(app.overlay, Overlay::None));
+
+        let actions = app.take_actions();
+        let import_req = actions.iter().find_map(|a| match a {
+            UiAction::Rpc(Request::ImportSessions {
+                items,
+                group_id,
+                launch,
+            }) => Some((items, group_id, *launch)),
+            _ => None,
+        });
+        let (items, group_id, launch) = import_req.expect("expected ImportSessions RPC");
+        assert!(group_id.is_none());
+        assert!(!launch);
+        let ids: Vec<&str> = items.iter().map(|i| i.external_id.as_str()).collect();
+        assert_eq!(ids, vec!["ext-1", "ext-2"]);
+    }
+
+    #[test]
+    fn unified_bottom_bar_layout_and_editorial_surfaces_render_cleanly() {
+        let mut text = TextEngine::new();
+        let mut dl = DrawList::new(16384);
+
+        // Verify unified 26px bottom bar gives term_rect full vertical height.
+        let mut app = AppState::new(ThemeKind::Monolith, 1200, 800, 1.0, None);
+        app.connected = true;
+        app.recompute_layout_metrics();
+        // height(800) - HEADER_H(38) - BAR_H(26) - 2*pad_y(16) = 720
+        assert_eq!(app.term_rect[3], 720.0);
+
+        // Render empty welcome state across all 4 themes.
+        for theme in ThemeKind::ALL {
+            app.theme = theme;
+            app.build_draw_list(&mut text, &mut dl, None);
+            assert!(!dl.prims.is_empty());
+        }
+
+        // Populate bench data and render active workspace, command bar, and modals.
+        app.populate_bench_data();
+        app.build_draw_list(&mut text, &mut dl, None);
+        assert!(!dl.prims.is_empty());
+
+        app.open_command_bar(CmdMode::Ex, "sp");
+        app.build_draw_list(&mut text, &mut dl, None);
+        assert!(!dl.prims.is_empty());
+        app.close_overlay();
+
+        app.open_new_session_modal(None);
+        app.build_draw_list(&mut text, &mut dl, None);
+        app.close_overlay();
+
+        app.open_confirm_delete_session("s1".into(), "velterm-vk".into());
+        app.width = 360;
+        app.build_draw_list(&mut text, &mut dl, None);
+        app.close_overlay();
+
+        app.width = 1200;
+        app.open_import_modal();
+        app.theme = ThemeKind::Paper;
+        app.build_draw_list(&mut text, &mut dl, None);
+        app.close_overlay();
+
+        app.overlay = Overlay::Help { scroll_y: 0.0 };
+        app.build_draw_list(&mut text, &mut dl, None);
+        app.close_overlay();
+
+        assert_eq!(plural(1, "file", "files"), "1 file");
+        assert_eq!(plural(2, "file", "files"), "2 files");
+        assert_eq!(plural(0, "comment", "comments"), "0 comments");
+    }
+
+    #[test]
+    fn opacity_ex_commands_update_state_and_emit_save_action() {
+        let mut app = AppState::new(ThemeKind::Monolith, 1200, 800, 1.0, None);
+        app.opacity = OpacityConfig::solid();
+        let _ = app.take_actions();
+
+        app.execute_command_bar(CmdMode::Ex, "op frosted");
+        let frosted = OpacityConfig::preset("frosted").unwrap();
+        assert_eq!(app.opacity, frosted);
+        assert!(
+            app.take_actions()
+                .iter()
+                .any(|a| matches!(a, UiAction::SaveOpacity(cfg) if *cfg == frosted))
+        );
+        assert!(app.toast.as_ref().is_some_and(|t| t.tag == "OPACITY" && !t.is_error));
+
+        app.execute_command_bar(CmdMode::Ex, "op terminal 0.75");
+        assert!((app.opacity.content - 0.75).abs() < 1e-5);
+        assert!((app.opacity.rail - 0.90).abs() < 1e-5);
+        assert!(
+            app.take_actions()
+                .iter()
+                .any(|a| matches!(a, UiAction::SaveOpacity(cfg) if (cfg.content - 0.75).abs() < 1e-5))
+        );
+
+        app.execute_command_bar(CmdMode::Ex, "alpha rail 80%");
+        assert!((app.opacity.rail - 0.80).abs() < 1e-5);
+        let _ = app.take_actions();
+
+        // `:op` (show) prints summary without emitting SaveOpacity.
+        app.execute_command_bar(CmdMode::Ex, "op");
+        assert!(app.take_actions().is_empty());
+        assert!(
+            app.toast
+                .as_ref()
+                .is_some_and(|t| t.tag == "OPACITY" && t.detail.contains("terminal=0.75"))
+        );
+
+        app.execute_command_bar(CmdMode::Ex, "op solid");
+        assert_eq!(app.opacity, OpacityConfig::solid());
+        assert!(
+            app.take_actions()
+                .iter()
+                .any(|a| matches!(a, UiAction::SaveOpacity(cfg) if *cfg == OpacityConfig::solid()))
+        );
+    }
+
+    #[test]
+    fn build_draw_list_emits_disjoint_per_zone_opacity_rects_without_root_overdraw() {
+        let mut text = TextEngine::new();
+        let mut dl = DrawList::new(16384);
+        let mut app = AppState::new(ThemeKind::Monolith, 1200, 800, 1.0, None);
+        app.connected = true;
+        app.window_focused = true;
+        app.opacity = OpacityConfig::preset("frosted").unwrap();
+        let pal = app.theme.palette();
+
+        app.build_draw_list(&mut text, &mut dl, None);
+
+        // Must NOT paint a full-window root background rect (which would double-blend every zone).
+        assert!(
+            !dl.prims
+                .iter()
+                .any(|p| p.rect == [0.0, 0.0, 1200.0, 800.0]),
+            "unexpected full-window root rect would cause double-blending"
+        );
+
+        let rail_w = DEFAULT_RAIL_W;
+        let main_w = 1200.0 - rail_w;
+        let dock_y = 800.0 - BAR_H;
+        let pane_h = dock_y - HEADER_H;
+
+        let expected_rail = to_u32(with_alpha(pal.sec, 0.90));
+        let expected_hdr = to_u32(with_alpha(pal.bg, 0.92));
+        let expected_term = to_u32(with_alpha(pal.bg, 0.82));
+        let expected_bar = to_u32(with_alpha(pal.sec, 0.94));
+
+        assert!(
+            dl.prims
+                .iter()
+                .any(|p| p.rect == [0.0, 0.0, rail_w, dock_y] && p.color0 == expected_rail),
+            "expected disjoint rail backdrop with frosted rail alpha (0.90)"
+        );
+        assert!(
+            dl.prims
+                .iter()
+                .any(|p| p.rect == [rail_w, 0.0, main_w, HEADER_H] && p.color0 == expected_hdr),
+            "expected disjoint header backdrop with frosted header alpha (0.92)"
+        );
+        assert!(
+            dl.prims
+                .iter()
+                .any(|p| p.rect == [rail_w, HEADER_H, main_w, pane_h] && p.color0 == expected_term),
+            "expected disjoint terminal pane backdrop with frosted terminal alpha (0.82)"
+        );
+        assert!(
+            dl.prims
+                .iter()
+                .any(|p| p.rect == [0.0, dock_y, 1200.0, BAR_H] && p.color0 == expected_bar),
+            "expected disjoint bottom dock backdrop with frosted bar alpha (0.94)"
+        );
+
+        // Unfocused window applies `unfocused` multiplier cleanly.
+        app.opacity = OpacityConfig::preset("glass").unwrap();
+        app.set_window_focused(false);
+        assert!(app.dirty);
+        app.build_draw_list(&mut text, &mut dl, None);
+        let expected_unfoc_term = to_u32(with_alpha(pal.bg, 0.72 * 0.95));
+        assert!(
+            dl.prims.iter().any(|p| {
+                p.rect == [rail_w, HEADER_H, main_w, pane_h] && p.color0 == expected_unfoc_term
+            }),
+            "expected unfocused multiplier on terminal pane backdrop"
+        );
+
+        // DiffReview modal uses disjoint sub-surfaces with `overlays` alpha and no full-card base overdraw.
+        app.set_window_focused(true);
+        app.opacity = OpacityConfig::preset("frosted").unwrap();
+        app.overlay = Overlay::DiffReview(Box::new(DiffViewState {
+            session_id: "s1".into(),
+            session_name: "demo".into(),
+            loading: false,
+            diff: None,
+            file_idx: 0,
+            file_scroll: 0,
+            file_pane_rect: [0.0; 4],
+            line_idx: 0,
+            scroll_lines: 0,
+            h_scroll: 0,
+            diff_visible_rows: 10,
+            comments: Vec::new(),
+            composing: None,
+            confirm_discard: false,
+        }));
+        app.build_draw_list(&mut text, &mut dl, None);
+        let modal_rect = [24.0, 24.0, 1200.0 - 48.0, 800.0 - 48.0];
+        // Only the unfilled border (`color0 == 0`) should have `modal_rect`, never a filled base!
+        assert!(
+            !dl.prims
+                .iter()
+                .any(|p| p.rect == modal_rect && p.color0 != 0),
+            "DiffReview must not paint a filled base rect underneath pal.sec sub-bars"
+        );
+        let expected_ovl_bg = to_u32(with_alpha(pal.bg, 0.95));
+        assert!(
+            dl.prims.iter().any(|p| p.color0 == expected_ovl_bg),
+            "expected DiffReview viewport rect with overlays alpha (0.95)"
+        );
+    }
+}

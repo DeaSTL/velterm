@@ -33,14 +33,14 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
-use vellum::clipboard::write_wayland_clipboard;
-use vellum::prim::{DrawList, modulate_alpha, rgba};
-use vellum::text::{FontFace, TextEngine};
-use vellum::theme::{Palette, to_u32, with_alpha};
-use vellum::wayland::{
+use vellum::clipboard::write_clipboard;
+use vellum::event::{
     KEY_BACKSPACE, KEY_DELETE, KEY_DOWN, KEY_END, KEY_ENTER, KEY_ESC, KEY_HOME, KEY_KPENTER,
     KEY_LEFT, KEY_PAGEDOWN, KEY_PAGEUP, KEY_RIGHT, KEY_TAB, KEY_UP, Modifiers, evdev_to_ascii,
 };
+use vellum::prim::{DrawList, modulate_alpha, rgba};
+use vellum::text::{FontFace, TextEngine};
+use vellum::theme::{Palette, to_u32, with_alpha};
 
 const SCROLLBACK_LINES: usize = 1000;
 const TERM_PRIM_HEADROOM: usize = 2048;
@@ -160,7 +160,7 @@ impl EventListener for UiListener {
         match event {
             Event::ClipboardStore(_, text) => {
                 if !text.is_empty() {
-                    write_wayland_clipboard(&text);
+                    write_clipboard(&text);
                 }
             }
             Event::ColorRequest(index, formatter) => {
@@ -943,9 +943,13 @@ impl EmbeddedTerm {
         }
         let owned = uri.to_owned();
         std::thread::Builder::new()
-            .name("xdg-open".into())
+            .name("open-url".into())
             .spawn(move || {
-                if let Ok(mut child) = Command::new("xdg-open")
+                #[cfg(target_os = "macos")]
+                let opener = "open";
+                #[cfg(not(target_os = "macos"))]
+                let opener = "xdg-open";
+                if let Ok(mut child) = Command::new(opener)
                     .arg(&owned)
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
@@ -2328,7 +2332,7 @@ mod tests {
     use super::*;
     use std::io::Read;
     use vellum::clipboard::run_command_with_timeout;
-    use vellum::wayland::{KEY_1, KEY_A, KEY_C, KEY_SLASH, KEY_X};
+    use vellum::event::{KEY_1, KEY_A, KEY_C, KEY_SLASH, KEY_X};
 
     fn enc(keycode: u32, mods: Modifiers, text: Option<char>, app_cursor: bool) -> Vec<u8> {
         let mut out = Vec::new();

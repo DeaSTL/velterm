@@ -34,6 +34,13 @@ fn build_notify_args(
     ])
 }
 
+#[cfg(target_os = "macos")]
+fn escape_applescript(s: &str) -> String {
+    s.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace(['\r', '\n'], " ")
+}
+
 pub fn notify_status(session_name: &str, status: SessionStatus, summary: &str) {
     let Some(args) = build_notify_args(session_name, status, summary) else {
         return;
@@ -44,13 +51,27 @@ pub fn notify_status(session_name: &str, status: SessionStatus, summary: &str) {
         return;
     };
     handle.spawn(async move {
-        let Ok(mut child) = Command::new("notify-send")
+        #[cfg(target_os = "macos")]
+        let child = {
+            let title = escape_applescript(&args[7]);
+            let body = escape_applescript(&args[8]);
+            let script = format!("display notification \"{body}\" with title \"{title}\"");
+            Command::new("osascript")
+                .args(["-e", &script])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+        };
+        #[cfg(not(target_os = "macos"))]
+        let child = Command::new("notify-send")
             .args(&args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .spawn()
-        else {
+            .spawn();
+
+        let Ok(mut child) = child else {
             return;
         };
 

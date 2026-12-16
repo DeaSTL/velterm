@@ -30,16 +30,17 @@ pub fn uid_tmp_dir() -> PathBuf {
 }
 
 fn current_uid_string() -> String {
-    if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
-        for line in status.lines() {
-            if let Some(rest) = line.strip_prefix("Uid:")
-                && let Some(uid) = rest.split_whitespace().next()
-            {
-                return uid.to_owned();
-            }
+    #[cfg(unix)]
+    {
+        unsafe extern "C" {
+            fn geteuid() -> u32;
         }
+        unsafe { geteuid() }.to_string()
     }
-    std::env::var("UID").unwrap_or_else(|_| "1000".to_owned())
+    #[cfg(not(unix))]
+    {
+        std::env::var("UID").unwrap_or_else(|_| "1000".to_owned())
+    }
 }
 
 pub fn state_dir() -> PathBuf {

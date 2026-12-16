@@ -1287,12 +1287,32 @@ fn terminate_process_group(pgid: libc::pid_t) {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn read_proc_comm(pid: libc::pid_t) -> Option<String> {
     let raw = std::fs::read_to_string(format!("/proc/{pid}/comm")).ok()?;
     let trimmed = raw.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
+#[cfg(target_os = "macos")]
+fn read_proc_comm(pid: libc::pid_t) -> Option<String> {
+    unsafe extern "C" {
+        fn proc_name(pid: libc::c_int, buffer: *mut libc::c_void, buffersize: u32) -> libc::c_int;
+    }
+    let mut buf = [0u8; 256];
+    let n = unsafe { proc_name(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
+    if n <= 0 {
+        return None;
+    }
+    let len = (n as usize).min(buf.len());
+    let name = std::str::from_utf8(&buf[..len])
+        .ok()?
+        .trim_end_matches('\0')
+        .trim();
+    (!name.is_empty()).then(|| name.to_owned())
+}
+
+#[cfg(target_os = "linux")]
 fn read_proc_pgrp(pid: libc::pid_t) -> Option<libc::pid_t> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     // Fields after `)` are: state(0) ppid(1) pgrp(2) ...
@@ -1303,6 +1323,7 @@ fn read_proc_pgrp(pid: libc::pid_t) -> Option<libc::pid_t> {
     fields.next()?.parse::<libc::pid_t>().ok()
 }
 
+#[cfg(target_os = "linux")]
 fn find_child_comm_in_pgrp(parent_pid: libc::pid_t, target_pgid: libc::pid_t) -> Option<String> {
     let raw = std::fs::read_to_string(format!("/proc/{parent_pid}/task/{parent_pid}/children")).ok()?;
     for tok in raw.split_whitespace() {
@@ -1310,6 +1331,37 @@ fn find_child_comm_in_pgrp(parent_pid: libc::pid_t, target_pgid: libc::pid_t) ->
             continue;
         };
         if read_proc_pgrp(pid) == Some(target_pgid)
+            && let Some(comm) = read_proc_comm(pid)
+        {
+            return Some(comm);
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn find_child_comm_in_pgrp(parent_pid: libc::pid_t, target_pgid: libc::pid_t) -> Option<String> {
+    unsafe extern "C" {
+        fn proc_listchildpids(
+            ppid: libc::pid_t,
+            buffer: *mut libc::c_void,
+            buffersize: libc::c_int,
+        ) -> libc::c_int;
+    }
+    let mut pids = [0 as libc::pid_t; 128];
+    let bytes = unsafe {
+        proc_listchildpids(
+            parent_pid,
+            pids.as_mut_ptr().cast(),
+            std::mem::size_of_val(&pids) as libc::c_int,
+        )
+    };
+    if bytes <= 0 {
+        return None;
+    }
+    let count = (bytes as usize / std::mem::size_of::<libc::pid_t>()).min(pids.len());
+    for &pid in &pids[..count] {
+        if pid > 0 && unsafe { libc::getpgid(pid) } == target_pgid
             && let Some(comm) = read_proc_comm(pid)
         {
             return Some(comm);
@@ -1333,14 +1385,29 @@ fn open_pty(cols: u16, rows: u16, xpixel: u16, ypixel: u16) -> io::Result<(Owned
         return Err(io::Error::last_os_error());
     }
 
-    let mut name_buf = [0 as libc::c_char; 256];
-    let rc = unsafe { libc::ptsname_r(master.as_raw_fd(), name_buf.as_mut_ptr(), name_buf.len()) };
-    if rc != 0 {
-        return Err(io::Error::from_raw_os_error(rc));
-    }
-    let slave_raw = unsafe {
-        let cstr = CStr::from_ptr(name_buf.as_ptr());
-        libc::open(cstr.as_ptr(), libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC)
+    #[cfg(target_os = "linux")]
+    let slave_raw = {
+        let mut name_buf = [0 as libc::c_char; 256];
+        let rc = unsafe { libc::ptsname_r(master.as_raw_fd(), name_buf.as_mut_ptr(), name_buf.len()) };
+        if rc != 0 {
+            return Err(io::Error::from_raw_os_error(rc));
+        }
+        unsafe {
+            let cstr = CStr::from_ptr(name_buf.as_ptr());
+            libc::open(cstr.as_ptr(), libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC)
+        }
+    };
+    #[cfg(not(target_os = "linux"))]
+    let slave_raw = {
+        static PTSNAME_LOCK: Mutex<()> = Mutex::new(());
+        let _guard = PTSNAME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let ptr = unsafe { libc::ptsname(master.as_raw_fd()) };
+        if ptr.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let path = unsafe { CStr::from_ptr(ptr) }.to_owned();
+        drop(_guard);
+        unsafe { libc::open(path.as_ptr(), libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC) }
     };
     if slave_raw < 0 {
         return Err(io::Error::last_os_error());

@@ -12,7 +12,7 @@ use crate::commands::{
 use crate::icons::{AgIcon, draw_icon_centered};
 use crate::term::{EmbeddedTerm, cell_metrics};
 use std::time::{Duration, Instant};
-use vellum::clipboard::read_wayland_clipboard;
+use vellum::clipboard::read_clipboard;
 use vellum::cmdbar::{CommandBar, CommandBarEvent, fuzzy_match};
 use vellum::input::{TextInputOutcome, TextInputState};
 use vellum::opacity::{OpacityAction, OpacityConfig, load_opacity, zone_tint};
@@ -23,13 +23,13 @@ use vellum::style::{
 };
 use vellum::text::{FontFace, TextEngine};
 use vellum::theme::{Palette, ThemeKind, is_monochrome_palette, to_rgb3, to_u32, with_alpha};
-use vellum::wayland::{
+use vellum::event::{
     BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, CursorShape, KEY_0, KEY_1, KEY_2, KEY_3, KEY_4, KEY_5, KEY_6,
     KEY_7, KEY_8, KEY_9, KEY_A, KEY_B, KEY_BACKSPACE, KEY_C, KEY_D, KEY_DELETE, KEY_DOT, KEY_DOWN,
     KEY_E, KEY_END, KEY_ENTER, KEY_ESC, KEY_G, KEY_H, KEY_HOME, KEY_I, KEY_J, KEY_K, KEY_KPENTER,
     KEY_L, KEY_LEFT, KEY_LEFTBRACE, KEY_N, KEY_P, KEY_PAGEDOWN, KEY_PAGEUP, KEY_Q, KEY_R,
     KEY_RIGHT, KEY_RIGHTBRACE, KEY_SEMICOLON, KEY_SLASH, KEY_SPACE, KEY_T, KEY_TAB, KEY_UP, KEY_V,
-    KEY_X, KEY_Y, Modifiers, WaylandEvent,
+    KEY_X, KEY_Y, Modifiers, WindowEvent,
 };
 use vellum::widgets::{HitList, ScrollbarGeom, draw_throbber, mix_rgba};
 use velterm_core::model::{
@@ -1272,10 +1272,10 @@ impl AppState {
         (col, row)
     }
 
-    pub fn handle_event(&mut self, ev: WaylandEvent) {
+    pub fn handle_event(&mut self, ev: WindowEvent) {
         match ev {
-            WaylandEvent::Close => self.quit = true,
-            WaylandEvent::Resize {
+            WindowEvent::Close => self.quit = true,
+            WindowEvent::Resize {
                 width,
                 height,
                 scale,
@@ -1286,10 +1286,10 @@ impl AppState {
                 self.recompute_layout_metrics();
                 self.dirty = true;
             }
-            WaylandEvent::Frame => {
+            WindowEvent::Frame => {
                 self.dirty = true;
             }
-            WaylandEvent::PointerMove { x, y } => {
+            WindowEvent::PointerMove { x, y } => {
                 self.mouse_x = x;
                 self.mouse_y = y;
                 if self.dragging_divider {
@@ -1375,7 +1375,7 @@ impl AppState {
                     self.dirty = true;
                 }
             }
-            WaylandEvent::PointerLeave => {
+            WindowEvent::PointerLeave => {
                 if let Some(btn) = self.term_mouse_button.take() {
                     let clamped_x = self
                         .mouse_x
@@ -1407,7 +1407,7 @@ impl AppState {
                     self.dirty = true;
                 }
             }
-            WaylandEvent::PointerButton {
+            WindowEvent::PointerButton {
                 button,
                 pressed,
                 x,
@@ -1472,7 +1472,7 @@ impl AppState {
                     BTN_MIDDLE if pressed => {
                         if matches!(self.overlay, Overlay::None)
                             && hit_rect(self.term_rect, x, y)
-                            && let Some(clip) = read_wayland_clipboard()
+                            && let Some(clip) = read_clipboard()
                         {
                             self.actions.push(UiAction::TermPaste(clip));
                             self.dirty = true;
@@ -1502,7 +1502,7 @@ impl AppState {
                     _ => {}
                 }
             }
-            WaylandEvent::PointerScroll { dy, .. } => {
+            WindowEvent::PointerScroll { dy, .. } => {
                 if let Overlay::DiffReview(dv) = &mut self.overlay {
                     let step = if dy > 0.0 { 3isize } else { -3isize };
                     if hit_rect(dv.file_pane_rect, self.mouse_x, self.mouse_y) {
@@ -1570,7 +1570,7 @@ impl AppState {
                     self.dirty = true;
                 }
             }
-            WaylandEvent::Key {
+            WindowEvent::Key {
                 keycode,
                 pressed,
                 modifiers,
@@ -1597,7 +1597,7 @@ impl AppState {
                 }
                 self.handle_key(keycode, modifiers, text);
             }
-            WaylandEvent::KeyboardLeave => {
+            WindowEvent::KeyboardLeave => {
                 self.modifiers = Modifiers::default();
                 if self.term_hover_hyperlink {
                     self.actions.push(UiAction::TermHoverUpdate {
@@ -2123,7 +2123,7 @@ impl AppState {
                 return;
             }
             if mods.ctrl && mods.shift && keycode == KEY_V {
-                if let Some(clip) = read_wayland_clipboard() {
+                if let Some(clip) = read_clipboard() {
                     self.actions.push(UiAction::TermPaste(clip));
                     self.dirty = true;
                 }
@@ -2373,7 +2373,7 @@ impl AppState {
             }
             if comp
                 .input
-                .handle_key(keycode, mods, text, read_wayland_clipboard)
+                .handle_key(keycode, mods, text, read_clipboard)
                 != TextInputOutcome::Ignored
             {
                 self.dirty = true;
@@ -2671,7 +2671,7 @@ impl AppState {
                 }
                 _ => {
                     // Delegate Ctrl+U / Ctrl+W / Ctrl+E / Ctrl+V to TextInputState.
-                    let outcome = iv.query.handle_key(keycode, mods, text, read_wayland_clipboard);
+                    let outcome = iv.query.handle_key(keycode, mods, text, read_clipboard);
                     if outcome == TextInputOutcome::Edited {
                         iv.cursor = 0;
                         iv.scroll = 0;
@@ -2731,7 +2731,7 @@ impl AppState {
             }
             _ => {
                 // Space and all regular characters type into the search input!
-                let outcome = iv.query.handle_key(keycode, mods, text, read_wayland_clipboard);
+                let outcome = iv.query.handle_key(keycode, mods, text, read_clipboard);
                 if outcome == TextInputOutcome::Edited {
                     iv.cursor = 0;
                     iv.scroll = 0;
@@ -2814,7 +2814,7 @@ impl AppState {
         };
         // Wire Ctrl+V / Ctrl+Shift+V Wayland clipboard paste into command bar at caret.
         if mods.ctrl && !mods.alt && keycode == KEY_V {
-            if let Some(clip) = read_wayland_clipboard()
+            if let Some(clip) = read_clipboard()
                 && self.cmdbar.insert_text(&clip)
             {
                 self.refresh_command_bar_suggestions(mode);
@@ -3325,7 +3325,7 @@ impl AppState {
                     self.submit_overlay();
                     return;
                 }
-                if input.handle_key(keycode, mods, text, read_wayland_clipboard)
+                if input.handle_key(keycode, mods, text, read_clipboard)
                     != TextInputOutcome::Ignored
                 {
                     self.dirty = true;
@@ -3353,7 +3353,7 @@ impl AppState {
                     KEY_ENTER | KEY_KPENTER => self.submit_overlay(),
                     _ => {
                         let target = if *field == 0 { name } else { directory };
-                        if target.handle_key(keycode, mods, text, read_wayland_clipboard)
+                        if target.handle_key(keycode, mods, text, read_clipboard)
                             != TextInputOutcome::Ignored
                         {
                             self.dirty = true;
@@ -3475,7 +3475,7 @@ impl AppState {
                     KEY_ENTER | KEY_KPENTER => self.submit_overlay(),
                     _ => match *field {
                         1 => {
-                            if name.handle_key(keycode, mods, text, read_wayland_clipboard)
+                            if name.handle_key(keycode, mods, text, read_clipboard)
                                 != TextInputOutcome::Ignored
                             {
                                 self.dirty = true;
@@ -3483,7 +3483,7 @@ impl AppState {
                         }
                         2 => {
                             let outcome =
-                                directory.handle_key(keycode, mods, text, read_wayland_clipboard);
+                                directory.handle_key(keycode, mods, text, read_clipboard);
                             if outcome == TextInputOutcome::Edited {
                                 *dir_edited = true;
                                 self.dirty = true;
@@ -3492,7 +3492,7 @@ impl AppState {
                             }
                         }
                         6 => {
-                            if prompt.handle_key(keycode, mods, text, read_wayland_clipboard)
+                            if prompt.handle_key(keycode, mods, text, read_clipboard)
                                 != TextInputOutcome::Ignored
                             {
                                 self.dirty = true;
@@ -8456,7 +8456,7 @@ mod tests {
         app.mouse_y = app.term_rect[1] + 32.0;
         app.term_mouse_button = Some(0);
 
-        app.handle_event(WaylandEvent::PointerLeave);
+        app.handle_event(WindowEvent::PointerLeave);
         assert!(app.term_mouse_button.is_none());
         let actions = app.take_actions();
         assert!(actions.iter().any(|a| matches!(
@@ -8492,7 +8492,7 @@ mod tests {
         let px = app.term_rect[0] + 16.0; // col 2
         let py = app.term_rect[1] + 32.0; // row 2
 
-        app.handle_event(WaylandEvent::PointerMove { x: px, y: py });
+        app.handle_event(WindowEvent::PointerMove { x: px, y: py });
         let actions = app.take_actions();
         assert!(actions.iter().any(|a| matches!(
             a,
@@ -8514,7 +8514,7 @@ mod tests {
         // Ctrl+LeftClick inside TermArea emits TermOpenHyperlink.
         app.hits.clear();
         app.hits.push(app.term_rect, HitTarget::TermArea);
-        app.handle_event(WaylandEvent::PointerButton {
+        app.handle_event(WindowEvent::PointerButton {
             button: BTN_LEFT,
             pressed: true,
             x: px,
@@ -8582,18 +8582,18 @@ mod tests {
             .push([0.0, s3_click_y - 10.0, 250.0, 20.0], HitTarget::SessionRow(2));
         let _ = app.take_actions();
 
-        app.handle_event(WaylandEvent::PointerButton {
+        app.handle_event(WindowEvent::PointerButton {
             button: BTN_LEFT,
             pressed: true,
             x: 80.0,
             y: s3_click_y,
         });
-        app.handle_event(WaylandEvent::PointerMove {
+        app.handle_event(WindowEvent::PointerMove {
             x: 80.0,
             y: g1_drop_y,
         });
         assert!(app.rail_drag.as_ref().is_some_and(|d| d.active && !d.drop_to_root));
-        app.handle_event(WaylandEvent::PointerButton {
+        app.handle_event(WindowEvent::PointerButton {
             button: BTN_LEFT,
             pressed: false,
             x: 80.0,
@@ -8618,18 +8618,18 @@ mod tests {
         app.hits.clear();
         app.hits
             .push([0.0, s2_click_y - 10.0, 250.0, 20.0], HitTarget::SessionRow(1));
-        app.handle_event(WaylandEvent::PointerButton {
+        app.handle_event(WindowEvent::PointerButton {
             button: BTN_LEFT,
             pressed: true,
             x: 80.0,
             y: s2_click_y,
         });
-        app.handle_event(WaylandEvent::PointerMove {
+        app.handle_event(WindowEvent::PointerMove {
             x: 80.0,
             y: root_drop_y,
         });
         assert!(app.rail_drag.as_ref().is_some_and(|d| d.active && d.drop_to_root));
-        app.handle_event(WaylandEvent::PointerButton {
+        app.handle_event(WindowEvent::PointerButton {
             button: BTN_LEFT,
             pressed: false,
             x: 80.0,
@@ -8654,17 +8654,17 @@ mod tests {
         app.hits.clear();
         app.hits
             .push([0.0, s1_click_y - 10.0, 250.0, 20.0], HitTarget::SessionRow(0));
-        app.handle_event(WaylandEvent::PointerButton {
+        app.handle_event(WindowEvent::PointerButton {
             button: BTN_LEFT,
             pressed: true,
             x: 80.0,
             y: s1_click_y,
         });
-        app.handle_event(WaylandEvent::PointerMove {
+        app.handle_event(WindowEvent::PointerMove {
             x: 80.0,
             y: s3_drop_y,
         });
-        app.handle_event(WaylandEvent::PointerButton {
+        app.handle_event(WindowEvent::PointerButton {
             button: BTN_LEFT,
             pressed: false,
             x: 80.0,

@@ -16,17 +16,18 @@ use client::DaemonClient;
 use std::os::fd::RawFd;
 use std::time::{Duration, Instant};
 use term::{EmbeddedTerm, compute_grid_size};
-use vellum::clipboard::write_wayland_clipboard;
-use vellum::epoll::{EPOLLIN, EPOLLOUT, Epoll, TimerFd};
+use vellum::clipboard::write_clipboard;
+use vellum::event::{
+    KEY_J, KEY_K, KEY_LEFTALT, KEY_LEFTCTRL, KEY_LEFTSHIFT, KEY_RIGHTALT, KEY_RIGHTCTRL,
+    KEY_RIGHTSHIFT, Modifiers, WindowEvent,
+};
+use vellum::gpu::{GLYPH_STAGING_ROWS, MAX_PRIMS, Renderer};
 use vellum::opacity::save_opacity;
 use vellum::prim::DrawList;
+use vellum::reactor::{INTEREST_READ, INTEREST_WRITE, Reactor, ReactorEvent};
 use vellum::text::TextEngine;
 use vellum::theme::{ThemeKind, load_saved_theme, save_theme};
-use vellum::vulkan::{GLYPH_STAGING_ROWS, MAX_PRIMS, VkRenderer};
-use vellum::wayland::{
-    KEY_J, KEY_K, KEY_LEFTALT, KEY_LEFTCTRL, KEY_LEFTSHIFT, KEY_RIGHTALT, KEY_RIGHTCTRL,
-    KEY_RIGHTSHIFT, Modifiers, WaylandEvent, WaylandWindow,
-};
+use vellum::window::Window;
 
 const APP_NAME: &str = "velterm";
 // Foot's two-timer delayed render: 0.5ms sliding lower bound for snappy single-char echo,
@@ -84,7 +85,6 @@ fn trim_allocator() {
     }
 }
 
-const TOK_WL: u64 = 1;
 const TOK_TIMER: u64 = 2;
 const TOK_WATCH: u64 = 3;
 const TOK_RPC: u64 = 4;
@@ -127,7 +127,7 @@ fn parse_args() -> CliArgs {
 }
 
 #[derive(Default)]
-struct FdEpoll {
+struct FdReactor {
     watch_fd: Option<RawFd>,
     rpc_fd: Option<RawFd>,
     rpc_wants_write: bool,
@@ -137,65 +137,71 @@ struct FdEpoll {
     pty_wants_write: bool,
 }
 
-impl FdEpoll {
+impl FdReactor {
     /// Removes the currently registered PTY fd *before* dropping `EmbeddedTerm` so kernel
-    /// FD-number reuse never skips `EPOLL_CTL_ADD` on a newly attached session.
-    fn detach_pty(&mut self, epoll: &Epoll) {
+    /// FD-number reuse never skips registration on a newly attached session.
+    fn detach_pty(&mut self, reactor: &mut Reactor) {
         if let Some(old_fd) = self.pty_fd.take() {
-            epoll.remove(old_fd);
+            reactor.remove_fd(old_fd);
         }
         self.pty_id = None;
         self.pty_wants_write = false;
     }
 
-    fn sync(&mut self, epoll: &Epoll, client: &DaemonClient, term: Option<&EmbeddedTerm>) {
+    fn sync(&mut self, reactor: &mut Reactor, client: &DaemonClient, term: Option<&EmbeddedTerm>) {
         let conn_gen = client.conn_gen();
         let gen_changed = conn_gen != self.conn_gen;
         self.conn_gen = conn_gen;
 
         let cur_watch = client.watch_fd();
         if gen_changed || cur_watch != self.watch_fd {
+            if let Some(old) = self.watch_fd {
+                reactor.remove_fd(old);
+            }
             self.watch_fd = cur_watch;
             if let Some(fd) = cur_watch {
-                epoll.add(fd, EPOLLIN, TOK_WATCH);
+                reactor.add_fd(fd, INTEREST_READ, TOK_WATCH);
             }
         }
 
         let cur_rpc = client.rpc_fd();
         let wants_write = client.rpc_wants_write();
-        let rpc_events = EPOLLIN | if wants_write { EPOLLOUT } else { 0 };
+        let rpc_events = INTEREST_READ | if wants_write { INTEREST_WRITE } else { 0 };
         if gen_changed || cur_rpc != self.rpc_fd {
+            if let Some(old) = self.rpc_fd {
+                reactor.remove_fd(old);
+            }
             self.rpc_fd = cur_rpc;
             self.rpc_wants_write = wants_write;
             if let Some(fd) = cur_rpc {
-                epoll.add(fd, rpc_events, TOK_RPC);
+                reactor.add_fd(fd, rpc_events, TOK_RPC);
             }
         } else if let Some(fd) = cur_rpc
             && self.rpc_wants_write != wants_write
         {
             self.rpc_wants_write = wants_write;
-            epoll.modify(fd, rpc_events, TOK_RPC);
+            reactor.modify_fd(fd, rpc_events, TOK_RPC);
         }
 
         let cur_pty_id = term.map(|t| t.id);
         let cur_pty_fd = term.and_then(EmbeddedTerm::raw_fd);
         let pty_w = term.is_some_and(EmbeddedTerm::wants_write);
-        let pty_events = EPOLLIN | if pty_w { EPOLLOUT } else { 0 };
+        let pty_events = INTEREST_READ | if pty_w { INTEREST_WRITE } else { 0 };
         if cur_pty_id != self.pty_id || cur_pty_fd != self.pty_fd {
             if let Some(old) = self.pty_fd {
-                epoll.remove(old);
+                reactor.remove_fd(old);
             }
             self.pty_id = cur_pty_id;
             self.pty_fd = cur_pty_fd;
             self.pty_wants_write = pty_w;
             if let Some(fd) = cur_pty_fd {
-                epoll.add(fd, pty_events, TOK_PTY);
+                reactor.add_fd(fd, pty_events, TOK_PTY);
             }
         } else if let Some(fd) = cur_pty_fd
             && self.pty_wants_write != pty_w
         {
             self.pty_wants_write = pty_w;
-            epoll.modify(fd, pty_events, TOK_PTY);
+            reactor.modify_fd(fd, pty_events, TOK_PTY);
         }
     }
 }
@@ -234,14 +240,14 @@ fn handle_pty_exit(
     err: Option<String>,
     app: &mut AppState,
     term: &mut Option<EmbeddedTerm>,
-    epoll: &Epoll,
-    fd_epoll: &mut FdEpoll,
+    reactor: &mut Reactor,
+    fd_reactor: &mut FdReactor,
     held_key: &mut Option<HeldKey>,
     last_grid_input: &mut (u32, u32, u32),
     pending_term_resize: &mut bool,
     pty_coalesce: &mut PtyCoalesce,
 ) {
-    fd_epoll.detach_pty(epoll);
+    fd_reactor.detach_pty(reactor);
     *term = None;
     *held_key = None;
     *last_grid_input = (0, 0, 0);
@@ -261,8 +267,8 @@ fn dispatch_actions(
     app: &mut AppState,
     term: &mut Option<EmbeddedTerm>,
     text: &mut TextEngine,
-    epoll: &Epoll,
-    fd_epoll: &mut FdEpoll,
+    reactor: &mut Reactor,
+    fd_reactor: &mut FdReactor,
     held_key: &mut Option<HeldKey>,
     last_grid_input: &mut (u32, u32, u32),
     pending_term_resize: &mut bool,
@@ -297,7 +303,7 @@ fn dispatch_actions(
             }
             UiAction::AttachTerm { session_id } => {
                 // Explicitly deregister old attach fd BEFORE closing it to defeat Linux FD reuse!
-                fd_epoll.detach_pty(epoll);
+                fd_reactor.detach_pty(reactor);
                 if term.take().is_some() {
                     trim_allocator();
                 }
@@ -329,7 +335,7 @@ fn dispatch_actions(
                 }
             }
             UiAction::DetachTerm => {
-                fd_epoll.detach_pty(epoll);
+                fd_reactor.detach_pty(reactor);
                 if term.take().is_some() {
                     trim_allocator();
                 }
@@ -362,8 +368,8 @@ fn dispatch_actions(
                         exit_err,
                         app,
                         term,
-                        epoll,
-                        fd_epoll,
+                        reactor,
+                        fd_reactor,
                         held_key,
                         last_grid_input,
                         pending_term_resize,
@@ -386,8 +392,8 @@ fn dispatch_actions(
                         exit_err,
                         app,
                         term,
-                        epoll,
-                        fd_epoll,
+                        reactor,
+                        fd_reactor,
                         held_key,
                         last_grid_input,
                         pending_term_resize,
@@ -399,7 +405,7 @@ fn dispatch_actions(
                 if let Some(t) = term.as_ref() {
                     let (contents, was_sel) = t.copy_selection_or_visible();
                     let chars = contents.chars().count();
-                    write_wayland_clipboard(&contents);
+                    write_clipboard(&contents);
                     app.notify(
                         "COPY",
                         if was_sel {
@@ -427,7 +433,7 @@ fn dispatch_actions(
                     && let Some(sel) = t.finish_selection()
                 {
                     let chars = sel.chars().count();
-                    write_wayland_clipboard(&sel);
+                    write_clipboard(&sel);
                     app.notify("COPY", format!("copied {chars} chars"));
                 }
             }
@@ -525,21 +531,11 @@ fn main() -> Result<(), String> {
         .theme_override
         .unwrap_or_else(|| load_saved_theme(APP_NAME));
 
-    let mut window = WaylandWindow::connect("velterm", "velterm")?;
+    let mut window = Window::connect("velterm", "velterm")?;
     let (pw, ph) = window.phys_size();
     let bench_mode = cli.bench_frames.is_some();
-    let mut vk = unsafe {
-        VkRenderer::new_with_options(
-            c"veltermui",
-            window.display_ptr(),
-            window.surface_ptr(),
-            pw,
-            ph,
-            bench_mode,
-            true,
-        )?
-    };
-    let gpu_name = vk.gpu_name.clone();
+    let mut vk = Renderer::new(c"veltermui", &window, bench_mode, true)?;
+    let gpu_name = vk.gpu_name().to_owned();
 
     let mut text = TextEngine::new();
     let mut dl = DrawList::new(MAX_PRIMS);
@@ -571,7 +567,7 @@ fn main() -> Result<(), String> {
         let mut rendered = 0u64;
         for _ in 0..n {
             for ev in window.poll_events()? {
-                if matches!(ev, WaylandEvent::Close) {
+                if matches!(ev, WindowEvent::Close) {
                     app.quit = true;
                 }
             }
@@ -643,12 +639,9 @@ fn main() -> Result<(), String> {
         app.last_prims,
     );
 
-    let epoll = Epoll::new().map_err(|e| format!("epoll_create1: {e}"))?;
-    let mut timer = TimerFd::new().map_err(|e| format!("timerfd_create: {e}"))?;
-    epoll.add(window.fd(), EPOLLIN, TOK_WL);
-    epoll.add(timer.raw_fd(), EPOLLIN, TOK_TIMER);
+    let mut reactor = Reactor::new().map_err(|e| format!("reactor init: {e}"))?;
 
-    let mut fd_epoll = FdEpoll::default();
+    let mut fd_reactor = FdReactor::default();
     let mut last_reconnect = Instant::now();
     let mut needs_resize = false;
     let mut last_title = String::from("velterm");
@@ -661,7 +654,7 @@ fn main() -> Result<(), String> {
         && matches!(app.overlay, Overlay::None);
     let mut next_anim_at: Option<Instant> = None;
     let mut held_key: Option<HeldKey> = None;
-    let mut events = [libc::epoll_event { events: 0, u64: 0 }; 16];
+    let mut events = [ReactorEvent::default(); 16];
 
     while !app.quit {
         let pending = app.take_actions();
@@ -672,8 +665,8 @@ fn main() -> Result<(), String> {
                 &mut app,
                 &mut term,
                 &mut text,
-                &epoll,
-                &mut fd_epoll,
+                &mut reactor,
+                &mut fd_reactor,
                 &mut held_key,
                 &mut last_grid_input,
                 &mut pending_term_resize,
@@ -702,8 +695,8 @@ fn main() -> Result<(), String> {
                     exit_err,
                     &mut app,
                     &mut term,
-                    &epoll,
-                    &mut fd_epoll,
+                    &mut reactor,
+                    &mut fd_reactor,
                     &mut held_key,
                     &mut last_grid_input,
                     &mut pending_term_resize,
@@ -826,8 +819,8 @@ fn main() -> Result<(), String> {
                     &mut app,
                     &mut term,
                     &mut text,
-                    &epoll,
-                    &mut fd_epoll,
+                    &mut reactor,
+                    &mut fd_reactor,
                     &mut held_key,
                     &mut last_grid_input,
                     &mut pending_term_resize,
@@ -837,14 +830,14 @@ fn main() -> Result<(), String> {
             app.term_mouse_reporting =
                 term.as_ref().is_some_and(EmbeddedTerm::mouse_reporting_active);
             // If post_actions queued immediate work (e.g. AttachTerm set app.dirty = true),
-            // loop immediately instead of blocking in epoll.wait(-1).
+            // loop immediately instead of blocking in reactor.wait_window(-1).
             if app.dirty {
-                fd_epoll.sync(&epoll, &client, term.as_ref());
+                fd_reactor.sync(&mut reactor, &client, term.as_ref());
                 continue;
             }
         }
 
-        fd_epoll.sync(&epoll, &client, term.as_ref());
+        fd_reactor.sync(&mut reactor, &client, term.as_ref());
 
         // Zero-idle-wakeup microsecond timer discipline: exact deadlines when active, 0us (disarmed) when idle.
         let now = Instant::now();
@@ -901,198 +894,185 @@ fn main() -> Result<(), String> {
         if !client.is_connected() {
             consider_timer_us(2_000_000);
         }
-        timer.set_oneshot_us(desired_timer_us.unwrap_or(0));
+        reactor.set_timer_oneshot_us(TOK_TIMER, desired_timer_us.unwrap_or(0));
 
-        window.flush();
-        if let Some(guard) = window.prepare_read() {
-            let n = epoll.wait(&mut events, -1);
-            if n > 0 {
-                let mut wl_ready = false;
-                let mut timer_ready = false;
-                let mut watch_ready = false;
-                let mut rpc_ready = false;
-                let mut pty_ready = false;
+        let wait = reactor.wait_window(&mut window, &mut events, -1);
+        if wait.count > 0 {
+            let mut timer_ready = false;
+            let mut watch_ready = false;
+            let mut rpc_ready = false;
+            let mut pty_ready = false;
 
-                for ev in &events[..n] {
-                    match ev.u64 {
-                        TOK_WL => wl_ready = true,
-                        TOK_TIMER => timer_ready = true,
-                        TOK_WATCH => watch_ready = true,
-                        TOK_RPC => rpc_ready = true,
-                        TOK_PTY => pty_ready = true,
-                        _ => {}
-                    }
+            for ev in &events[..wait.count] {
+                match ev.token {
+                    TOK_TIMER => timer_ready = true,
+                    TOK_WATCH => watch_ready = true,
+                    TOK_RPC => rpc_ready = true,
+                    TOK_PTY => pty_ready = true,
+                    _ => {}
                 }
+            }
 
-                if wl_ready {
-                    let _ = guard.read();
-                } else {
-                    drop(guard);
-                }
-
-                if pty_ready {
-                    let mut exited = false;
-                    let mut exit_err = None;
-                    if let Some(t) = term.as_mut() {
-                        t.flush_writes();
-                        let outcome = t.poll_read();
-                        if outcome.changed && !t.exited {
-                            if frame_cb_in_flight {
-                                pending_frame_redraw = true;
-                                pty_coalesce.clear();
-                            } else if outcome.sync_completed {
+            if pty_ready {
+                let mut exited = false;
+                let mut exit_err = None;
+                if let Some(t) = term.as_mut() {
+                    t.flush_writes();
+                    let outcome = t.poll_read();
+                    if outcome.changed && !t.exited {
+                        if frame_cb_in_flight {
+                            pending_frame_redraw = true;
+                            pty_coalesce.clear();
+                        } else if outcome.sync_completed {
+                            pty_coalesce.clear();
+                            app.dirty = true;
+                        } else {
+                            let now = Instant::now();
+                            pty_coalesce.note_chunk(now);
+                            if pty_coalesce.is_due(now) {
                                 pty_coalesce.clear();
                                 app.dirty = true;
-                            } else {
-                                let now = Instant::now();
-                                pty_coalesce.note_chunk(now);
-                                if pty_coalesce.is_due(now) {
-                                    pty_coalesce.clear();
-                                    app.dirty = true;
-                                }
                             }
                         }
-                        if t.exited {
-                            exited = true;
-                            exit_err = t.exit_error.take();
-                        }
                     }
-                    if exited {
-                        handle_pty_exit(
-                            exit_err,
-                            &mut app,
-                            &mut term,
-                            &epoll,
-                            &mut fd_epoll,
-                            &mut held_key,
-                            &mut last_grid_input,
-                            &mut pending_term_resize,
-                            &mut pty_coalesce,
-                        );
-                    }
-                    app.term_mouse_reporting =
-                        term.as_ref().is_some_and(EmbeddedTerm::mouse_reporting_active);
-                }
-
-                if watch_ready {
-                    for resp in client.poll_watch() {
-                        app.handle_response(resp);
-                    }
-                    if !client.is_connected() {
-                        app.set_connected(false);
+                    if t.exited {
+                        exited = true;
+                        exit_err = t.exit_error.take();
                     }
                 }
-
-                if rpc_ready {
-                    for resp in client.flush_and_poll_rpc() {
-                        app.handle_response(resp);
-                    }
-                    if !client.is_connected() {
-                        app.set_connected(false);
-                    }
+                if exited {
+                    handle_pty_exit(
+                        exit_err,
+                        &mut app,
+                        &mut term,
+                        &mut reactor,
+                        &mut fd_reactor,
+                        &mut held_key,
+                        &mut last_grid_input,
+                        &mut pending_term_resize,
+                        &mut pty_coalesce,
+                    );
                 }
+                app.term_mouse_reporting =
+                    term.as_ref().is_some_and(EmbeddedTerm::mouse_reporting_active);
+            }
 
-                if timer_ready {
-                    timer.drain();
-                    let now = Instant::now();
-                    if pty_coalesce.is_due(now) {
-                        pty_coalesce.clear();
-                        if frame_cb_in_flight {
-                            pending_frame_redraw = true;
-                        } else {
-                            app.dirty = true;
-                        }
-                    }
-                    if let Some(t) = term.as_mut()
-                        && t.expire_sync_if_due(now)
-                    {
-                        pty_coalesce.clear();
-                        if frame_cb_in_flight {
-                            pending_frame_redraw = true;
-                        } else {
-                            app.dirty = true;
-                        }
-                    }
-                    if pending_term_resize
-                        && last_term_resize.elapsed() >= Duration::from_millis(30)
-                    {
+            if watch_ready {
+                for resp in client.poll_watch() {
+                    app.handle_response(resp);
+                }
+                if !client.is_connected() {
+                    app.set_connected(false);
+                }
+            }
+
+            if rpc_ready {
+                for resp in client.flush_and_poll_rpc() {
+                    app.handle_response(resp);
+                }
+                if !client.is_connected() {
+                    app.set_connected(false);
+                }
+            }
+
+            if timer_ready {
+                reactor.drain_timer(TOK_TIMER);
+                let now = Instant::now();
+                if pty_coalesce.is_due(now) {
+                    pty_coalesce.clear();
+                    if frame_cb_in_flight {
+                        pending_frame_redraw = true;
+                    } else {
                         app.dirty = true;
                     }
-                    if !client.is_connected() && last_reconnect.elapsed() >= Duration::from_secs(2)
-                    {
-                        last_reconnect = now;
-                        if client.try_reconnect() {
-                            app.set_connected(true);
-                            app.notify("DAEMON", "reconnected to veltermd");
-                        }
-                    }
-                    if let Some(hk) = held_key.as_mut()
-                        && repeat_rate > 0
-                        && now.duration_since(hk.pressed_at)
-                            >= Duration::from_millis(repeat_delay_ms)
-                        && now.duration_since(hk.last_fired)
-                            >= Duration::from_millis(repeat_interval_ms)
-                    {
-                        hk.last_fired = now;
-                        let prev_focus = app.focus;
-                        let prev_overlay = std::mem::discriminant(&app.overlay);
-                        let prev_modal = app.is_text_input_active();
-                        app.handle_key(hk.keycode, hk.modifiers, hk.text);
-                        if app.focus != prev_focus
-                            || std::mem::discriminant(&app.overlay) != prev_overlay
-                            || app.is_text_input_active() != prev_modal
-                        {
-                            held_key = None;
-                        }
-                    }
-                    let throbber_due = app.has_active_throbber()
-                        && next_anim_at.is_some_and(|due| now >= due);
-                    if throbber_due {
-                        next_anim_at = Some(now + Duration::from_millis(100));
-                    }
-                    let toast_due = app.toast_deadline().is_some_and(|dl| now >= dl);
-                    if (throbber_due || toast_due) && app.tick_anim(now, throbber_due) {
-                        if frame_cb_in_flight {
-                            pending_frame_redraw = true;
-                        } else {
-                            app.dirty = true;
-                        }
+                }
+                if let Some(t) = term.as_mut()
+                    && t.expire_sync_if_due(now)
+                {
+                    pty_coalesce.clear();
+                    if frame_cb_in_flight {
+                        pending_frame_redraw = true;
+                    } else {
+                        app.dirty = true;
                     }
                 }
-            } else {
-                drop(guard);
+                if pending_term_resize
+                    && last_term_resize.elapsed() >= Duration::from_millis(30)
+                {
+                    app.dirty = true;
+                }
+                if !client.is_connected() && last_reconnect.elapsed() >= Duration::from_secs(2)
+                {
+                    last_reconnect = now;
+                    if client.try_reconnect() {
+                        app.set_connected(true);
+                        app.notify("DAEMON", "reconnected to veltermd");
+                    }
+                }
+                if let Some(hk) = held_key.as_mut()
+                    && repeat_rate > 0
+                    && now.duration_since(hk.pressed_at)
+                        >= Duration::from_millis(repeat_delay_ms)
+                    && now.duration_since(hk.last_fired)
+                        >= Duration::from_millis(repeat_interval_ms)
+                {
+                    hk.last_fired = now;
+                    let prev_focus = app.focus;
+                    let prev_overlay = std::mem::discriminant(&app.overlay);
+                    let prev_modal = app.is_text_input_active();
+                    app.handle_key(hk.keycode, hk.modifiers, hk.text);
+                    if app.focus != prev_focus
+                        || std::mem::discriminant(&app.overlay) != prev_overlay
+                        || app.is_text_input_active() != prev_modal
+                    {
+                        held_key = None;
+                    }
+                }
+                let throbber_due = app.has_active_throbber()
+                    && next_anim_at.is_some_and(|due| now >= due);
+                if throbber_due {
+                    next_anim_at = Some(now + Duration::from_millis(100));
+                }
+                let toast_due = app.toast_deadline().is_some_and(|dl| now >= dl);
+                if (throbber_due || toast_due) && app.tick_anim(now, throbber_due) {
+                    if frame_cb_in_flight {
+                        pending_frame_redraw = true;
+                    } else {
+                        app.dirty = true;
+                    }
+                }
             }
         }
 
         let mut cursor_dirty = false;
         for ev in window.dispatch_pending()? {
             match ev {
-                WaylandEvent::Frame => {
+                WindowEvent::Frame => {
                     frame_cb_in_flight = false;
                     if pending_frame_redraw || app.dirty || text.has_pending_upload() {
                         app.dirty = true;
                         pending_frame_redraw = false;
                     }
-                    // Do NOT forward WaylandEvent::Frame to app.handle_event (which unconditionally
+                    // Do NOT forward WindowEvent::Frame to app.handle_event (which unconditionally
                     // sets app.dirty = true and would trigger an idle render loop).
                     continue;
                 }
-                WaylandEvent::Resize { .. } => {
+                WindowEvent::Resize { .. } => {
                     needs_resize = true;
                     last_grid_input = (0, 0, 0);
                     pending_term_resize = false;
                 }
-                WaylandEvent::PointerMove { .. }
-                | WaylandEvent::PointerScroll { .. }
-                | WaylandEvent::PointerLeave => cursor_dirty = true,
-                WaylandEvent::PointerButton { .. } => {
+                WindowEvent::PointerMove { .. }
+                | WindowEvent::PointerScroll { .. }
+                | WindowEvent::PointerLeave => cursor_dirty = true,
+                WindowEvent::PointerButton { .. } => {
                     cursor_dirty = true;
                     held_key = None;
                 }
-                WaylandEvent::KeyboardLeave => {
+                WindowEvent::KeyboardLeave => {
                     held_key = None;
                 }
-                WaylandEvent::Key {
+                WindowEvent::Key {
                     keycode,
                     pressed,
                     modifiers,

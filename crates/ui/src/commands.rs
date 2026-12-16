@@ -1163,7 +1163,7 @@ mod tests {
     fn trailing_space_kill_does_not_auto_target_first_session_unless_user_picked() {
         use velterm_core::model::Session;
         use vellum::cmdbar::{CommandBar, CommandBarEvent};
-        use vellum::wayland::{KEY_DOWN, KEY_ENTER, Modifiers};
+        use vellum::event::{KEY_DOWN, KEY_ENTER, Modifiers};
 
         let mk_sess = |id: &str, name: &str, tool: &str| Session {
             id: id.into(),

@@ -142,9 +142,9 @@ const EX_COMMANDS: &[ExSpec] = &[
     ExSpec {
         name: "rename",
         aliases: &["rn"],
-        arg_hint: "<new-name>",
+        arg_hint: "[new-name]",
         desc: "Rename session or group",
-        takes_args: true,
+        takes_args: false,
     },
     ExSpec {
         name: "move",
@@ -1116,7 +1116,7 @@ pub enum ExAction {
     Kill(Option<String>),
     Revive(Option<String>),
     Restart(Option<String>),
-    Rename(String),
+    Rename(Option<String>),
     MoveToGroup(String),
     CreateGroup {
         host_id: Option<String>,
@@ -1327,13 +1327,7 @@ pub fn parse_ex_command(raw: &str, base_dir: &Path) -> ExAction {
         "kill" => ExAction::Kill((!rest.is_empty()).then(|| rest.to_owned())),
         "revive" => ExAction::Revive((!rest.is_empty()).then(|| rest.to_owned())),
         "restart" => ExAction::Restart((!rest.is_empty()).then(|| rest.to_owned())),
-        "rename" => {
-            if rest.is_empty() {
-                ExAction::Error("usage: :rename <new-name>".into())
-            } else {
-                ExAction::Rename(rest.to_owned())
-            }
-        }
+        "rename" => ExAction::Rename((!rest.is_empty()).then(|| rest.to_owned())),
         "move" => {
             if rest.is_empty() {
                 ExAction::Error("usage: :move <group|root>".into())

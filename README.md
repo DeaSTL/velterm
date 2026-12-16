@@ -88,7 +88,7 @@ velterm mcp
   - `Ctrl+Shift+/` — instant fuzzy jump across all sessions & groups
   - `Ctrl+Shift+D` — inline git diff review modal (`j/k` scroll, `c`/click line comment, `Shift+C` send review)
   - `Ctrl+Shift+B` — toggle rail even while in `[TERM]`
-- **Normal / Navigation (`[NAV]`)**: `:` command bar, `/` fuzzy jump, `>` / `Space` prompt bar, `j/k` or `↑/↓` move, `Enter`/`l`/`i` focus live terminal, `n` new session (worktree & saved prompts), `I` import recent Claude Code & Antigravity (`agy`) sessions, `T` quick shell, `g` new group, `x` kill, `v` revive, `R` restart fresh, `r` rename, `Shift+D` delete, `t` cycle theme, `?` help, `q` close window. Drag session rows in the rail to reorder or drop onto another group.
+- **Normal / Navigation (`[NAV]`)**: `Space` toggle mark (+ step down, or toggle whole group on a header), `Ctrl+A` mark all visible, `Esc` clear marks, `Ctrl+Click` toggle mark, `:` command bar (`:kill`/`:x`, `:revive`/`:v`, `:restart`/`:R`, `:rm`, `:move`/`:mv`, `:rename`/`:rn`, `:prompt`/`:p` — all act on marked sessions when marks are active, or the focused row otherwise), `/` fuzzy jump, `>` prompt bar, `j/k` or `↑/↓` move, `Enter`/`l`/`i` focus live terminal, `n` new session (worktree & saved prompts), `I` import recent Claude Code & Antigravity (`agy`) sessions, `T` quick shell, `g` new group, `t` cycle theme, `?` help, `q` close window. Drag session rows in the rail to reorder or drop onto another group.
 - **Terminal (`[TERM]`)**: Every plain `Ctrl+<key>`, `Alt+<key>`, and `Esc` passes 100% untouched to Claude/Agy/nvim/zsh. Drag mouse to select text, `Ctrl+Shift+C` copy, `Ctrl+Shift+V` paste Wayland clipboard, `Shift+PgUp/PgDn` scrollback.
 
 ## License

@@ -12,7 +12,7 @@ use crate::commands::{
 };
 use crate::icons::{AgIcon, draw_icon_centered};
 use crate::term::{EmbeddedTerm, cell_metrics};
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::time::{Duration, Instant};
 use vellum::clipboard::read_clipboard;
 use vellum::cmdbar::{CommandBar, CommandBarEvent, fuzzy_match};
@@ -329,6 +329,10 @@ pub enum ConfirmKind {
         host_id: Option<String>,
         session_id: String,
     },
+    DeleteSessions {
+        targets: Vec<(Option<String>, String)>,
+        clear_marks: bool,
+    },
     DeleteGroup {
         targets: Vec<(Option<String>, String)>,
     },
@@ -336,7 +340,23 @@ pub enum ConfirmKind {
         host_id: Option<String>,
         session_id: String,
     },
+    RestartSessions {
+        targets: Vec<(Option<String>, String)>,
+        clear_marks: bool,
+    },
     QuitDaemon,
+}
+
+#[derive(Debug, Clone)]
+struct PendingBatch {
+    tag: &'static str,
+    verb_past: &'static str,
+    total: usize,
+    succeeded: usize,
+    failed: usize,
+    skipped: usize,
+    skipped_reason: Option<&'static str>,
+    suppress_focus: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -504,6 +524,8 @@ pub struct AppState {
     pub remote_dir_inflight: Option<(String, String)>,
     pub rail_items: Vec<RailItem>,
     pub selected_idx: usize,
+    pub marked_sessions: HashSet<(String, String)>,
+    pending_batches: VecDeque<PendingBatch>,
     pub active_session_id: Option<String>,
     pub active_session_host: Option<String>,
     pub pending_focus_session: Option<String>,
@@ -650,6 +672,8 @@ impl AppState {
             remote_dir_inflight: None,
             rail_items: Vec::new(),
             selected_idx: 0,
+            marked_sessions: HashSet::new(),
+            pending_batches: VecDeque::new(),
             active_session_id: None,
             active_session_host: None,
             pending_focus_session: initial_session,
@@ -1076,13 +1100,6 @@ impl AppState {
             .and_then(|i| self.status.sessions.get(i))
     }
 
-    pub fn selected_session(&self) -> Option<&Session> {
-        match self.rail_items.get(self.selected_idx)? {
-            RailItem::SessionRow { sess_idx, .. } => self.status.sessions.get(*sess_idx),
-            RailItem::GroupHeader { .. } => None,
-        }
-    }
-
     pub fn selected_group(&self) -> Option<&Group> {
         match self.rail_items.get(self.selected_idx)? {
             RailItem::GroupHeader { merged_idx } => self
@@ -1189,7 +1206,12 @@ impl AppState {
                 } else {
                     self.status.sessions.push(*sess);
                 }
-                if !gid.is_empty()
+                let batch_suppress_focus = self
+                    .pending_batches
+                    .front()
+                    .is_some_and(|b| b.suppress_focus);
+                if !batch_suppress_focus
+                    && !gid.is_empty()
                     && let Some(g) = self.status.groups.iter_mut().find(|g| {
                         g.id == gid && g.effective_host().eq_ignore_ascii_case(&host)
                     })
@@ -1201,14 +1223,18 @@ impl AppState {
                         group_id: gid,
                     }));
                 }
-                self.pending_focus_session = Some(if is_local_host(&host) {
-                    id
-                } else {
-                    format!("{host}/{id}")
-                });
+                if !batch_suppress_focus {
+                    self.pending_focus_session = Some(if is_local_host(&host) {
+                        id
+                    } else {
+                        format!("{host}/{id}")
+                    });
+                }
                 self.rebuild_rail();
                 self.sync_active_attachment(true);
-                self.notify("SESSION", name);
+                if !self.record_batch_result(true) {
+                    self.notify("SESSION", name);
+                }
                 self.title_dirty = true;
                 self.dirty = true;
             }
@@ -1259,22 +1285,29 @@ impl AppState {
                 }
             }
             Response::Ok { message } => {
-                if message != "acknowledged" && message != "noop" && message != "window shown" {
+                if message != "acknowledged" && message != "noop" && message != "window shown"
+                    && !self.record_batch_result(true)
+                {
                     self.notify("OK", message);
                 }
             }
             Response::Error { message } => {
+                let mut modal_err = false;
                 if let Overlay::DiffReview(dv) = &mut self.overlay
                     && dv.loading
                 {
                     dv.loading = false;
+                    modal_err = true;
                 }
                 if let Overlay::ImportSessions(iv) = &mut self.overlay
                     && iv.loading
                 {
                     iv.loading = false;
+                    modal_err = true;
                 }
-                self.notify("ERR", message);
+                if modal_err || !self.record_batch_result(false) {
+                    self.notify("ERR", message);
+                }
             }
             Response::ExternalSessions {
                 host_id, sessions, ..
@@ -1351,6 +1384,8 @@ impl AppState {
                     .map(|s| (false, s.id.clone(), s.effective_host().to_owned())),
                 None => None,
             };
+
+        self.prune_marked_sessions();
 
         // Ensure host visibility if pending focus targets a specific host.
         if let Some(target) = self.pending_focus_session.clone()
@@ -2276,12 +2311,16 @@ impl AppState {
             }
             HitTarget::GroupRow(merged_idx) => {
                 self.focus = FocusMode::Nav;
+                if let Some(idx) = self.rail_items.iter().position(|it| {
+                    matches!(it, RailItem::GroupHeader { merged_idx: i } if *i == merged_idx)
+                }) {
+                    self.selected_idx = idx;
+                }
+                if self.modifiers.ctrl && !self.modifiers.shift && !self.modifiers.alt {
+                    self.toggle_mark_group(merged_idx);
+                    return;
+                }
                 if let Some(mg) = self.merged_groups.get(merged_idx).cloned() {
-                    if let Some(idx) = self.rail_items.iter().position(|it| {
-                        matches!(it, RailItem::GroupHeader { merged_idx: i } if *i == merged_idx)
-                    }) {
-                        self.selected_idx = idx;
-                    }
                     let target_collapsed = !mg.collapsed;
                     for (host, gid) in mg.backing {
                         let currently_collapsed = self
@@ -2316,6 +2355,13 @@ impl AppState {
                 else {
                     return;
                 };
+                if self.modifiers.ctrl && !self.modifiers.shift && !self.modifiers.alt {
+                    self.focus = FocusMode::Nav;
+                    self.select_session_by_idx(sess_idx);
+                    self.toggle_mark_session(&shost, &sid);
+                    self.dirty = true;
+                    return;
+                }
                 let already_active = self.active_session_id.as_deref() == Some(sid.as_str())
                     && self
                         .active_session_host
@@ -2799,12 +2845,14 @@ impl AppState {
             return;
         }
 
-        // 3. Navigation mode (`[NAV]`): crisp, Vim-native operator keymap.
+        // 3. Navigation mode (`[NAV]`): ranger-style mark-then-act + Ex command bar.
         if mods.ctrl {
             if keycode == KEY_B {
                 self.show_rail = !self.show_rail;
                 self.recompute_layout_metrics();
                 self.dirty = true;
+            } else if keycode == KEY_A && !mods.shift && !mods.alt {
+                self.toggle_mark_all_visible();
             }
             return;
         }
@@ -2830,6 +2878,9 @@ impl AppState {
         }
 
         match keycode {
+            KEY_ESC => {
+                self.clear_marks();
+            }
             KEY_Q => {
                 if self
                     .auto_detached_at
@@ -2852,63 +2903,11 @@ impl AppState {
             KEY_H | KEY_LEFT => self.collapse_or_jump_group(),
             KEY_I if mods.shift => self.open_import_modal(),
             KEY_L | KEY_RIGHT | KEY_ENTER | KEY_KPENTER | KEY_I => self.activate_selected(),
-            KEY_SPACE => self.open_command_bar(CmdMode::Prompt, ""),
+            KEY_SPACE => self.toggle_mark_selected_and_step(),
             KEY_N => self.open_new_session_modal(None),
             KEY_G => self.open_new_group_modal(),
             KEY_T if mods.shift => self.spawn_quick_shell(),
             KEY_T => self.cycle_theme(),
-            KEY_R if mods.shift => {
-                if let Some(s) = self.selected_session().cloned() {
-                    self.request_restart_session(&s);
-                }
-            }
-            KEY_R => self.open_rename_modal(),
-            KEY_X => {
-                if let Some((host, sid)) = self
-                    .selected_session()
-                    .filter(|s| s.status.is_alive())
-                    .map(|s| (s.effective_host().to_owned(), s.id.clone()))
-                {
-                    self.actions.push(UiAction::Rpc(Request::KillSession {
-                        host_id: Self::host_id_opt(&host),
-                        session_id: sid,
-                    }));
-                }
-            }
-            KEY_V => {
-                if let Some((host, sid)) = self
-                    .selected_session()
-                    .filter(|s| !s.status.is_alive())
-                    .map(|s| (s.effective_host().to_owned(), s.id.clone()))
-                {
-                    self.actions.push(UiAction::Rpc(Request::ReviveSession {
-                        host_id: Self::host_id_opt(&host),
-                        session_id: sid,
-                    }));
-                }
-            }
-            KEY_D if mods.shift => match self.rail_items.get(self.selected_idx).copied() {
-                Some(RailItem::GroupHeader { merged_idx }) => {
-                    if let Some(mg) = self.merged_groups.get(merged_idx).cloned() {
-                        let targets = mg
-                            .backing
-                            .into_iter()
-                            .map(|(h, gid)| (Self::host_id_opt(&h), gid))
-                            .collect();
-                        self.open_confirm_delete_group(targets, mg.name);
-                    }
-                }
-                Some(RailItem::SessionRow { sess_idx, .. }) => {
-                    if let Some(s) = self.status.sessions.get(sess_idx).cloned() {
-                        self.open_confirm_delete_session(
-                            Self::host_id_opt(s.effective_host()),
-                            s.id,
-                            s.name,
-                        );
-                    }
-                }
-                None => {}
-            },
             KEY_SLASH if mods.shift => {
                 self.overlay = Overlay::Help { scroll_y: 0.0 };
                 self.hovered = None;
@@ -2926,6 +2925,10 @@ impl AppState {
             self.notify("DIFF", "select a session first");
             return;
         };
+        self.open_diff_review_for(host, sid, sname);
+    }
+
+    fn open_diff_review_for(&mut self, host: String, sid: String, sname: String) {
         let host_opt = Self::host_id_opt(&host);
         self.overlay = Overlay::DiffReview(Box::new(DiffViewState {
             host_id: host,
@@ -3449,18 +3452,37 @@ impl AppState {
     }
 
     fn open_command_bar(&mut self, mode: CmdMode, initial: &str) {
-        if mode == CmdMode::Prompt
-            && self
+        let marked = self.visible_marked_sessions();
+        let marked_n = marked.len();
+        if mode == CmdMode::Prompt {
+            if marked_n > 0 {
+                if !marked.iter().any(|s| s.status.is_alive()) {
+                    self.notify("SEND", "no marked sessions are running");
+                    return;
+                }
+            } else if self
                 .active_session()
                 .is_none_or(|s| !s.status.is_alive())
-        {
-            self.notify("SEND", "select a running session first");
-            return;
+            {
+                self.notify("SEND", "select a running session first");
+                return;
+            }
         }
         let prev_focus = self.focus;
         self.load_cmdbar_history(mode);
+        let (label, placeholder) = match (mode, marked_n) {
+            (CmdMode::Ex, n) if n > 0 => (
+                format!("CMD · {n} marked"),
+                format!("command on {n} marked…"),
+            ),
+            (CmdMode::Prompt, n) if n > 0 => (
+                format!("SEND · {n} marked"),
+                format!("send prompt to {n} marked (Tab for saved)…"),
+            ),
+            _ => (mode.label().to_owned(), mode.placeholder().to_owned()),
+        };
         self.cmdbar
-            .open(mode.prefix(), mode.label(), mode.placeholder(), initial);
+            .open(mode.prefix(), label, placeholder, initial);
         self.refresh_command_bar_suggestions(mode);
         self.overlay = Overlay::CommandBar { mode, prev_focus };
         self.hovered = None;
@@ -3591,17 +3613,7 @@ impl AppState {
                 }
             }
             CmdMode::Prompt => {
-                if let Some((host, sid)) = self
-                    .active_session()
-                    .filter(|s| s.status.is_alive())
-                    .map(|s| (s.effective_host().to_owned(), s.id.clone()))
-                {
-                    self.actions.push(UiAction::Rpc(Request::SendPrompt {
-                        host_id: Self::host_id_opt(&host),
-                        session_id: sid,
-                        prompt: trimmed.to_owned(),
-                    }));
-                }
+                self.send_prompt_to_context(trimmed.to_owned());
             }
             CmdMode::Ex => {
                 let base_dir = self.command_base_dir();
@@ -3706,19 +3718,7 @@ impl AppState {
                     }
                 }
                 ExAction::PromptActive(prompt) => {
-                    if let Some((host, sid)) = self
-                        .active_session()
-                        .filter(|s| s.status.is_alive())
-                        .map(|s| (s.effective_host().to_owned(), s.id.clone()))
-                    {
-                        self.actions.push(UiAction::Rpc(Request::SendPrompt {
-                            host_id: Self::host_id_opt(&host),
-                            session_id: sid,
-                            prompt,
-                        }));
-                    } else {
-                        self.notify("CMD", "no running session active");
-                    }
+                    self.send_prompt_to_context(prompt);
                 }
                 ExAction::OpenImport(filter) => {
                     self.open_import_modal();
@@ -3732,126 +3732,268 @@ impl AppState {
                         };
                     }
                 }
-                ExAction::OpenDiff => self.open_diff_review(),
-                ExAction::Kill(target) => {
-                    let resolved = target
-                        .as_deref()
-                        .and_then(|t| self.resolve_session_ref(t))
-                        .or_else(|| {
-                            self.active_session()
-                                .filter(|s| s.status.is_alive())
-                                .map(|s| (s.effective_host().to_owned(), s.id.clone()))
-                        });
-                    if let Some((host, sid)) = resolved {
-                        self.actions.push(UiAction::Rpc(Request::KillSession {
-                            host_id: Self::host_id_opt(&host),
-                            session_id: sid,
-                        }));
+                ExAction::OpenDiff => {
+                    let marked = self.visible_marked_sessions();
+                    if marked.len() > 1 {
+                        self.notify("DIFF", "diff review only applies to a single session");
+                    } else if let Some(s) = marked.into_iter().next() {
+                        self.open_diff_review_for(
+                            s.effective_host().to_owned(),
+                            s.id,
+                            s.name,
+                        );
                     } else {
-                        self.notify("CMD", "no running session to kill");
+                        self.open_diff_review();
+                    }
+                }
+                ExAction::Kill(target) => {
+                    if let Some(t) = target.as_deref() {
+                        if let Some((host, sid)) = self.resolve_session_ref(t) {
+                            self.actions.push(UiAction::Rpc(Request::KillSession {
+                                host_id: Self::host_id_opt(&host),
+                                session_id: sid,
+                            }));
+                        } else {
+                            self.notify("CMD", format!("session not found: {t}"));
+                        }
+                    } else {
+                        let marked = self.visible_marked_sessions();
+                        if !marked.is_empty() {
+                            let live: Vec<Session> = marked
+                                .iter()
+                                .filter(|s| s.status.is_alive())
+                                .cloned()
+                                .collect();
+                            let skipped = marked.len().saturating_sub(live.len());
+                            if live.is_empty() {
+                                self.notify("KILL", "all marked sessions are already stopped");
+                                return;
+                            }
+                            if marked.len() > 1 || skipped > 0 {
+                                self.push_pending_batch(
+                                    "KILL",
+                                    "killed",
+                                    live.len(),
+                                    skipped,
+                                    (skipped > 0).then_some("already stopped"),
+                                    true,
+                                );
+                            }
+                            for s in live {
+                                self.actions.push(UiAction::Rpc(Request::KillSession {
+                                    host_id: Self::host_id_opt(s.effective_host()),
+                                    session_id: s.id,
+                                }));
+                            }
+                            self.clear_marks();
+                        } else if let Some((host, sid)) = self
+                            .active_session()
+                            .filter(|s| s.status.is_alive())
+                            .map(|s| (s.effective_host().to_owned(), s.id.clone()))
+                        {
+                            self.actions.push(UiAction::Rpc(Request::KillSession {
+                                host_id: Self::host_id_opt(&host),
+                                session_id: sid,
+                            }));
+                        } else {
+                            self.notify("CMD", "no running session to kill");
+                        }
                     }
                 }
                 ExAction::Revive(target) => {
-                    let resolved = target
-                        .as_deref()
-                        .and_then(|t| self.resolve_session_ref(t))
-                        .or_else(|| {
-                            self.active_session()
-                                .filter(|s| !s.status.is_alive())
-                                .map(|s| (s.effective_host().to_owned(), s.id.clone()))
-                        });
-                    if let Some((host, sid)) = resolved {
-                        self.actions.push(UiAction::Rpc(Request::ReviveSession {
-                            host_id: Self::host_id_opt(&host),
-                            session_id: sid,
-                        }));
+                    if let Some(t) = target.as_deref() {
+                        if let Some((host, sid)) = self.resolve_session_ref(t) {
+                            self.actions.push(UiAction::Rpc(Request::ReviveSession {
+                                host_id: Self::host_id_opt(&host),
+                                session_id: sid,
+                            }));
+                        } else {
+                            self.notify("CMD", format!("session not found: {t}"));
+                        }
                     } else {
-                        self.notify("CMD", "no stopped session to revive");
+                        let marked = self.visible_marked_sessions();
+                        if !marked.is_empty() {
+                            let dead: Vec<Session> = marked
+                                .iter()
+                                .filter(|s| !s.status.is_alive())
+                                .cloned()
+                                .collect();
+                            let skipped = marked.len().saturating_sub(dead.len());
+                            if dead.is_empty() {
+                                self.notify("REVIVE", "all marked sessions are already running");
+                                return;
+                            }
+                            if marked.len() > 1 || skipped > 0 {
+                                self.push_pending_batch(
+                                    "REVIVE",
+                                    "revived",
+                                    dead.len(),
+                                    skipped,
+                                    (skipped > 0).then_some("already running"),
+                                    marked.len() > 1,
+                                );
+                            }
+                            for s in dead {
+                                self.actions.push(UiAction::Rpc(Request::ReviveSession {
+                                    host_id: Self::host_id_opt(s.effective_host()),
+                                    session_id: s.id,
+                                }));
+                            }
+                            self.clear_marks();
+                        } else if let Some((host, sid)) = self
+                            .active_session()
+                            .filter(|s| !s.status.is_alive())
+                            .map(|s| (s.effective_host().to_owned(), s.id.clone()))
+                        {
+                            self.actions.push(UiAction::Rpc(Request::ReviveSession {
+                                host_id: Self::host_id_opt(&host),
+                                session_id: sid,
+                            }));
+                        } else {
+                            self.notify("CMD", "no stopped session to revive");
+                        }
                     }
                 }
                 ExAction::Restart(target) => {
-                    let resolved = target
-                        .as_deref()
-                        .and_then(|t| self.resolve_session_ref(t))
-                        .and_then(|(h, id)| {
+                    if let Some(t) = target.as_deref() {
+                        let resolved = self.resolve_session_ref(t).and_then(|(h, id)| {
                             self.status
                                 .sessions
                                 .iter()
                                 .find(|s| s.id == id && s.effective_host().eq_ignore_ascii_case(&h))
                                 .cloned()
-                        })
-                        .or_else(|| self.active_session().cloned());
-                    if let Some(sess) = resolved {
-                        self.request_restart_session(&sess);
+                        });
+                        if let Some(sess) = resolved {
+                            self.request_restart_session(&sess);
+                        } else {
+                            self.notify("CMD", format!("session not found: {t}"));
+                        }
                     } else {
-                        self.notify("CMD", "no session selected");
+                        let marked = self.visible_marked_sessions();
+                        if !marked.is_empty() {
+                            self.request_restart_sessions(&marked, true);
+                        } else if let Some(sess) = self.active_session().cloned() {
+                            self.request_restart_session(&sess);
+                        } else {
+                            self.notify("CMD", "no session selected");
+                        }
                     }
                 }
                 ExAction::Rename(new_name) => {
-                    if self.focus == FocusMode::Nav
-                        && let Some(RailItem::GroupHeader { merged_idx }) =
-                            self.rail_items.get(self.selected_idx).copied()
-                        && let Some(mg) = self.merged_groups.get(merged_idx).cloned()
-                    {
-                        for (host, gid) in mg.backing {
-                            self.actions.push(UiAction::Rpc(Request::RenameGroup {
-                                host_id: Self::host_id_opt(&host),
-                                group_id: gid,
-                                name: new_name.clone(),
-                            }));
+                    let marked = self.visible_marked_sessions();
+                    if marked.len() > 1 {
+                        self.notify("CMD", "rename only applies to a single session");
+                        return;
+                    }
+                    if let Some(s) = marked.into_iter().next() {
+                        match new_name {
+                            Some(name) => {
+                                self.actions.push(UiAction::Rpc(Request::RenameSession {
+                                    host_id: Self::host_id_opt(s.effective_host()),
+                                    session_id: s.id,
+                                    name,
+                                }));
+                                self.clear_marks();
+                            }
+                            None => {
+                                self.open_rename_modal_for_session(&s);
+                            }
                         }
-                    } else if let Some((host, sid)) = self
-                        .active_session()
-                        .map(|s| (s.effective_host().to_owned(), s.id.clone()))
-                    {
-                        self.actions.push(UiAction::Rpc(Request::RenameSession {
-                            host_id: Self::host_id_opt(&host),
-                            session_id: sid,
-                            name: new_name,
-                        }));
+                    } else if let Some(name) = new_name {
+                        if self.focus == FocusMode::Nav
+                            && let Some(RailItem::GroupHeader { merged_idx }) =
+                                self.rail_items.get(self.selected_idx).copied()
+                            && let Some(mg) = self.merged_groups.get(merged_idx).cloned()
+                        {
+                            for (host, gid) in mg.backing {
+                                self.actions.push(UiAction::Rpc(Request::RenameGroup {
+                                    host_id: Self::host_id_opt(&host),
+                                    group_id: gid,
+                                    name: name.clone(),
+                                }));
+                            }
+                        } else if let Some((host, sid)) = self
+                            .active_session()
+                            .map(|s| (s.effective_host().to_owned(), s.id.clone()))
+                        {
+                            self.actions.push(UiAction::Rpc(Request::RenameSession {
+                                host_id: Self::host_id_opt(&host),
+                                session_id: sid,
+                                name,
+                            }));
+                        } else {
+                            self.notify("CMD", "no session or group selected");
+                        }
                     } else {
-                        self.notify("CMD", "no session or group selected");
+                        self.open_rename_modal();
                     }
                 }
                 ExAction::MoveToGroup(grp) => {
-                    let Some((host, sid)) = self
-                        .active_session()
-                        .map(|s| (s.effective_host().to_owned(), s.id.clone()))
-                    else {
+                    let marked = self.visible_marked_sessions();
+                    let targets: Vec<Session> = if !marked.is_empty() {
+                        marked
+                    } else if let Some(s) = self.active_session().cloned() {
+                        vec![s]
+                    } else {
                         self.notify("CMD", "no session selected");
                         return;
                     };
-                    let host_opt = Self::host_id_opt(&host);
-                    if grp.eq_ignore_ascii_case("root") {
-                        self.actions.push(UiAction::Rpc(Request::MoveSession {
-                            host_id: host_opt,
-                            session_id: sid,
-                            group_id: String::new(),
-                        }));
-                    } else if let Some(g) = self.status.groups.iter().find(|g| {
-                        g.effective_host().eq_ignore_ascii_case(&host)
-                            && (g.id == grp || g.name.eq_ignore_ascii_case(&grp))
-                    }) {
-                        self.actions.push(UiAction::Rpc(Request::MoveSession {
-                            host_id: host_opt,
-                            session_id: sid,
-                            group_id: g.id.clone(),
-                        }));
-                    } else if let Some(mg) = self
+                    let used_marks = !self.visible_marked_sessions().is_empty();
+                    let is_root = grp.eq_ignore_ascii_case("root");
+                    let canonical_group_name = self
                         .merged_groups
                         .iter()
                         .find(|m| m.name.eq_ignore_ascii_case(&grp))
-                    {
-                        // Auto-create the merged group on this session's host!
-                        self.actions.push(UiAction::Rpc(Request::ReorderSession {
-                            host_id: host_opt,
-                            session_id: sid,
-                            target_group_id: String::new(),
-                            target_group_name: Some(mg.name.clone()),
-                            before_session_id: None,
-                        }));
-                    } else {
+                        .map(|m| m.name.clone())
+                        .or_else(|| {
+                            self.status
+                                .groups
+                                .iter()
+                                .find(|g| g.id == grp || g.name.eq_ignore_ascii_case(&grp))
+                                .map(|g| g.name.clone())
+                        });
+                    if !is_root && canonical_group_name.is_none() {
                         self.notify("CMD", format!("group not found: {grp}"));
+                        return;
+                    }
+                    let mut reqs: Vec<Request> = Vec::with_capacity(targets.len());
+                    for s in &targets {
+                        let host = s.effective_host();
+                        let host_opt = Self::host_id_opt(host);
+                        if is_root {
+                            reqs.push(Request::MoveSession {
+                                host_id: host_opt,
+                                session_id: s.id.clone(),
+                                group_id: String::new(),
+                            });
+                        } else if let Some(g) = self.status.groups.iter().find(|g| {
+                            g.effective_host().eq_ignore_ascii_case(host)
+                                && (g.id == grp || g.name.eq_ignore_ascii_case(&grp))
+                        }) {
+                            reqs.push(Request::MoveSession {
+                                host_id: host_opt,
+                                session_id: s.id.clone(),
+                                group_id: g.id.clone(),
+                            });
+                        } else if let Some(ref gname) = canonical_group_name {
+                            // Auto-create the merged group on this session's host.
+                            reqs.push(Request::ReorderSession {
+                                host_id: host_opt,
+                                session_id: s.id.clone(),
+                                target_group_id: String::new(),
+                                target_group_name: Some(gname.clone()),
+                                before_session_id: None,
+                            });
+                        }
+                    }
+                    if reqs.len() > 1 {
+                        self.push_pending_batch("MOVE", "moved", reqs.len(), 0, None, true);
+                    }
+                    for req in reqs {
+                        self.actions.push(UiAction::Rpc(req));
+                    }
+                    if used_marks {
+                        self.clear_marks();
                     }
                 }
                 ExAction::CreateGroup {
@@ -3875,8 +4017,33 @@ impl AppState {
                     }));
                 }
                 ExAction::Delete(target) => {
-                    if target.is_none()
-                        && self.focus == FocusMode::Nav
+                    if let Some(t) = target.as_deref() {
+                        let resolved = self.resolve_session_ref(t).and_then(|(h, id)| {
+                            self.status
+                                .sessions
+                                .iter()
+                                .find(|s| s.id == id && s.effective_host().eq_ignore_ascii_case(&h))
+                                .map(|s| {
+                                    (
+                                        Self::host_id_opt(s.effective_host()),
+                                        s.id.clone(),
+                                        s.name.clone(),
+                                    )
+                                })
+                        });
+                        if let Some((host_opt, sid, sname)) = resolved {
+                            self.open_confirm_delete_session(host_opt, sid, sname);
+                        } else {
+                            self.notify("CMD", format!("session not found: {t}"));
+                        }
+                        return;
+                    }
+                    let marked = self.visible_marked_sessions();
+                    if !marked.is_empty() {
+                        self.open_confirm_delete_sessions(&marked, true);
+                        return;
+                    }
+                    if self.focus == FocusMode::Nav
                         && let Some(RailItem::GroupHeader { merged_idx }) =
                             self.rail_items.get(self.selected_idx).copied()
                         && let Some(mg) = self.merged_groups.get(merged_idx).cloned()
@@ -3889,33 +4056,12 @@ impl AppState {
                         self.open_confirm_delete_group(targets, mg.name);
                         return;
                     }
-                    let resolved = target
-                        .as_deref()
-                        .and_then(|t| self.resolve_session_ref(t))
-                        .and_then(|(h, id)| {
-                            self.status
-                                .sessions
-                                .iter()
-                                .find(|s| s.id == id && s.effective_host().eq_ignore_ascii_case(&h))
-                                .map(|s| {
-                                    (
-                                        Self::host_id_opt(s.effective_host()),
-                                        s.id.clone(),
-                                        s.name.clone(),
-                                    )
-                                })
-                        })
-                        .or_else(|| {
-                            self.active_session().map(|s| {
-                                (
-                                    Self::host_id_opt(s.effective_host()),
-                                    s.id.clone(),
-                                    s.name.clone(),
-                                )
-                            })
-                        });
-                    if let Some((host_opt, sid, sname)) = resolved {
-                        self.open_confirm_delete_session(host_opt, sid, sname);
+                    if let Some(s) = self.active_session().cloned() {
+                        self.open_confirm_delete_session(
+                            Self::host_id_opt(s.effective_host()),
+                            s.id,
+                            s.name,
+                        );
                     } else {
                         self.notify("CMD", "no session to delete");
                     }
@@ -4478,6 +4624,10 @@ impl AppState {
                         }
                     }
                 } else {
+                    let host_str = host_id.as_deref().unwrap_or(LOCAL_HOST_ID);
+                    if self.is_session_marked(host_str, &target_id) {
+                        self.clear_marks();
+                    }
                     self.actions.push(UiAction::Rpc(Request::RenameSession {
                         host_id,
                         session_id: target_id,
@@ -4495,6 +4645,23 @@ impl AppState {
                         session_id,
                     }));
                 }
+                ConfirmKind::DeleteSessions {
+                    targets,
+                    clear_marks,
+                } => {
+                    if targets.len() > 1 {
+                        self.push_pending_batch("DELETE", "deleted", targets.len(), 0, None, true);
+                    }
+                    for (host_id, session_id) in targets {
+                        self.actions.push(UiAction::Rpc(Request::DeleteSession {
+                            host_id,
+                            session_id,
+                        }));
+                    }
+                    if clear_marks {
+                        self.clear_marks();
+                    }
+                }
                 ConfirmKind::DeleteGroup { targets } => {
                     for (host_id, group_id) in targets {
                         self.actions.push(UiAction::Rpc(Request::DeleteGroup {
@@ -4511,6 +4678,30 @@ impl AppState {
                         host_id,
                         session_id,
                     }));
+                }
+                ConfirmKind::RestartSessions {
+                    targets,
+                    clear_marks,
+                } => {
+                    if targets.len() > 1 {
+                        self.push_pending_batch(
+                            "RESTART",
+                            "restarted",
+                            targets.len(),
+                            0,
+                            None,
+                            true,
+                        );
+                    }
+                    for (host_id, session_id) in targets {
+                        self.actions.push(UiAction::Rpc(Request::RestartSession {
+                            host_id,
+                            session_id,
+                        }));
+                    }
+                    if clear_marks {
+                        self.clear_marks();
+                    }
                 }
                 ConfirmKind::QuitDaemon => {
                     self.actions.push(UiAction::Rpc(Request::Quit));
@@ -4544,6 +4735,397 @@ impl AppState {
         };
         self.hovered = None;
         self.dirty = true;
+    }
+
+    fn format_session_preview(sessions: &[Session]) -> String {
+        let shown: Vec<&str> = sessions.iter().take(3).map(|s| s.name.as_str()).collect();
+        let mut out = shown.join(", ");
+        if sessions.len() > 3 {
+            out.push_str(&format!(", +{} more", sessions.len() - 3));
+        }
+        out
+    }
+
+    fn open_confirm_delete_sessions(&mut self, sessions: &[Session], clear_marks: bool) {
+        if sessions.is_empty() {
+            return;
+        }
+        let targets: Vec<(Option<String>, String)> = sessions
+            .iter()
+            .map(|s| (Self::host_id_opt(s.effective_host()), s.id.clone()))
+            .collect();
+        let (title, body, submit_label) = if sessions.len() == 1 {
+            (
+                format!("Delete session \"{}\"?", sessions[0].name),
+                "Kills PTY process and cleans up worktree if clean.".to_owned(),
+                "Delete".to_owned(),
+            )
+        } else {
+            let preview = Self::format_session_preview(sessions);
+            (
+                format!("Delete {} sessions?", sessions.len()),
+                format!("{preview} — kills PTYs and cleans up clean worktrees."),
+                format!("Delete {}", sessions.len()),
+            )
+        };
+        self.overlay = Overlay::ConfirmAction {
+            title,
+            body,
+            submit_label,
+            destructive: true,
+            kind: ConfirmKind::DeleteSessions {
+                targets,
+                clear_marks,
+            },
+        };
+        self.hovered = None;
+        self.dirty = true;
+    }
+
+    fn request_restart_sessions(&mut self, sessions: &[Session], clear_marks: bool) {
+        if sessions.is_empty() {
+            return;
+        }
+        let live_count = sessions.iter().filter(|s| s.status.is_alive()).count();
+        let targets: Vec<(Option<String>, String)> = sessions
+            .iter()
+            .map(|s| (Self::host_id_opt(s.effective_host()), s.id.clone()))
+            .collect();
+        if live_count == 0 {
+            if targets.len() > 1 {
+                self.push_pending_batch("RESTART", "restarted", targets.len(), 0, None, true);
+            }
+            for (host_id, session_id) in targets {
+                self.actions.push(UiAction::Rpc(Request::RestartSession {
+                    host_id,
+                    session_id,
+                }));
+            }
+            if clear_marks {
+                self.clear_marks();
+            }
+            return;
+        }
+        let (title, body, submit_label) = if sessions.len() == 1 {
+            (
+                format!("Restart live session \"{}\"?", sessions[0].name),
+                "Kills the running PTY and starts a fresh conversation.".to_owned(),
+                "Restart".to_owned(),
+            )
+        } else {
+            let preview = Self::format_session_preview(sessions);
+            (
+                format!("Restart {} sessions ({live_count} live)?", sessions.len()),
+                format!("{preview} — kills running PTYs and starts fresh conversations."),
+                format!("Restart {}", sessions.len()),
+            )
+        };
+        self.overlay = Overlay::ConfirmAction {
+            title,
+            body,
+            submit_label,
+            destructive: true,
+            kind: ConfirmKind::RestartSessions {
+                targets,
+                clear_marks,
+            },
+        };
+        self.hovered = None;
+        self.dirty = true;
+    }
+
+    fn send_prompt_to_context(&mut self, prompt: String) {
+        let marked = self.visible_marked_sessions();
+        if !marked.is_empty() {
+            let live: Vec<Session> = marked
+                .iter()
+                .filter(|s| s.status.is_alive())
+                .cloned()
+                .collect();
+            let skipped = marked.len().saturating_sub(live.len());
+            if live.is_empty() {
+                self.notify("SEND", "no marked sessions are running");
+                return;
+            }
+            if marked.len() > 1 || skipped > 0 {
+                self.push_pending_batch(
+                    "SEND",
+                    "sent prompt to",
+                    live.len(),
+                    skipped,
+                    (skipped > 0).then_some("not running"),
+                    true,
+                );
+            }
+            for s in live {
+                self.actions.push(UiAction::Rpc(Request::SendPrompt {
+                    host_id: Self::host_id_opt(s.effective_host()),
+                    session_id: s.id,
+                    prompt: prompt.clone(),
+                }));
+            }
+            self.clear_marks();
+        } else if let Some((host, sid)) = self
+            .active_session()
+            .filter(|s| s.status.is_alive())
+            .map(|s| (s.effective_host().to_owned(), s.id.clone()))
+        {
+            self.actions.push(UiAction::Rpc(Request::SendPrompt {
+                host_id: Self::host_id_opt(&host),
+                session_id: sid,
+                prompt,
+            }));
+        } else {
+            self.notify("CMD", "no running session active");
+        }
+    }
+
+    fn session_mark_key(host: &str, session_id: &str) -> (String, String) {
+        (
+            normalize_host_id(host).to_ascii_lowercase(),
+            session_id.to_owned(),
+        )
+    }
+
+    fn is_session_marked(&self, host: &str, session_id: &str) -> bool {
+        self.marked_sessions
+            .contains(&Self::session_mark_key(host, session_id))
+    }
+
+    fn prune_marked_sessions(&mut self) {
+        if self.marked_sessions.is_empty() {
+            return;
+        }
+        let existing: HashSet<(String, String)> = self
+            .status
+            .sessions
+            .iter()
+            .filter(|s| !s.archived)
+            .map(|s| Self::session_mark_key(s.effective_host(), &s.id))
+            .collect();
+        self.marked_sessions.retain(|k| existing.contains(k));
+    }
+
+    fn visible_marked_sessions(&self) -> Vec<Session> {
+        if self.marked_sessions.is_empty() {
+            return Vec::new();
+        }
+        self.status
+            .sessions
+            .iter()
+            .filter(|s| {
+                !s.archived
+                    && self.is_host_visible(s.effective_host())
+                    && self.is_session_marked(s.effective_host(), &s.id)
+            })
+            .cloned()
+            .collect()
+    }
+
+    fn visible_marked_count(&self) -> usize {
+        if self.marked_sessions.is_empty() {
+            return 0;
+        }
+        self.status
+            .sessions
+            .iter()
+            .filter(|s| {
+                !s.archived
+                    && self.is_host_visible(s.effective_host())
+                    && self.is_session_marked(s.effective_host(), &s.id)
+            })
+            .count()
+    }
+
+    fn group_marked_counts(&self, mg: &MergedGroup) -> (usize, usize) {
+        let mut marked = 0usize;
+        let mut total = 0usize;
+        for s in &self.status.sessions {
+            if s.archived || s.group_id.is_empty() || !self.is_host_visible(s.effective_host()) {
+                continue;
+            }
+            let belongs = mg.backing.iter().any(|(h, gid)| {
+                *gid == s.group_id && s.effective_host().eq_ignore_ascii_case(h)
+            });
+            if belongs {
+                total += 1;
+                if self.is_session_marked(s.effective_host(), &s.id) {
+                    marked += 1;
+                }
+            }
+        }
+        (marked, total)
+    }
+
+    fn toggle_mark_session(&mut self, host: &str, session_id: &str) -> bool {
+        let key = Self::session_mark_key(host, session_id);
+        let now_marked = if self.marked_sessions.remove(&key) {
+            false
+        } else {
+            self.marked_sessions.insert(key);
+            true
+        };
+        self.dirty = true;
+        now_marked
+    }
+
+    fn toggle_mark_group(&mut self, merged_idx: usize) {
+        let Some(mg) = self.merged_groups.get(merged_idx).cloned() else {
+            return;
+        };
+        let keys: Vec<(String, String)> = self
+            .status
+            .sessions
+            .iter()
+            .filter(|s| {
+                !s.archived
+                    && !s.group_id.is_empty()
+                    && self.is_host_visible(s.effective_host())
+                    && mg.backing.iter().any(|(h, gid)| {
+                        *gid == s.group_id && s.effective_host().eq_ignore_ascii_case(h)
+                    })
+            })
+            .map(|s| Self::session_mark_key(s.effective_host(), &s.id))
+            .collect();
+        if keys.is_empty() {
+            return;
+        }
+        let all_marked = keys.iter().all(|k| self.marked_sessions.contains(k));
+        if all_marked {
+            for k in keys {
+                self.marked_sessions.remove(&k);
+            }
+        } else {
+            for k in keys {
+                self.marked_sessions.insert(k);
+            }
+        }
+        self.dirty = true;
+    }
+
+    fn toggle_mark_all_visible(&mut self) {
+        let keys: Vec<(String, String)> = self
+            .status
+            .sessions
+            .iter()
+            .filter(|s| !s.archived && self.is_host_visible(s.effective_host()))
+            .map(|s| Self::session_mark_key(s.effective_host(), &s.id))
+            .collect();
+        if keys.is_empty() {
+            return;
+        }
+        let all_marked = keys.iter().all(|k| self.marked_sessions.contains(k));
+        if all_marked {
+            for k in keys {
+                self.marked_sessions.remove(&k);
+            }
+        } else {
+            for k in keys {
+                self.marked_sessions.insert(k);
+            }
+        }
+        self.dirty = true;
+    }
+
+    fn clear_marks(&mut self) -> bool {
+        if self.marked_sessions.is_empty() {
+            return false;
+        }
+        self.marked_sessions.clear();
+        self.dirty = true;
+        true
+    }
+
+    fn toggle_mark_selected_and_step(&mut self) {
+        match self.rail_items.get(self.selected_idx).copied() {
+            Some(RailItem::SessionRow { sess_idx, .. }) => {
+                if let Some((shost, sid)) = self
+                    .status
+                    .sessions
+                    .get(sess_idx)
+                    .map(|s| (s.effective_host().to_owned(), s.id.clone()))
+                {
+                    self.toggle_mark_session(&shost, &sid);
+                    if self.selected_idx + 1 < self.rail_items.len() {
+                        self.move_selection(1);
+                    }
+                }
+            }
+            Some(RailItem::GroupHeader { merged_idx }) => {
+                self.toggle_mark_group(merged_idx);
+            }
+            None => {}
+        }
+    }
+
+    fn push_pending_batch(
+        &mut self,
+        tag: &'static str,
+        verb_past: &'static str,
+        total: usize,
+        skipped: usize,
+        skipped_reason: Option<&'static str>,
+        suppress_focus: bool,
+    ) {
+        if total == 0 {
+            return;
+        }
+        self.pending_batches.push_back(PendingBatch {
+            tag,
+            verb_past,
+            total,
+            succeeded: 0,
+            failed: 0,
+            skipped,
+            skipped_reason,
+            suppress_focus,
+        });
+    }
+
+    fn record_batch_result(&mut self, ok: bool) -> bool {
+        let Some(batch) = self.pending_batches.front_mut() else {
+            return false;
+        };
+        if ok {
+            batch.succeeded += 1;
+        } else {
+            batch.failed += 1;
+        }
+        if batch.succeeded + batch.failed >= batch.total
+            && let Some(done) = self.pending_batches.pop_front()
+        {
+            let plural = |n: usize| if n == 1 { "session" } else { "sessions" };
+            let skip_suffix = if done.skipped > 0 {
+                format!(
+                    " ({} {})",
+                    done.skipped,
+                    done.skipped_reason.unwrap_or("skipped")
+                )
+            } else {
+                String::new()
+            };
+            if done.failed == 0 {
+                self.notify(
+                    done.tag,
+                    format!(
+                        "{} {} {}{}",
+                        done.verb_past,
+                        done.succeeded,
+                        plural(done.succeeded),
+                        skip_suffix
+                    ),
+                );
+            } else {
+                self.notify_error(
+                    done.tag,
+                    format!(
+                        "{} {}/{} ({} failed){}",
+                        done.verb_past, done.succeeded, done.total, done.failed, skip_suffix
+                    ),
+                );
+            }
+        }
+        true
     }
 
     fn open_confirm_delete_group(
@@ -4787,7 +5369,7 @@ impl AppState {
                 if alive {
                     self.focus = FocusMode::Term;
                 } else {
-                    self.notify("DEAD", "press v to revive or R to restart");
+                    self.notify("DEAD", "run :revive (:v) or :restart (:R)");
                 }
                 self.dirty = true;
             }
@@ -4883,6 +5465,18 @@ impl AppState {
             name: TextInputState::default(),
             directory: TextInputState::new(dir),
             field: 0,
+        };
+        self.hovered = None;
+        self.dirty = true;
+    }
+
+    fn open_rename_modal_for_session(&mut self, s: &Session) {
+        self.overlay = Overlay::Rename {
+            host_id: Self::host_id_opt(s.effective_host()),
+            target_id: s.id.clone(),
+            is_group: false,
+            group_targets: Vec::new(),
+            input: TextInputState::new(s.name.clone()),
         };
         self.hovered = None;
         self.dirty = true;
@@ -5350,10 +5944,10 @@ impl AppState {
             Some(HitTarget::ToggleRail) => Some("Ctrl+Shift+B · Toggle rail".to_owned()),
             Some(HitTarget::ActionDiff) => Some("Ctrl+Shift+D · Diff review".to_owned()),
             Some(HitTarget::ActionKillOrRevive | HitTarget::NoticeRevive) => {
-                Some("v · Revive session".to_owned())
+                Some(":revive (:v) · Revive session".to_owned())
             }
-            Some(HitTarget::NoticeRestart) => Some("R · Restart fresh".to_owned()),
-            Some(HitTarget::NoticeDelete) => Some("Shift+D · Delete session".to_owned()),
+            Some(HitTarget::NoticeRestart) => Some(":restart (:R) · Restart fresh".to_owned()),
+            Some(HitTarget::NoticeDelete) => Some(":rm · Delete session".to_owned()),
             Some(HitTarget::ThemeBtn) => Some("t · Cycle theme".to_owned()),
             Some(HitTarget::HelpBtn) => Some("? · Keybindings".to_owned()),
             Some(HitTarget::GroupAddBtn(_)) => Some("New session in group".to_owned()),
@@ -5591,9 +6185,35 @@ impl AppState {
             );
         }
 
-        // Left context: active tool name (plain pal.mut_fg, no boxed badge), cols×rows, ↑N.
+        // Left context: optional marked pill, then active tool name, cols×rows, ↑N.
         let right_edge = (stats_x - 12.0 * s).max(mode_w + 40.0 * s);
+        let marked_n = self.visible_marked_count();
         let mut lx = mode_w + 10.0 * s;
+        if marked_n > 0 {
+            let mark_label = format!("{marked_n} MARKED");
+            let mw = text.measure(FontFace::MonoBold, xs_px, &mark_label) + 14.0 * s;
+            if mode_w + mw < right_edge {
+                dl.rect(
+                    mode_w,
+                    dock_y + bdr,
+                    mw,
+                    bar_h - bdr,
+                    R_NONE,
+                    zone_tint_u32(with_alpha(pal.acc, 0.22), alphas.bar),
+                );
+                text.draw_line(
+                    dl,
+                    FontFace::MonoBold,
+                    xs_px,
+                    mode_w + 7.0 * s,
+                    baseline,
+                    mw - 8.0 * s,
+                    to_u32(pal.acc),
+                    &mark_label,
+                );
+                lx = mode_w + mw + 10.0 * s;
+            }
+        }
         if let Some(sess) = self.active_session() {
             let tool_label = find_tool(&sess.tool)
                 .map(|t| t.label)
@@ -5722,6 +6342,17 @@ impl AppState {
                     mid_w,
                     to_u32(pal.mut_fg),
                     &hh,
+                );
+            } else if marked_n > 0 {
+                text.draw_elided(
+                    dl,
+                    FontFace::Mono,
+                    xs_px,
+                    mid_x,
+                    baseline,
+                    mid_w,
+                    to_u32(pal.mut_fg),
+                    ": command · > prompt · Esc clear",
                 );
             } else if self.active_session().is_none() {
                 text.draw_elided(
@@ -6158,6 +6789,17 @@ impl AppState {
                                     to_u32(pal.acc),
                                 );
                             }
+                            let (g_marked, count) = self.group_marked_counts(mg);
+                            if !is_sel && mg.collapsed && g_marked > 0 {
+                                dl.rect(
+                                    6.0 * s,
+                                    cy + 5.0 * s,
+                                    (ACCENT_BAR_W * s).max(2.0),
+                                    group_h - 10.0 * s,
+                                    1.0 * s,
+                                    to_u32(pal.acc),
+                                );
+                            }
                             let chev = if mg.collapsed {
                                 AgIcon::ChevronRight
                             } else {
@@ -6173,30 +6815,21 @@ impl AppState {
                                 s,
                                 to_u32(pal.mut_fg),
                             );
-                            let count = self
-                                .status
-                                .sessions
-                                .iter()
-                                .filter(|sess| {
-                                    !sess.archived
-                                        && self.is_host_visible(sess.effective_host())
-                                        && mg.backing.iter().any(|(h, gid)| {
-                                            sess.group_id == *gid
-                                                && sess
-                                                    .effective_host()
-                                                    .eq_ignore_ascii_case(h)
-                                        })
-                                })
-                                .count();
                             let count_str = format!("({count})");
                             let count_w = text.measure(FontFace::Mono, xs_px, &count_str) + 6.0 * s;
+                            let mark_str = (g_marked > 0).then(|| format!("· {g_marked}●"));
+                            let mark_w = mark_str
+                                .as_deref()
+                                .map(|m| text.measure(FontFace::MonoBold, xs_px, m) + 6.0 * s)
+                                .unwrap_or(0.0);
                             let add_rect = [
                                 rail_w - 28.0 * s,
                                 cy + 4.0 * s,
                                 20.0 * s,
                                 group_h - 8.0 * s,
                             ];
-                            let name_max = (add_rect[0] - count_w - 28.0 * s).max(20.0 * s);
+                            let name_max =
+                                (add_rect[0] - count_w - mark_w - 28.0 * s).max(20.0 * s);
                             let upper = mg.name.to_ascii_uppercase();
                             let g_base = baseline_center(cy, group_h, xs_px);
                             let nw = text.draw_elided(
@@ -6209,16 +6842,29 @@ impl AppState {
                                 to_u32(if is_sel { pal.fg } else { pal.mut_fg }),
                                 &upper,
                             );
+                            let count_x = 25.0 * s + nw + 5.0 * s;
                             text.draw_line(
                                 dl,
                                 FontFace::Mono,
                                 xs_px,
-                                25.0 * s + nw + 5.0 * s,
+                                count_x,
                                 g_base,
                                 count_w,
                                 to_u32(pal.mut_fg),
                                 &count_str,
                             );
+                            if let Some(ref ms) = mark_str {
+                                text.draw_line(
+                                    dl,
+                                    FontFace::MonoBold,
+                                    xs_px,
+                                    count_x + count_w - 1.0 * s,
+                                    g_base,
+                                    mark_w,
+                                    to_u32(pal.acc),
+                                    ms,
+                                );
+                            }
                             let add_target = HitTarget::GroupAddBtn(merged_idx);
                             let add_hov = self.hovered.as_ref() == Some(&add_target);
                             if add_hov {
@@ -6258,6 +6904,8 @@ impl AppState {
                         {
                             let is_active = self.active_session_idx() == Some(sess_idx);
                             let is_sel = idx == self.selected_idx;
+                            let is_marked =
+                                self.is_session_marked(sess.effective_host(), &sess.id);
                             let target = HitTarget::SessionRow(sess_idx);
                             let is_hov = self.hovered.as_ref() == Some(&target);
                             let is_drag_src = active_drag.as_ref().is_some_and(|d| {
@@ -6276,7 +6924,28 @@ impl AppState {
                             let row_x = if indented { 10.0 * s } else { 6.0 * s };
                             let row_w = rail_w - row_x - 8.0 * s;
 
-                            if is_active || is_sel || is_hov {
+                            if is_marked {
+                                let tint_amt = if is_sel && self.focus == FocusMode::Nav {
+                                    0.28
+                                } else {
+                                    0.16
+                                };
+                                let fill = modulate_alpha(
+                                    zone_tint_u32(mix_rgba(pal.sel, pal.acc, tint_amt), rail_a),
+                                    dim,
+                                );
+                                let border = modulate_alpha(to_u32(with_alpha(pal.acc, 0.42)), dim);
+                                dl.rect_bordered(
+                                    row_x,
+                                    cy + 1.0 * s,
+                                    row_w,
+                                    sess_h - 2.0 * s,
+                                    R_CTRL * s,
+                                    fill,
+                                    bdr,
+                                    border,
+                                );
+                            } else if is_active || is_sel || is_hov {
                                 let base = if is_active || (is_sel && self.focus == FocusMode::Nav)
                                 {
                                     zone_tint_u32(pal.sel, rail_a)
@@ -6298,7 +6967,16 @@ impl AppState {
                             } else {
                                 is_active
                             };
-                            if show_bar {
+                            if is_marked {
+                                dl.rect(
+                                    row_x,
+                                    cy + 3.0 * s,
+                                    (ACCENT_BAR_W * s).max(2.0),
+                                    sess_h - 6.0 * s,
+                                    1.0 * s,
+                                    modulate_alpha(to_u32(pal.acc), dim),
+                                );
+                            } else if show_bar {
                                 let bar_col = if self.focus == FocusMode::Nav {
                                     to_u32(pal.acc)
                                 } else {
@@ -6906,9 +7584,9 @@ impl AppState {
             let bh = 28.0 * s;
             let sm_px = TEXT_SM * s;
             for (label, target, accent, danger) in [
-                ("Revive (v)", HitTarget::NoticeRevive, true, false),
-                ("Restart (R)", HitTarget::NoticeRestart, false, false),
-                ("Delete (Shift+D)", HitTarget::NoticeDelete, false, true),
+                ("Revive (:v)", HitTarget::NoticeRevive, true, false),
+                ("Restart (:R)", HitTarget::NoticeRestart, false, false),
+                ("Delete (:rm)", HitTarget::NoticeDelete, false, true),
             ] {
                 let face = if accent {
                     FontFace::MonoBold
@@ -7791,10 +8469,12 @@ impl AppState {
                     ("Ctrl+Shift+B", "Toggle session rail"),
                     ("j / k / ↑ / ↓", "Move in rail (1–9 jump, Home/End/Shift+G, Tab)"),
                     ("h / l / Enter / i", "Fold group / enter terminal"),
-                    ("Space / >", "Send prompt to active session"),
+                    ("Space / Ctrl+A / Esc", "Mark session or group / mark all / clear marks"),
+                    ("Ctrl+Click rail row", "Toggle mark on session or group"),
+                    (">", "Send prompt to marked or active session"),
                     ("n / Shift+T / g / Shift+I", "New session / shell / group / import"),
                     ("Drag rail row", "Reorder sessions or move across groups"),
-                    ("x / v / R / Shift+D / r", "Stop / revive / restart / delete / rename"),
+                    (":x / :v / :R / :rm / :mv / :rn", "Kill / revive / restart / delete / move / rename"),
                     ("Drag / Ctrl+Shift+C", "Select terminal text / copy selection"),
                     ("Ctrl+Shift+V", "Paste clipboard into terminal"),
                     ("Shift+PgUp / PgDn", "Scroll terminal scrollback"),
@@ -11009,5 +11689,356 @@ mod tests {
                 .as_ref()
                 .is_some_and(|c| c.host_id == "gpu" && c.prefix == "~/" && c.entries.len() == 2)
         );
+    }
+
+    fn make_marking_status() -> DaemonStatus {
+        let mut st = DaemonStatus::default();
+        st.hosts.push(HostInfo {
+            id: LOCAL_HOST_ID.into(),
+            ssh: String::new(),
+            state: HostConnectionState::Local,
+            error: None,
+            color: None,
+            home_dir: "/tmp".into(),
+            default_tool: "claude".into(),
+            tools: Vec::new(),
+            auto_connect: true,
+            config_managed: false,
+        });
+        st.groups.push(Group {
+            id: "g1".into(),
+            name: "backend".into(),
+            directory: "/tmp/backend".into(),
+            collapsed: false,
+            host_id: String::new(),
+        });
+        st.groups.push(Group {
+            id: "g2".into(),
+            name: "frontend".into(),
+            directory: "/tmp/frontend".into(),
+            collapsed: true,
+            host_id: String::new(),
+        });
+        let mk_sess = |id: &str, name: &str, gid: &str, status: SessionStatus| Session {
+            id: id.into(),
+            name: name.into(),
+            tool: "claude".into(),
+            group_id: gid.into(),
+            directory: "/tmp".into(),
+            agent_session_id: None,
+            worktree_branch: None,
+            worktree_repo: None,
+            status,
+            summary: String::new(),
+            archived: false,
+            created_at: 1,
+            updated_at: 2,
+            host_id: String::new(),
+        };
+        st.sessions.push(mk_sess("s1", "root-live", "", SessionStatus::Idle));
+        st.sessions
+            .push(mk_sess("s2", "api-live", "g1", SessionStatus::Working));
+        st.sessions
+            .push(mk_sess("s3", "api-dead", "g1", SessionStatus::Dead));
+        st.sessions
+            .push(mk_sess("s4", "web-dead", "g2", SessionStatus::Dead));
+        st
+    }
+
+    #[test]
+    fn marking_space_group_ctrl_a_esc_and_removed_single_key_actions() {
+        let mut app = AppState::new(ThemeKind::Monolith, 1200, 800, 1.0, None);
+        app.connected = true;
+        app.status = make_marking_status();
+        app.rebuild_rail();
+        // Rail: [0]=s1 (root-live), [1]=backend hdr (expanded), [2]=s2, [3]=s3, [4]=frontend hdr (collapsed, has s4)
+        assert_eq!(app.rail_items.len(), 5);
+        app.selected_idx = 0;
+        let _ = app.take_actions();
+
+        // Removed 1-key mutation shortcuts do nothing in Nav.
+        for (key, shift) in [
+            (KEY_X, false),
+            (KEY_V, false),
+            (KEY_R, false),
+            (KEY_R, true),
+            (KEY_D, true),
+        ] {
+            app.handle_key(
+                key,
+                Modifiers {
+                    shift,
+                    ..Default::default()
+                },
+                None,
+            );
+        }
+        assert!(app.take_actions().is_empty());
+        assert!(matches!(app.overlay, Overlay::None));
+
+        // Space on session marks it and steps cursor down to row 1 (backend header).
+        app.handle_key(KEY_SPACE, Modifiers::default(), Some(' '));
+        assert!(app.is_session_marked(LOCAL_HOST_ID, "s1"));
+        assert_eq!(app.selected_idx, 1);
+        assert_eq!(app.visible_marked_count(), 1);
+
+        // Space on expanded group header marks all sessions inside it (s2 + s3) and stays on header.
+        app.handle_key(KEY_SPACE, Modifiers::default(), Some(' '));
+        assert!(app.is_session_marked(LOCAL_HOST_ID, "s2"));
+        assert!(app.is_session_marked(LOCAL_HOST_ID, "s3"));
+        assert_eq!(app.selected_idx, 1);
+        assert_eq!(app.visible_marked_count(), 3);
+
+        // Space again on that group header unmarks s2 + s3 (s1 remains marked).
+        app.handle_key(KEY_SPACE, Modifiers::default(), Some(' '));
+        assert!(!app.is_session_marked(LOCAL_HOST_ID, "s2"));
+        assert!(!app.is_session_marked(LOCAL_HOST_ID, "s3"));
+        assert_eq!(app.visible_marked_count(), 1);
+
+        // Space on collapsed group header (row 4: frontend) marks its hidden child s4.
+        app.selected_idx = 4;
+        app.handle_key(KEY_SPACE, Modifiers::default(), Some(' '));
+        assert!(app.is_session_marked(LOCAL_HOST_ID, "s4"));
+        assert_eq!(app.visible_marked_count(), 2);
+
+        // Ctrl+A marks all visible sessions (s1..s4); pressing again unmarks all.
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Default::default()
+        };
+        app.handle_key(KEY_A, ctrl, None);
+        assert_eq!(app.visible_marked_count(), 4);
+        app.handle_key(KEY_A, ctrl, None);
+        assert_eq!(app.visible_marked_count(), 0);
+
+        // Ctrl+Click on SessionRow toggles mark without entering Term.
+        app.modifiers = ctrl;
+        app.hits.clear();
+        app.hits
+            .push([0.0, 100.0, 200.0, 40.0], HitTarget::SessionRow(0));
+        app.handle_event(WindowEvent::PointerButton {
+            button: BTN_LEFT,
+            pressed: true,
+            x: 50.0,
+            y: 120.0,
+        });
+        assert!(app.is_session_marked(LOCAL_HOST_ID, "s1"));
+        assert_eq!(app.focus, FocusMode::Nav);
+
+        // Esc clears all marks.
+        app.modifiers = Modifiers::default();
+        app.handle_key(KEY_ESC, Modifiers::default(), None);
+        assert_eq!(app.visible_marked_count(), 0);
+    }
+
+    #[test]
+    fn bulk_ex_commands_kill_revive_prompt_move_and_batch_aggregation() {
+        let mut app = AppState::new(ThemeKind::Monolith, 1200, 800, 1.0, None);
+        app.connected = true;
+        app.status = make_marking_status();
+        app.rebuild_rail();
+        let _ = app.take_actions();
+
+        // Mark s1 (live), s2 (live), s3 (dead).
+        app.toggle_mark_session(LOCAL_HOST_ID, "s1");
+        app.toggle_mark_session(LOCAL_HOST_ID, "s2");
+        app.toggle_mark_session(LOCAL_HOST_ID, "s3");
+
+        // CommandBar displays marked count context for Ex and Prompt modes.
+        app.open_command_bar(CmdMode::Ex, "");
+        assert_eq!(app.cmdbar.mode_label, "CMD · 3 marked");
+        app.close_overlay();
+        app.open_command_bar(CmdMode::Prompt, "");
+        assert_eq!(app.cmdbar.mode_label, "SEND · 3 marked");
+        app.close_overlay();
+
+        // Explicit session arg (:kill s1) overrides marks and preserves them.
+        app.execute_command_bar(CmdMode::Ex, "kill s1");
+        let explicit = app.take_actions();
+        assert_eq!(explicit.len(), 1);
+        assert!(matches!(
+            &explicit[0],
+            UiAction::Rpc(Request::KillSession { session_id, .. }) if session_id == "s1"
+        ));
+        assert_eq!(app.visible_marked_count(), 3);
+
+        // Single-target commands reject >1 marked and preserve marks.
+        app.execute_command_bar(CmdMode::Ex, "rename nope");
+        assert!(app.take_actions().is_empty());
+        assert_eq!(app.visible_marked_count(), 3);
+        app.execute_command_bar(CmdMode::Ex, "diff");
+        assert!(app.take_actions().is_empty());
+        assert_eq!(app.visible_marked_count(), 3);
+
+        // Bulk :kill acts only on live targets (s1, s2), skips s3, clears marks, aggregates toast.
+        app.execute_command_bar(CmdMode::Ex, "kill");
+        let kill_rpcs = app.take_actions();
+        assert_eq!(kill_rpcs.len(), 2);
+        assert_eq!(app.visible_marked_count(), 0);
+        app.handle_response(Response::Ok {
+            message: "killed".into(),
+        });
+        app.handle_response(Response::Ok {
+            message: "killed".into(),
+        });
+        let toast = app.toast.as_ref().expect("summary toast");
+        assert_eq!(toast.tag, "KILL");
+        assert_eq!(toast.detail, "killed 2 sessions (1 already stopped)");
+
+        // 0-applicable :revive on all-live marks keeps marks intact.
+        app.toggle_mark_session(LOCAL_HOST_ID, "s1");
+        app.toggle_mark_session(LOCAL_HOST_ID, "s2");
+        app.execute_command_bar(CmdMode::Ex, "revive");
+        assert!(app.take_actions().is_empty());
+        assert_eq!(app.visible_marked_count(), 2);
+
+        // Bulk :revive on mixed (s1 live, s3 dead, s4 dead) suppresses focus switch to Term.
+        app.clear_marks();
+        app.toggle_mark_session(LOCAL_HOST_ID, "s1");
+        app.toggle_mark_session(LOCAL_HOST_ID, "s3");
+        app.toggle_mark_session(LOCAL_HOST_ID, "s4");
+        app.focus = FocusMode::Nav;
+        app.execute_command_bar(CmdMode::Ex, "revive");
+        let revive_rpcs = app.take_actions();
+        assert_eq!(revive_rpcs.len(), 2);
+        assert_eq!(app.visible_marked_count(), 0);
+        let mut s3_alive = app.status.sessions[2].clone();
+        s3_alive.status = SessionStatus::Idle;
+        let mut s4_alive = app.status.sessions[3].clone();
+        s4_alive.status = SessionStatus::Idle;
+        app.handle_response(Response::Session(Box::new(s3_alive)));
+        app.handle_response(Response::Session(Box::new(s4_alive)));
+        assert_eq!(app.focus, FocusMode::Nav);
+        let toast = app.toast.as_ref().expect("revive summary");
+        assert_eq!(toast.tag, "REVIVE");
+        assert_eq!(toast.detail, "revived 2 sessions (1 already running)");
+        let _ = app.take_actions();
+
+        // Bulk > Prompt sends only to alive marked targets.
+        app.status.sessions[3].status = SessionStatus::Dead;
+        app.toggle_mark_session(LOCAL_HOST_ID, "s1");
+        app.toggle_mark_session(LOCAL_HOST_ID, "s4");
+        app.execute_command_bar(CmdMode::Prompt, "run tests");
+        let prompt_rpcs = app.take_actions();
+        assert_eq!(prompt_rpcs.len(), 1);
+        assert!(matches!(
+            &prompt_rpcs[0],
+            UiAction::Rpc(Request::SendPrompt { session_id, prompt, .. })
+                if session_id == "s1" && prompt == "run tests"
+        ));
+        assert_eq!(app.visible_marked_count(), 0);
+        app.handle_response(Response::Ok {
+            message: "sent".into(),
+        });
+        assert_eq!(
+            app.toast.as_ref().map(|t| t.detail.as_str()),
+            Some("sent prompt to 1 session (1 not running)")
+        );
+
+        // Bulk :move moves all marked sessions and aggregates responses.
+        app.toggle_mark_session(LOCAL_HOST_ID, "s1");
+        app.toggle_mark_session(LOCAL_HOST_ID, "s4");
+        app.execute_command_bar(CmdMode::Ex, "move backend");
+        let move_rpcs = app.take_actions();
+        assert_eq!(move_rpcs.len(), 2);
+        assert!(move_rpcs.iter().all(|a| matches!(
+            a,
+            UiAction::Rpc(Request::MoveSession { group_id, .. }) if group_id == "g1"
+        )));
+        assert_eq!(app.visible_marked_count(), 0);
+
+        // Bare :rn with 1 marked session opens the Rename modal for that session.
+        app.toggle_mark_session(LOCAL_HOST_ID, "s2");
+        app.execute_command_bar(CmdMode::Ex, "rn");
+        assert!(matches!(
+            &app.overlay,
+            Overlay::Rename { target_id, is_group: false, .. } if target_id == "s2"
+        ));
+    }
+
+    #[test]
+    fn bulk_rm_restart_confirmations_visibility_and_render_smoke() {
+        let mut app = AppState::new(ThemeKind::Monolith, 1200, 800, 1.0, None);
+        app.connected = true;
+        app.status = make_multi_host_status();
+        app.rebuild_rail();
+        let _ = app.take_actions();
+
+        // Mark local s-loc and remote gpu s-gpu, then hide gpu host -> only s-loc visible.
+        app.toggle_mark_session(LOCAL_HOST_ID, "s-loc");
+        app.toggle_mark_session("gpu", "s-gpu");
+        assert_eq!(app.visible_marked_count(), 2);
+        app.hidden_hosts.insert("gpu".into());
+        app.rebuild_rail();
+        assert_eq!(app.visible_marked_count(), 1);
+
+        // Restore visibility and test :rm confirm cancel vs confirm execute.
+        app.hidden_hosts.clear();
+        app.rebuild_rail();
+        assert_eq!(app.visible_marked_count(), 2);
+        app.execute_command_bar(CmdMode::Ex, "rm");
+        assert!(matches!(
+            &app.overlay,
+            Overlay::ConfirmAction {
+                kind: ConfirmKind::DeleteSessions { targets, clear_marks: true },
+                ..
+            } if targets.len() == 2
+        ));
+        // Cancel keeps marks.
+        app.handle_key(KEY_ESC, Modifiers::default(), None);
+        assert!(matches!(app.overlay, Overlay::None));
+        assert_eq!(app.visible_marked_count(), 2);
+
+        // Confirm emits 2 DeleteSession RPCs and clears marks.
+        app.execute_command_bar(CmdMode::Ex, "rm");
+        app.handle_key(KEY_Y, Modifiers::default(), Some('y'));
+        let del_rpcs = app.take_actions();
+        assert_eq!(del_rpcs.len(), 2);
+        assert!(
+            del_rpcs
+                .iter()
+                .all(|a| matches!(a, UiAction::Rpc(Request::DeleteSession { .. })))
+        );
+        assert_eq!(app.visible_marked_count(), 0);
+
+        // :restart on all-dead marked sessions runs immediately without confirmation.
+        app.status.sessions[0].status = SessionStatus::Dead;
+        app.status.sessions[1].status = SessionStatus::Dead;
+        app.toggle_mark_session(LOCAL_HOST_ID, "s-loc");
+        app.toggle_mark_session("gpu", "s-gpu");
+        app.execute_command_bar(CmdMode::Ex, "restart");
+        assert!(matches!(app.overlay, Overlay::None));
+        let restart_rpcs = app.take_actions();
+        assert_eq!(restart_rpcs.len(), 2);
+        assert_eq!(app.visible_marked_count(), 0);
+
+        // :restart when any marked session is live opens confirmation modal.
+        app.status.sessions[0].status = SessionStatus::Idle;
+        app.toggle_mark_session(LOCAL_HOST_ID, "s-loc");
+        app.toggle_mark_session("gpu", "s-gpu");
+        app.execute_command_bar(CmdMode::Ex, "restart");
+        assert!(matches!(
+            &app.overlay,
+            Overlay::ConfirmAction {
+                kind: ConfirmKind::RestartSessions { targets, clear_marks: true },
+                ..
+            } if targets.len() == 2
+        ));
+        app.handle_key(KEY_ESC, Modifiers::default(), None);
+
+        // Render smoke test with marked sessions + collapsed group mark badge + bottom dock pill.
+        app.status.groups[0].collapsed = true;
+        app.rebuild_rail();
+        let mut text = TextEngine::new();
+        let mut dl = DrawList::new(16384);
+        app.build_draw_list(&mut text, &mut dl, None);
+        assert!(dl.prims.len() > 10);
+
+        // Deleted sessions are auto-pruned from marked_sessions on Status update.
+        let mut pruned_status = app.status.clone();
+        pruned_status.sessions.retain(|s| s.id != "s-loc");
+        app.handle_response(Response::Status(Box::new(pruned_status)));
+        assert!(!app.is_session_marked(LOCAL_HOST_ID, "s-loc"));
+        assert!(app.is_session_marked("gpu", "s-gpu"));
     }
 }

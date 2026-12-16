@@ -2286,7 +2286,7 @@ async fn handle_local_request(
                 };
 
                 let mut status = SessionStatus::Dead;
-                let mut summary = "Imported · press v to resume".to_owned();
+                let mut summary = "Imported · run :revive (:v) to resume".to_owned();
                 let mut launched = false;
 
                 if launch {

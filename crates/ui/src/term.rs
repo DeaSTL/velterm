@@ -261,6 +261,7 @@ impl EmbeddedTerm {
     /// Connects to `veltermd` over `$XDG_RUNTIME_DIR/velterm.sock` and upgrades the connection
     /// into a live framed binary PTY attach stream for `session_id`.
     pub fn attach(
+        host_id: Option<String>,
         session_id: &str,
         cols: u16,
         rows: u16,
@@ -274,6 +275,7 @@ impl EmbeddedTerm {
         stream.set_read_timeout(Some(ATTACH_HANDSHAKE_TIMEOUT))?;
         stream.set_write_timeout(Some(ATTACH_HANDSHAKE_TIMEOUT))?;
         let req = Request::Attach {
+            host_id,
             session_id: session_id.to_owned(),
             cols,
             rows,

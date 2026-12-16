@@ -4,7 +4,7 @@
 //! calls never block `ping` or concurrent MCP tool invocations. Zero Tokio or heavy SDK bloat.
 
 use crate::{connect_or_spawn, resolve_dir, send_request};
-use velterm_core::model::{DiffLineKind, SessionDiff, SessionStatus};
+use velterm_core::model::{DiffLineKind, SessionDiff, SessionStatus, is_local_host, normalize_host_id};
 use velterm_core::protocol::{
     BoundedLine, IPC_MAX_LINE_BYTES, Request, Response, read_bounded_line,
 };
@@ -340,12 +340,19 @@ fn annotations(read_only: bool, destructive: bool, idempotent: bool) -> Value {
 fn tool_definitions() -> Value {
     json!([
         {
+            "name": "list_hosts",
+            "description": "List local and configured remote SSH hosts with their connection status, home directory, and installed tools.",
+            "annotations": annotations(true, false, true),
+            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
+        },
+        {
             "name": "list_sessions",
-            "description": "List managed agent and shell sessions with their live status, tool, group, directory, and latest summary. Archived sessions are excluded by default.",
+            "description": "List managed agent and shell sessions with their live status, tool, host, group, directory, and latest summary. Archived sessions are excluded by default.",
             "annotations": annotations(true, false, true),
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "host": { "type": "string", "description": "Optional host ID filter (e.g. 'local' or remote SSH host alias)" },
                     "group": { "type": "string", "description": "Optional group ID, group name, or 'root' for ungrouped sessions" },
                     "status": {
                         "type": "string",
@@ -365,18 +372,25 @@ fn tool_definitions() -> Value {
             "name": "list_tools",
             "description": "List installed agent CLI tools, the configured default tool, and saved prompt templates available for create_session.",
             "annotations": annotations(true, false, true),
-            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "host": { "type": "string", "description": "Optional host ID to query tools on (defaults to local)" }
+                },
+                "additionalProperties": false
+            }
         },
         {
             "name": "create_session",
-            "description": "Spawn a new agent or shell session inside veltermd's native PTY multiplexer.",
+            "description": "Spawn a new agent or shell session inside veltermd's native PTY multiplexer (locally or on a connected remote SSH host).",
             "annotations": annotations(false, false, false),
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "host": { "type": "string", "description": "Optional host ID (defaults to local)" },
                     "name": { "type": "string", "description": "Short kebab-case session name" },
                     "tool": { "type": "string", "description": "CLI tool (claude, agy, opencode, codex, gemini, grok, shell)" },
-                    "directory": { "type": "string", "description": "Working directory path" },
+                    "directory": { "type": "string", "description": "Working directory path (on the target host)" },
                     "group": { "type": "string", "description": "Group name or ID" },
                     "prompt": { "type": "string", "description": "Optional initial task prompt" },
                     "saved": { "type": "string", "description": "Optional saved prompt template name (use list_tools to discover)" },
@@ -396,7 +410,8 @@ fn tool_definitions() -> Value {
                 "type": "object",
                 "required": ["session_id", "message"],
                 "properties": {
-                    "session_id": { "type": "string", "description": "Session ID or name" },
+                    "host": { "type": "string", "description": "Optional host ID (or pass host/session_id)" },
+                    "session_id": { "type": "string", "description": "Session ID, name, or host/session" },
                     "message": { "type": "string", "description": "Prompt text to send" }
                 }
             }
@@ -409,7 +424,8 @@ fn tool_definitions() -> Value {
                 "type": "object",
                 "required": ["session_id", "keys"],
                 "properties": {
-                    "session_id": { "type": "string", "description": "Session ID or name" },
+                    "host": { "type": "string", "description": "Optional host ID" },
+                    "session_id": { "type": "string", "description": "Session ID, name, or host/session" },
                     "keys": {
                         "type": "array",
                         "minItems": 1,
@@ -427,7 +443,8 @@ fn tool_definitions() -> Value {
                 "type": "object",
                 "required": ["session_id"],
                 "properties": {
-                    "session_id": { "type": "string", "description": "Session ID or name" },
+                    "host": { "type": "string", "description": "Optional host ID" },
+                    "session_id": { "type": "string", "description": "Session ID, name, or host/session" },
                     "lines": {
                         "type": "integer",
                         "minimum": 1,
@@ -458,7 +475,8 @@ fn tool_definitions() -> Value {
                 "type": "object",
                 "required": ["session_id"],
                 "properties": {
-                    "session_id": { "type": "string", "description": "Session ID or name" },
+                    "host": { "type": "string", "description": "Optional host ID" },
+                    "session_id": { "type": "string", "description": "Session ID, name, or host/session" },
                     "until": {
                         "type": "array",
                         "items": { "type": "string", "enum": SESSION_STATUS_ENUM },
@@ -482,7 +500,8 @@ fn tool_definitions() -> Value {
                 "type": "object",
                 "required": ["session_id"],
                 "properties": {
-                    "session_id": { "type": "string", "description": "Session ID or name" },
+                    "host": { "type": "string", "description": "Optional host ID" },
+                    "session_id": { "type": "string", "description": "Session ID, name, or host/session" },
                     "max_bytes": {
                         "type": "integer",
                         "minimum": 1,
@@ -500,7 +519,10 @@ fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "required": ["session_id"],
-                "properties": { "session_id": { "type": "string" } }
+                "properties": {
+                    "host": { "type": "string" },
+                    "session_id": { "type": "string" }
+                }
             }
         },
         {
@@ -510,7 +532,10 @@ fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "required": ["session_id"],
-                "properties": { "session_id": { "type": "string" } }
+                "properties": {
+                    "host": { "type": "string" },
+                    "session_id": { "type": "string" }
+                }
             }
         },
         {
@@ -520,7 +545,10 @@ fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "required": ["session_id"],
-                "properties": { "session_id": { "type": "string" } }
+                "properties": {
+                    "host": { "type": "string" },
+                    "session_id": { "type": "string" }
+                }
             }
         },
         {
@@ -531,6 +559,7 @@ fn tool_definitions() -> Value {
                 "type": "object",
                 "required": ["name"],
                 "properties": {
+                    "host": { "type": "string" },
                     "session_id": { "type": "string" },
                     "name": { "type": "string" }
                 }
@@ -544,6 +573,7 @@ fn tool_definitions() -> Value {
                 "type": "object",
                 "required": ["session_id", "group_id"],
                 "properties": {
+                    "host": { "type": "string" },
                     "session_id": { "type": "string", "description": "Session ID or name" },
                     "group_id": { "type": "string", "description": "Target group ID, group name, or 'root'/'' for ungrouped" }
                 }
@@ -557,6 +587,7 @@ fn tool_definitions() -> Value {
                 "type": "object",
                 "required": ["session_id", "archived"],
                 "properties": {
+                    "host": { "type": "string" },
                     "session_id": { "type": "string", "description": "Session ID or name" },
                     "archived": { "type": "boolean", "description": "True to archive, false to unarchive" }
                 }
@@ -570,6 +601,7 @@ fn tool_definitions() -> Value {
                 "type": "object",
                 "required": ["session_id"],
                 "properties": {
+                    "host": { "type": "string" },
                     "session_id": { "type": "string", "description": "Session ID or name" }
                 }
             }
@@ -581,14 +613,23 @@ fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "required": ["session_id"],
-                "properties": { "session_id": { "type": "string" } }
+                "properties": {
+                    "host": { "type": "string" },
+                    "session_id": { "type": "string" }
+                }
             }
         },
         {
             "name": "list_groups",
             "description": "List all project groups.",
             "annotations": annotations(true, false, true),
-            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "host": { "type": "string", "description": "Optional host ID filter" }
+                },
+                "additionalProperties": false
+            }
         },
         {
             "name": "create_group",
@@ -598,6 +639,7 @@ fn tool_definitions() -> Value {
                 "type": "object",
                 "required": ["name"],
                 "properties": {
+                    "host": { "type": "string" },
                     "name": { "type": "string" },
                     "directory": { "type": "string" }
                 }
@@ -611,6 +653,7 @@ fn tool_definitions() -> Value {
                 "type": "object",
                 "required": ["group_id", "name"],
                 "properties": {
+                    "host": { "type": "string" },
                     "group_id": { "type": "string", "description": "Group ID or current name" },
                     "name": { "type": "string", "description": "New group name" }
                 }
@@ -623,16 +666,20 @@ fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "required": ["group_id"],
-                "properties": { "group_id": { "type": "string" } }
+                "properties": {
+                    "host": { "type": "string" },
+                    "group_id": { "type": "string" }
+                }
             }
         },
         {
             "name": "discover_external_sessions",
-            "description": "Discover recent local Claude Code (claude) and Antigravity (agy) sessions that can be imported into velterm.",
+            "description": "Discover recent Claude Code (claude) and Antigravity (agy) sessions that can be imported into velterm.",
             "annotations": annotations(true, false, true),
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "host": { "type": "string", "description": "Optional host ID (defaults to local)" },
                     "tool": {
                         "type": "string",
                         "enum": ["claude", "agy"],
@@ -660,6 +707,7 @@ fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "host": { "type": "string", "description": "Optional host ID (defaults to local)" },
                     "tool": {
                         "type": "string",
                         "enum": ["claude", "agy"],
@@ -811,13 +859,19 @@ fn opt_str_array_arg(
 
 #[derive(Debug)]
 enum ToolPlan {
+    ListHosts,
     ListSessions {
+        host: Option<String>,
         group: Option<String>,
         status: Option<SessionStatus>,
         include_archived: bool,
     },
-    ListTools,
-    ListGroups,
+    ListTools {
+        host: Option<String>,
+    },
+    ListGroups {
+        host: Option<String>,
+    },
     ReadSession {
         req: Request,
         max_bytes: usize,
@@ -827,6 +881,7 @@ enum ToolPlan {
         max_bytes: usize,
     },
     ImportSessions {
+        host_id: Option<String>,
         tool: Option<String>,
         limit: usize,
         ids: Vec<String>,
@@ -841,7 +896,10 @@ enum ToolPlan {
 
 fn build_tool_plan(name: &str, raw_args: &Value) -> std::result::Result<ToolPlan, RpcErr> {
     let args = args_map(raw_args)?;
+    let host_id = opt_str_arg(args, "host")?;
+    let is_remote = host_id.as_deref().is_some_and(|h| !is_local_host(h));
     match name {
+        "list_hosts" => Ok(ToolPlan::ListHosts),
         "list_sessions" => {
             let group = opt_str_arg(args, "group")?;
             let status = match opt_str_arg(args, "status")? {
@@ -858,27 +916,33 @@ fn build_tool_plan(name: &str, raw_args: &Value) -> std::result::Result<ToolPlan
             };
             let include_archived = opt_bool_arg(args, "include_archived", false)?;
             Ok(ToolPlan::ListSessions {
+                host: host_id,
                 group,
                 status,
                 include_archived,
             })
         }
-        "list_tools" => Ok(ToolPlan::ListTools),
-        "list_groups" => Ok(ToolPlan::ListGroups),
+        "list_tools" => Ok(ToolPlan::ListTools { host: host_id }),
+        "list_groups" => Ok(ToolPlan::ListGroups { host: host_id }),
         "create_session" => {
             let group = opt_str_arg(args, "group")?;
-            let directory = opt_str_arg(args, "directory")?
-                .map(|d| resolve_dir(&d))
-                .or_else(|| {
-                    if group.is_none() {
-                        std::env::current_dir()
-                            .ok()
-                            .map(|p| p.to_string_lossy().into_owned())
-                    } else {
-                        None
-                    }
-                });
+            let directory = if is_remote {
+                opt_str_arg(args, "directory")?
+            } else {
+                opt_str_arg(args, "directory")?
+                    .map(|d| resolve_dir(&d))
+                    .or_else(|| {
+                        if group.is_none() {
+                            std::env::current_dir()
+                                .ok()
+                                .map(|p| p.to_string_lossy().into_owned())
+                        } else {
+                            None
+                        }
+                    })
+            };
             let req = Request::CreateSession {
+                host_id,
                 name: opt_str_arg(args, "name")?,
                 tool: opt_str_arg(args, "tool")?,
                 directory,
@@ -894,6 +958,7 @@ fn build_tool_plan(name: &str, raw_args: &Value) -> std::result::Result<ToolPlan
             let msg = req_str_arg(args, "message")?;
             Ok(ToolPlan::Standard {
                 req: Request::SendPrompt {
+                    host_id,
                     session_id: sid,
                     prompt: msg,
                 },
@@ -912,6 +977,7 @@ fn build_tool_plan(name: &str, raw_args: &Value) -> std::result::Result<ToolPlan
             }
             Ok(ToolPlan::Standard {
                 req: Request::SendKeys {
+                    host_id,
                     session_id: sid,
                     keys,
                 },
@@ -931,6 +997,7 @@ fn build_tool_plan(name: &str, raw_args: &Value) -> std::result::Result<ToolPlan
             )? as usize;
             Ok(ToolPlan::ReadSession {
                 req: Request::ReadPane {
+                    host_id,
                     session_id: sid,
                     lines,
                     ansi,
@@ -952,11 +1019,12 @@ fn build_tool_plan(name: &str, raw_args: &Value) -> std::result::Result<ToolPlan
             let timeout_s = opt_u64_arg(args, "timeout_s", 60, 1, 300)?;
             Ok(ToolPlan::Standard {
                 req: Request::WaitSession {
+                    host_id,
                     session_id: sid,
                     until,
                     timeout_secs: timeout_s,
                 },
-                timeout: Some(Duration::from_secs(timeout_s + 5)),
+                timeout: Some(Duration::from_secs(timeout_s + 10)),
             })
         }
         "get_diff" => {
@@ -969,28 +1037,40 @@ fn build_tool_plan(name: &str, raw_args: &Value) -> std::result::Result<ToolPlan
                 MAX_DIFF_MAX_BYTES as u64,
             )? as usize;
             Ok(ToolPlan::GetDiff {
-                req: Request::GetDiff { session_id: sid },
+                req: Request::GetDiff {
+                    host_id,
+                    session_id: sid,
+                },
                 max_bytes,
             })
         }
         "kill_session" => {
             let sid = req_str_arg(args, "session_id")?;
             Ok(ToolPlan::Standard {
-                req: Request::KillSession { session_id: sid },
+                req: Request::KillSession {
+                    host_id,
+                    session_id: sid,
+                },
                 timeout: None,
             })
         }
         "revive_session" => {
             let sid = req_str_arg(args, "session_id")?;
             Ok(ToolPlan::Standard {
-                req: Request::ReviveSession { session_id: sid },
+                req: Request::ReviveSession {
+                    host_id,
+                    session_id: sid,
+                },
                 timeout: None,
             })
         }
         "restart_session" => {
             let sid = req_str_arg(args, "session_id")?;
             Ok(ToolPlan::Standard {
-                req: Request::RestartSession { session_id: sid },
+                req: Request::RestartSession {
+                    host_id,
+                    session_id: sid,
+                },
                 timeout: None,
             })
         }
@@ -1005,6 +1085,7 @@ fn build_tool_plan(name: &str, raw_args: &Value) -> std::result::Result<ToolPlan
             let new_name = req_str_arg(args, "name")?;
             Ok(ToolPlan::Standard {
                 req: Request::RenameSession {
+                    host_id,
                     session_id: sid,
                     name: new_name,
                 },
@@ -1021,6 +1102,7 @@ fn build_tool_plan(name: &str, raw_args: &Value) -> std::result::Result<ToolPlan
             };
             Ok(ToolPlan::Standard {
                 req: Request::MoveSession {
+                    host_id,
                     session_id: sid,
                     group_id,
                 },
@@ -1032,6 +1114,7 @@ fn build_tool_plan(name: &str, raw_args: &Value) -> std::result::Result<ToolPlan
             let archived = req_bool_arg(args, "archived")?;
             Ok(ToolPlan::Standard {
                 req: Request::ArchiveSession {
+                    host_id,
                     session_id: sid,
                     archived,
                 },
@@ -1042,6 +1125,7 @@ fn build_tool_plan(name: &str, raw_args: &Value) -> std::result::Result<ToolPlan
             let sid = req_str_arg(args, "session_id")?;
             Ok(ToolPlan::Standard {
                 req: Request::Show {
+                    host_id,
                     session_id: Some(sid),
                 },
                 timeout: None,
@@ -1050,17 +1134,25 @@ fn build_tool_plan(name: &str, raw_args: &Value) -> std::result::Result<ToolPlan
         "delete_session" => {
             let sid = req_str_arg(args, "session_id")?;
             Ok(ToolPlan::Standard {
-                req: Request::DeleteSession { session_id: sid },
+                req: Request::DeleteSession {
+                    host_id,
+                    session_id: sid,
+                },
                 timeout: None,
             })
         }
         "create_group" => {
             let gname = req_str_arg(args, "name")?;
-            let dir = opt_str_arg(args, "directory")?
-                .map(|d| resolve_dir(&d))
-                .unwrap_or_default();
+            let dir = if is_remote {
+                opt_str_arg(args, "directory")?.unwrap_or_default()
+            } else {
+                opt_str_arg(args, "directory")?
+                    .map(|d| resolve_dir(&d))
+                    .unwrap_or_default()
+            };
             Ok(ToolPlan::Standard {
                 req: Request::CreateGroup {
+                    host_id,
                     name: gname,
                     directory: dir,
                 },
@@ -1072,6 +1164,7 @@ fn build_tool_plan(name: &str, raw_args: &Value) -> std::result::Result<ToolPlan
             let gname = req_str_arg(args, "name")?;
             Ok(ToolPlan::Standard {
                 req: Request::RenameGroup {
+                    host_id,
                     group_id: gid,
                     name: gname,
                 },
@@ -1081,7 +1174,10 @@ fn build_tool_plan(name: &str, raw_args: &Value) -> std::result::Result<ToolPlan
         "delete_group" => {
             let gid = req_str_arg(args, "group_id")?;
             Ok(ToolPlan::Standard {
-                req: Request::DeleteGroup { group_id: gid },
+                req: Request::DeleteGroup {
+                    host_id,
+                    group_id: gid,
+                },
                 timeout: None,
             })
         }
@@ -1091,6 +1187,7 @@ fn build_tool_plan(name: &str, raw_args: &Value) -> std::result::Result<ToolPlan
             let exclude_imported = opt_bool_arg(args, "exclude_imported", false)?;
             Ok(ToolPlan::Standard {
                 req: Request::DiscoverExternal {
+                    host_id,
                     tool,
                     limit,
                     exclude_imported,
@@ -1105,6 +1202,7 @@ fn build_tool_plan(name: &str, raw_args: &Value) -> std::result::Result<ToolPlan
             let group_id = opt_str_arg(args, "group")?;
             let launch = opt_bool_arg(args, "launch", false)?;
             Ok(ToolPlan::ImportSessions {
+                host_id,
                 tool,
                 limit,
                 ids,
@@ -1116,10 +1214,16 @@ fn build_tool_plan(name: &str, raw_args: &Value) -> std::result::Result<ToolPlan
     }
 }
 
-fn import_discover_request(tool: Option<String>, limit: usize, ids: &[String]) -> Request {
+fn import_discover_request(
+    host_id: Option<String>,
+    tool: Option<String>,
+    limit: usize,
+    ids: &[String],
+) -> Request {
     let exclude_imported = ids.is_empty();
     let fetch_limit = if ids.is_empty() { limit } else { 200 };
     Request::DiscoverExternal {
+        host_id,
         tool,
         limit: fetch_limit,
         exclude_imported,
@@ -1133,33 +1237,59 @@ fn execute_tool_plan(plan: ToolPlan) -> std::result::Result<(String, bool), RpcE
     };
 
     match plan {
+        ToolPlan::ListHosts => match send_request(&mut conn, &Request::Status) {
+            Ok(Response::Error { message }) => Ok((message, true)),
+            Ok(Response::Status(st)) => {
+                let val = serde_json::to_string(&st.hosts).unwrap_or_else(|_| "[]".into());
+                Ok((val, false))
+            }
+            Ok(_) => Ok(("unexpected daemon response".into(), true)),
+            Err(e) => Ok((format!("daemon RPC failed: {e:#}"), true)),
+        },
         ToolPlan::ListSessions {
+            host,
             group,
             status,
             include_archived,
         } => match send_request(&mut conn, &Request::Status) {
             Ok(Response::Error { message }) => Ok((message, true)),
             Ok(Response::Status(st)) => {
-                let resolved_group_id = group.as_deref().map(|g| {
+                let norm_host = host.as_deref().map(normalize_host_id);
+                let resolved_group_ids: Option<Vec<String>> = group.as_deref().map(|g| {
                     if g.eq_ignore_ascii_case("root") {
-                        String::new()
+                        vec![String::new()]
                     } else {
-                        st.groups
+                        let mut ids: Vec<String> = st
+                            .groups
                             .iter()
-                            .find(|gr| gr.id == g || gr.name.eq_ignore_ascii_case(g))
+                            .filter(|gr| {
+                                norm_host
+                                    .as_deref()
+                                    .is_none_or(|h| gr.effective_host().eq_ignore_ascii_case(h))
+                            })
+                            .filter(|gr| gr.id == g || gr.name.eq_ignore_ascii_case(g))
                             .map(|gr| gr.id.clone())
-                            .unwrap_or_else(|| g.to_owned())
+                            .collect();
+                        if ids.is_empty() {
+                            ids.push(g.to_owned());
+                        }
+                        ids
                     }
                 });
                 let filtered: Vec<_> = st
                     .sessions
                     .iter()
                     .filter(|s| include_archived || !s.archived)
+                    .filter(|s| {
+                        norm_host
+                            .as_deref()
+                            .is_none_or(|h| s.effective_host().eq_ignore_ascii_case(h))
+                    })
                     .filter(|s| status.is_none_or(|want| s.status == want))
                     .filter(|s| {
-                        resolved_group_id
+                        resolved_group_ids
                             .as_deref()
-                            .is_none_or(|gid| s.group_id == gid)
+                            .is_none_or(|gids| gids.contains(&s.group_id))
                     })
                     .collect();
                 let val = serde_json::to_string(&filtered).unwrap_or_else(|_| "[]".into());
@@ -1168,12 +1298,21 @@ fn execute_tool_plan(plan: ToolPlan) -> std::result::Result<(String, bool), RpcE
             Ok(_) => Ok(("unexpected daemon response".into(), true)),
             Err(e) => Ok((format!("daemon RPC failed: {e:#}"), true)),
         },
-        ToolPlan::ListTools => match send_request(&mut conn, &Request::Status) {
+        ToolPlan::ListTools { host } => match send_request(&mut conn, &Request::Status) {
             Ok(Response::Error { message }) => Ok((message, true)),
             Ok(Response::Status(st)) => {
-                let installed: Vec<_> = st.tools.iter().filter(|t| t.installed).collect();
+                let (default_tool, tools_slice) = if let Some(h) = host.as_deref() {
+                    if let Some(hi) = st.find_host(h) {
+                        (hi.default_tool.as_str(), hi.tools.as_slice())
+                    } else {
+                        return Ok((format!("host not found: {h}"), true));
+                    }
+                } else {
+                    (st.default_tool.as_str(), st.tools.as_slice())
+                };
+                let installed: Vec<_> = tools_slice.iter().filter(|t| t.installed).collect();
                 let payload = json!({
-                    "default_tool": st.default_tool,
+                    "default_tool": default_tool,
                     "tools": installed,
                     "saved_prompts": st.saved_prompts,
                 });
@@ -1183,10 +1322,20 @@ fn execute_tool_plan(plan: ToolPlan) -> std::result::Result<(String, bool), RpcE
             Ok(_) => Ok(("unexpected daemon response".into(), true)),
             Err(e) => Ok((format!("daemon RPC failed: {e:#}"), true)),
         },
-        ToolPlan::ListGroups => match send_request(&mut conn, &Request::Status) {
+        ToolPlan::ListGroups { host } => match send_request(&mut conn, &Request::Status) {
             Ok(Response::Error { message }) => Ok((message, true)),
             Ok(Response::Status(st)) => {
-                let val = serde_json::to_string(&st.groups).unwrap_or_else(|_| "[]".into());
+                let norm_host = host.as_deref().map(normalize_host_id);
+                let groups: Vec<_> = st
+                    .groups
+                    .iter()
+                    .filter(|g| {
+                        norm_host
+                            .as_deref()
+                            .is_none_or(|h| g.effective_host().eq_ignore_ascii_case(h))
+                    })
+                    .collect();
+                let val = serde_json::to_string(&groups).unwrap_or_else(|_| "[]".into());
                 Ok((val, false))
             }
             Ok(_) => Ok(("unexpected daemon response".into(), true)),
@@ -1198,6 +1347,7 @@ fn execute_tool_plan(plan: ToolPlan) -> std::result::Result<(String, bool), RpcE
                 session_id,
                 status,
                 content,
+                ..
             }) => Ok((
                 format_pane_output(&session_id, status, &content, max_bytes),
                 false,
@@ -1218,15 +1368,16 @@ fn execute_tool_plan(plan: ToolPlan) -> std::result::Result<(String, bool), RpcE
             Err(e) => Ok((format!("daemon RPC failed: {e:#}"), true)),
         },
         ToolPlan::ImportSessions {
+            host_id,
             tool,
             limit,
             ids,
             group_id,
             launch,
         } => {
-            let disc_req = import_discover_request(tool, limit, &ids);
+            let disc_req = import_discover_request(host_id.clone(), tool, limit, &ids);
             let disc = match send_request(&mut conn, &disc_req) {
-                Ok(Response::ExternalSessions { sessions }) => sessions,
+                Ok(Response::ExternalSessions { sessions, .. }) => sessions,
                 Ok(Response::Error { message }) => return Ok((message, true)),
                 Ok(_) => return Ok(("unexpected daemon response".into(), true)),
                 Err(e) => return Ok((format!("discover RPC failed: {e:#}"), true)),
@@ -1254,6 +1405,7 @@ fn execute_tool_plan(plan: ToolPlan) -> std::result::Result<(String, bool), RpcE
             match send_request(
                 &mut conn,
                 &Request::ImportSessions {
+                    host_id,
                     items,
                     group_id,
                     launch,
@@ -1442,6 +1594,7 @@ mod tests {
             .map(|t| t["name"].as_str().unwrap())
             .collect();
         for expected in [
+            "list_hosts",
             "send_keys",
             "get_diff",
             "list_tools",
@@ -1513,7 +1666,12 @@ mod tests {
         .unwrap();
         match plan {
             ToolPlan::Standard {
-                req: Request::MoveSession { session_id, group_id },
+                req:
+                    Request::MoveSession {
+                        host_id: None,
+                        session_id,
+                        group_id,
+                    },
                 ..
             } => {
                 assert_eq!(session_id, "abc");
@@ -1524,32 +1682,35 @@ mod tests {
 
         let imp = build_tool_plan(
             "import_sessions",
-            &json!({"tool": "claude", "limit": 9999, "group": "work", "launch": true}),
+            &json!({"host": "linux-box", "tool": "claude", "limit": 9999, "group": "work", "launch": true}),
         )
         .unwrap();
         match imp {
             ToolPlan::ImportSessions {
+                host_id,
                 tool,
                 limit,
                 ids,
                 group_id,
                 launch,
             } => {
+                assert_eq!(host_id.as_deref(), Some("linux-box"));
                 assert_eq!(tool.as_deref(), Some("claude"));
                 assert_eq!(limit, 200);
                 assert!(ids.is_empty());
                 assert_eq!(group_id.as_deref(), Some("work"));
                 assert!(launch);
                 assert!(matches!(
-                    import_discover_request(tool.clone(), limit, &ids),
+                    import_discover_request(host_id.clone(), tool.clone(), limit, &ids),
                     Request::DiscoverExternal {
+                        host_id: Some(ref h),
                         limit: 200,
                         exclude_imported: true,
                         ..
-                    }
+                    } if h == "linux-box"
                 ));
                 assert!(matches!(
-                    import_discover_request(tool, 5, &["ext-1".to_owned()]),
+                    import_discover_request(host_id, tool, 5, &["ext-1".to_owned()]),
                     Request::DiscoverExternal {
                         limit: 200,
                         exclude_imported: false,
@@ -1614,6 +1775,7 @@ mod tests {
                 ],
             }],
             truncated: true,
+            host_id: String::new(),
         };
         let full = format_diff_output(&diff, 4096);
         assert!(full.contains("truncated=true"));

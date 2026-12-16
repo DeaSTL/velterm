@@ -1,5 +1,6 @@
 //! Minimal atomic JSON persistence at `$XDG_STATE_HOME/velterm/state.json`.
 
+use crate::config::HostConfig;
 use crate::model::{Group, Session, now_secs};
 use serde::{Deserialize, Serialize};
 use std::io::{self, Write};
@@ -18,6 +19,8 @@ pub struct PersistedState {
     pub sessions: Vec<Session>,
     #[serde(default)]
     pub default_tool: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hosts: Vec<HostConfig>,
 }
 
 fn default_version() -> u32 {
@@ -144,6 +147,7 @@ mod tests {
                 name: "mysway".into(),
                 directory: "/tmp".into(),
                 collapsed: false,
+                host_id: String::new(),
             }],
             sessions: vec![Session {
                 id: "s1".into(),
@@ -159,8 +163,10 @@ mod tests {
                 archived: false,
                 created_at: 100,
                 updated_at: 100,
+                host_id: String::new(),
             }],
             default_tool: Some("claude".into()),
+            hosts: Vec::new(),
         };
 
         save_state_to(&path, &st).unwrap();

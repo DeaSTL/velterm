@@ -301,7 +301,10 @@ fn dispatch_actions(
                     app.notify_error("OPACITY", format!("save failed: {e}"));
                 }
             }
-            UiAction::AttachTerm { session_id } => {
+            UiAction::AttachTerm {
+                host_id,
+                session_id,
+            } => {
                 // Explicitly deregister old attach fd BEFORE closing it to defeat Linux FD reuse!
                 fd_reactor.detach_pty(reactor);
                 if term.take().is_some() {
@@ -323,7 +326,7 @@ fn dispatch_actions(
                 let xpx = app.term_rect[2].round().clamp(0.0, u16::MAX as f32) as u16;
                 let ypx = app.term_rect[3].round().clamp(0.0, u16::MAX as f32) as u16;
                 let pal = app.theme.palette();
-                match EmbeddedTerm::attach(&session_id, cols, rows, xpx, ypx, &pal) {
+                match EmbeddedTerm::attach(host_id, &session_id, cols, rows, xpx, ypx, &pal) {
                     Ok(t) => {
                         app.attach_error = None;
                         *term = Some(t);

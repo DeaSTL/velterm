@@ -21,12 +21,32 @@ pub struct SavedPrompt {
     pub body: String,
 }
 
+fn default_host_auto_connect() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostConfig {
+    pub name: String,
+    pub ssh: String,
+    #[serde(default = "default_host_auto_connect")]
+    pub auto_connect: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_bin: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ssh_args: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserConfig {
     pub notifications: bool,
     pub auto_mcp: bool,
     pub default_tool: Option<String>,
     pub prompts: Vec<SavedPrompt>,
+    #[serde(default)]
+    pub hosts: Vec<HostConfig>,
 }
 
 impl Default for UserConfig {
@@ -36,6 +56,7 @@ impl Default for UserConfig {
             auto_mcp: true,
             default_tool: None,
             prompts: Vec::new(),
+            hosts: Vec::new(),
         }
     }
 }
@@ -65,12 +86,24 @@ pub fn parse_config(text: &str) -> UserConfig {
         Root,
         PromptsTable,
         PromptItem,
+        HostItem,
         Opacity,
         Other,
     }
     let mut sec = Section::Root;
     let mut cur_name = String::new();
     let mut cur_body = String::new();
+
+    #[derive(Default)]
+    struct PendingHost {
+        name: String,
+        ssh: String,
+        auto_connect: Option<bool>,
+        remote_bin: Option<String>,
+        color: Option<String>,
+        ssh_args: Vec<String>,
+    }
+    let mut cur_host = PendingHost::default();
 
     let flush_item = |prompts: &mut Vec<SavedPrompt>, name: &mut String, body: &mut String| {
         if !name.trim().is_empty() && !body.trim().is_empty() {
@@ -83,6 +116,38 @@ pub fn parse_config(text: &str) -> UserConfig {
         body.clear();
     };
 
+    let flush_host = |hosts: &mut Vec<HostConfig>, h: &mut PendingHost| {
+        let raw_ssh = h.ssh.trim();
+        let raw_name = h.name.trim();
+        let ssh = if !raw_ssh.is_empty() {
+            raw_ssh.to_owned()
+        } else if !raw_name.is_empty() {
+            raw_name.to_owned()
+        } else {
+            *h = PendingHost::default();
+            return;
+        };
+        let name = if !raw_name.is_empty() {
+            raw_name.to_owned()
+        } else {
+            derive_host_name(&ssh)
+        };
+        if !name.is_empty()
+            && !name.eq_ignore_ascii_case("local")
+            && !hosts.iter().any(|x| x.name.eq_ignore_ascii_case(&name))
+        {
+            hosts.push(HostConfig {
+                name,
+                ssh,
+                auto_connect: h.auto_connect.unwrap_or(true),
+                remote_bin: h.remote_bin.take().filter(|s| !s.trim().is_empty()),
+                color: h.color.take().filter(|s| !s.trim().is_empty()),
+                ssh_args: std::mem::take(&mut h.ssh_args),
+            });
+        }
+        *h = PendingHost::default();
+    };
+
     let lines: Vec<&str> = text.lines().collect();
     let mut i = 0usize;
     while i < lines.len() {
@@ -93,32 +158,19 @@ pub fn parse_config(text: &str) -> UserConfig {
             continue;
         }
         let header_candidate = strip_inline_comment(trimmed_raw).trim();
-        if header_candidate == "[[prompts]]" {
-            if sec == Section::PromptItem {
-                flush_item(&mut cfg.prompts, &mut cur_name, &mut cur_body);
-            }
-            sec = Section::PromptItem;
-            continue;
-        }
-        if header_candidate == "[prompts]" {
-            if sec == Section::PromptItem {
-                flush_item(&mut cfg.prompts, &mut cur_name, &mut cur_body);
-            }
-            sec = Section::PromptsTable;
-            continue;
-        }
-        if header_candidate == "[opacity]" {
-            if sec == Section::PromptItem {
-                flush_item(&mut cfg.prompts, &mut cur_name, &mut cur_body);
-            }
-            sec = Section::Opacity;
-            continue;
-        }
         if header_candidate.starts_with('[') && header_candidate.ends_with(']') {
             if sec == Section::PromptItem {
                 flush_item(&mut cfg.prompts, &mut cur_name, &mut cur_body);
+            } else if sec == Section::HostItem {
+                flush_host(&mut cfg.hosts, &mut cur_host);
             }
-            sec = Section::Other;
+            sec = match header_candidate {
+                "[[prompts]]" => Section::PromptItem,
+                "[prompts]" => Section::PromptsTable,
+                "[[hosts]]" | "[[machines]]" => Section::HostItem,
+                "[opacity]" => Section::Opacity,
+                _ => Section::Other,
+            };
             continue;
         }
 
@@ -127,6 +179,7 @@ pub fn parse_config(text: &str) -> UserConfig {
         };
         let key = raw_k.trim();
         let val_trim_raw = raw_v.trim();
+        let raw_stripped = strip_inline_comment(val_trim_raw).trim();
 
         // Handle multi-line `"""..."""` basic strings and `'''...'''` literal strings
         // before stripping `#` comments so `#` inside multi-line strings is preserved.
@@ -136,8 +189,7 @@ pub fn parse_config(text: &str) -> UserConfig {
         } else if let Some(after_open) = val_trim_raw.strip_prefix("'''") {
             collect_multiline(after_open, "'''", false, &lines, &mut i)
         } else {
-            let stripped = strip_inline_comment(val_trim_raw).trim();
-            unquote_toml_str(stripped)
+            unquote_toml_str(raw_stripped)
         };
 
         match sec {
@@ -189,6 +241,27 @@ pub fn parse_config(text: &str) -> UserConfig {
                     eprintln!("velterm: config.toml: unknown [[prompts]] key `{key}`");
                 }
             },
+            Section::HostItem => match key {
+                "name" | "alias" => cur_host.name = value,
+                "ssh" | "host" | "target" => cur_host.ssh = value,
+                "auto_connect" => {
+                    if let Some(b) = parse_bool(&value) {
+                        cur_host.auto_connect = Some(b);
+                    } else {
+                        eprintln!(
+                            "velterm: config.toml: invalid boolean for `auto_connect`: {value:?}"
+                        );
+                    }
+                }
+                "remote_bin" | "bin" => cur_host.remote_bin = Some(value),
+                "color" => cur_host.color = Some(value),
+                "ssh_args" => {
+                    cur_host.ssh_args = parse_toml_string_list(raw_stripped);
+                }
+                _ => {
+                    eprintln!("velterm: config.toml: unknown [[hosts]] key `{key}`");
+                }
+            },
             // `[opacity]` is managed directly by `vellum::opacity::load_opacity` / `save_opacity`.
             Section::Opacity | Section::Other => {}
         }
@@ -196,8 +269,218 @@ pub fn parse_config(text: &str) -> UserConfig {
 
     if sec == Section::PromptItem {
         flush_item(&mut cfg.prompts, &mut cur_name, &mut cur_body);
+    } else if sec == Section::HostItem {
+        flush_host(&mut cfg.hosts, &mut cur_host);
     }
     cfg
+}
+
+/// Derives a compact host alias from an SSH target (`user@host.example.com:22` -> `host.example.com`).
+pub fn derive_host_name(ssh_target: &str) -> String {
+    let trimmed = ssh_target.trim();
+    let without_user = trimmed
+        .rsplit_once('@')
+        .map_or(trimmed, |(_, host)| host);
+    let without_port = without_user
+        .split_once(':')
+        .map_or(without_user, |(host, _)| host);
+    without_port.trim().to_owned()
+}
+
+fn parse_toml_string_list(raw: &str) -> Vec<String> {
+    let trimmed = raw.trim();
+    if let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        let mut out = Vec::new();
+        let mut cur = String::new();
+        let mut in_double = false;
+        let mut in_single = false;
+        let mut escaped = false;
+        for ch in inner.chars() {
+            if in_double {
+                if escaped {
+                    cur.push('\\');
+                    cur.push(ch);
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    in_double = false;
+                    cur.push('"');
+                } else {
+                    cur.push(ch);
+                }
+            } else if in_single {
+                if ch == '\'' {
+                    in_single = false;
+                }
+                cur.push(ch);
+            } else {
+                match ch {
+                    '"' => {
+                        in_double = true;
+                        cur.push(ch);
+                    }
+                    '\'' => {
+                        in_single = true;
+                        cur.push(ch);
+                    }
+                    ',' => {
+                        let item = unquote_toml_str(&cur);
+                        if !item.trim().is_empty() {
+                            out.push(item);
+                        }
+                        cur.clear();
+                    }
+                    _ => cur.push(ch),
+                }
+            }
+        }
+        let item = unquote_toml_str(&cur);
+        if !item.trim().is_empty() {
+            out.push(item);
+        }
+        return out;
+    }
+    let unquoted = unquote_toml_str(trimmed);
+    unquoted
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Discovers concrete `Host` aliases from `~/.ssh/config` (and top-level `Include` files).
+pub fn discover_ssh_config_hosts() -> Vec<String> {
+    let ssh_dir = crate::model::home_dir().join(".ssh");
+    let cfg_path = ssh_dir.join("config");
+    let mut out = Vec::new();
+    let mut visited = std::collections::HashSet::new();
+    collect_ssh_config_hosts_from(&cfg_path, &ssh_dir, 0, &mut visited, &mut out);
+    out
+}
+
+fn collect_ssh_config_hosts_from(
+    path: &Path,
+    ssh_dir: &Path,
+    depth: usize,
+    visited: &mut std::collections::HashSet<PathBuf>,
+    out: &mut Vec<String>,
+) {
+    if depth > 4 || !visited.insert(path.to_path_buf()) {
+        return;
+    }
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return;
+    };
+    let (hosts, includes) = parse_ssh_config_hosts_and_includes(&text);
+    for h in hosts {
+        if !out.iter().any(|existing| existing.eq_ignore_ascii_case(&h)) {
+            out.push(h);
+        }
+    }
+    for inc in includes {
+        let base = if inc.starts_with('/') {
+            PathBuf::from(&inc)
+        } else if let Some(rest) = inc.strip_prefix("~/") {
+            crate::model::home_dir().join(rest)
+        } else {
+            ssh_dir.join(&inc)
+        };
+        if let Some(pattern_name) = base.file_name().and_then(|s| s.to_str())
+            && pattern_name.contains('*')
+        {
+            if let Some(parent) = base.parent()
+                && let Ok(rd) = std::fs::read_dir(parent)
+            {
+                let mut matches: Vec<PathBuf> = rd
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| {
+                        p.is_file()
+                            && p.file_name()
+                                .and_then(|s| s.to_str())
+                                .is_some_and(|n| wildcard_matches(pattern_name, n))
+                    })
+                    .collect();
+                matches.sort();
+                for m in matches {
+                    collect_ssh_config_hosts_from(&m, ssh_dir, depth + 1, visited, out);
+                }
+            }
+        } else if base.is_file() {
+            collect_ssh_config_hosts_from(&base, ssh_dir, depth + 1, visited, out);
+        }
+    }
+}
+
+fn wildcard_matches(pattern: &str, text: &str) -> bool {
+    let parts: Vec<&str> = pattern.split('*').collect();
+    if parts.len() == 1 {
+        return pattern == text;
+    }
+    let mut rest = text;
+    for (idx, part) in parts.iter().enumerate() {
+        if part.is_empty() {
+            continue;
+        }
+        if idx == 0 {
+            let Some(after) = rest.strip_prefix(part) else {
+                return false;
+            };
+            rest = after;
+        } else if idx + 1 == parts.len() {
+            return rest.ends_with(part);
+        } else if let Some(pos) = rest.find(part) {
+            rest = &rest[pos + part.len()..];
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+/// Parses concrete `Host` entries from an OpenSSH config string (excluding wildcards and negations).
+pub fn parse_ssh_config_hosts(text: &str) -> Vec<String> {
+    parse_ssh_config_hosts_and_includes(text).0
+}
+
+fn parse_ssh_config_hosts_and_includes(text: &str) -> (Vec<String>, Vec<String>) {
+    let mut hosts = Vec::new();
+    let mut includes = Vec::new();
+    for raw in text.lines() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let line = trimmed.split('#').next().unwrap_or(trimmed).trim();
+        let mut parts = line.split_whitespace();
+        let Some(keyword) = parts.next() else {
+            continue;
+        };
+        if keyword.eq_ignore_ascii_case("host") {
+            for pat in parts {
+                let pat = pat.trim_matches('"');
+                if pat.is_empty()
+                    || pat.contains('*')
+                    || pat.contains('?')
+                    || pat.starts_with('!')
+                    || pat.eq_ignore_ascii_case("local")
+                {
+                    continue;
+                }
+                if !hosts.iter().any(|h: &String| h.eq_ignore_ascii_case(pat)) {
+                    hosts.push(pat.to_owned());
+                }
+            }
+        } else if keyword.eq_ignore_ascii_case("include") {
+            for pat in parts {
+                let pat = pat.trim_matches('"');
+                if !pat.is_empty() {
+                    includes.push(pat.to_owned());
+                }
+            }
+        }
+    }
+    (hosts, includes)
 }
 
 fn strip_inline_comment(line: &str) -> &str {
@@ -427,5 +710,59 @@ body = "Run tests"
         assert_eq!(cfg.prompts.len(), 1);
         assert_eq!(cfg.prompts[0].name, "check");
         assert_eq!(cfg.prompts[0].body, "Run tests");
+    }
+
+    #[test]
+    fn parses_hosts_section_and_ssh_config_aliases() {
+        let src = r##"
+notifications = true
+
+[[hosts]]
+name = "gpu-box"
+ssh = "deastl@gpu-box.tailnet"
+auto_connect = true
+remote_bin = "~/.local/bin/velterm"
+color = "#7aa2f7"
+ssh_args = ["-p", "2222", "-i", "~/.ssh/id_ed25519"]
+
+[[hosts]]
+ssh = "ubuntu@dev-linux"
+auto_connect = false
+ssh_args = "-J bastion"
+
+[[hosts]]
+name = "local"
+ssh = "ignored-reserved"
+"##;
+        let cfg = parse_config(src);
+        assert_eq!(cfg.hosts.len(), 2);
+        assert_eq!(cfg.hosts[0].name, "gpu-box");
+        assert_eq!(cfg.hosts[0].ssh, "deastl@gpu-box.tailnet");
+        assert!(cfg.hosts[0].auto_connect);
+        assert_eq!(
+            cfg.hosts[0].remote_bin.as_deref(),
+            Some("~/.local/bin/velterm")
+        );
+        assert_eq!(cfg.hosts[0].color.as_deref(), Some("#7aa2f7"));
+        assert_eq!(
+            cfg.hosts[0].ssh_args,
+            vec!["-p", "2222", "-i", "~/.ssh/id_ed25519"]
+        );
+        assert_eq!(cfg.hosts[1].name, "dev-linux");
+        assert!(!cfg.hosts[1].auto_connect);
+        assert_eq!(cfg.hosts[1].ssh_args, vec!["-J", "bastion"]);
+
+        let ssh_cfg = r#"
+# Comment
+Include config.d/*.conf
+Host *
+    ServerAliveInterval 30
+Host gpu-box dev-linux *.internal !blocked
+    User deastl
+Host pi-home
+    HostName 10.0.0.5
+"#;
+        let aliases = parse_ssh_config_hosts(ssh_cfg);
+        assert_eq!(aliases, vec!["gpu-box", "dev-linux", "pi-home"]);
     }
 }

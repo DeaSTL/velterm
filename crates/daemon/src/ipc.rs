@@ -2,7 +2,8 @@
 //! live status & event broadcast, async `wait_session`, and newline-delimited JSON RPC.
 
 use crate::pty::{ClientBatch, PTY_REPLAY_CHUNK_SIZE, PtyManager};
-use velterm_core::model::{DaemonStatus, SessionStatus};
+use crate::remote::RemoteManager;
+use velterm_core::model::{DaemonStatus, SessionStatus, is_local_host};
 use velterm_core::protocol::{
     IPC_MAX_LINE_BYTES, PTY_FRAME_DATA, PTY_FRAME_ERROR, PTY_FRAME_EXITED, PTY_FRAME_RESIZE,
     Request, Response, decode_pty_resize, drain_pty_frames, encode_pty_frame, socket_path,
@@ -133,7 +134,12 @@ impl Hub {
         let _ = self.events.send(event);
     }
 
-    pub fn spawn_socket(&self, sink: Sink, pty: Arc<PtyManager>) {
+    pub fn spawn_socket(
+        &self,
+        sink: Sink,
+        pty: Arc<PtyManager>,
+        remote: Option<Arc<RemoteManager>>,
+    ) {
         let listener = self.listener.lock().ok().and_then(|mut l| l.take());
         let Some(listener) = listener else {
             return;
@@ -144,6 +150,7 @@ impl Hub {
                     listener,
                     sink,
                     pty,
+                    remote,
                     self.status.subscribe(),
                     self.events.clone(),
                 ));
@@ -169,6 +176,7 @@ async fn accept(
     listener: tokio::net::UnixListener,
     sink: Sink,
     pty: Arc<PtyManager>,
+    remote: Option<Arc<RemoteManager>>,
     status: watch::Receiver<DaemonStatus>,
     events: broadcast::Sender<Response>,
 ) {
@@ -181,11 +189,12 @@ async fn accept(
             Ok((stream, _)) => {
                 let sink = sink.clone();
                 let pty = Arc::clone(&pty);
+                let remote = remote.clone();
                 let status = status.clone();
                 let event_rx = events.subscribe();
                 tokio::spawn(async move {
                     let _permit = permit;
-                    let _ = Box::pin(connection(stream, sink, pty, status, event_rx)).await;
+                    let _ = Box::pin(connection(stream, sink, pty, remote, status, event_rx)).await;
                 });
             }
             Err(_) => {
@@ -242,6 +251,7 @@ async fn connection(
     stream: tokio::net::UnixStream,
     sink: Sink,
     pty: Arc<PtyManager>,
+    remote: Option<Arc<RemoteManager>>,
     mut status: watch::Receiver<DaemonStatus>,
     mut events: broadcast::Receiver<Response>,
 ) -> std::io::Result<()> {
@@ -291,6 +301,7 @@ async fn connection(
 
         match req {
             Request::Attach {
+                host_id,
                 session_id,
                 cols,
                 rows,
@@ -304,7 +315,9 @@ async fn connection(
                     write,
                     pre_buf,
                     pty,
+                    remote,
                     &status,
+                    host_id.as_deref(),
                     &session_id,
                     PtySize {
                         cols,
@@ -342,11 +355,19 @@ async fn connection(
                 }
             }
             Request::WaitSession {
+                host_id,
                 session_id,
                 until,
                 timeout_secs,
             } => {
-                let resp = wait_for_session(&mut status, &session_id, &until, timeout_secs).await;
+                let resp = wait_for_session(
+                    &mut status,
+                    host_id.as_deref(),
+                    &session_id,
+                    &until,
+                    timeout_secs,
+                )
+                .await;
                 write_line(&mut write, &resp).await?;
             }
             other => {
@@ -370,6 +391,7 @@ async fn connection(
 
 async fn wait_for_session(
     status: &mut watch::Receiver<DaemonStatus>,
+    host_hint: Option<&str>,
     target: &str,
     until: &[SessionStatus],
     timeout_secs: u64,
@@ -382,14 +404,15 @@ async fn wait_for_session(
         }
     };
 
-    // Resolve target -> canonical session ID once (exact ID preferred over name)
-    // so renaming the session mid-wait never breaks the wait loop.
-    let canonical_id = {
+    // Resolve target -> canonical (host_id, session_id) once so renames mid-wait never break.
+    let resolved = {
         let snap = status.borrow_and_update();
-        snap.find_session(target).map(|s| s.id.clone())
+        snap.resolve_session_target(host_hint, target)
+            .map(|s| (s.effective_host().to_owned(), s.id.clone()))
     };
-    let Some(id) = canonical_id else {
-        return Response::error(format!("session not found: {target}"));
+    let (host_id, id) = match resolved {
+        Ok(pair) => pair,
+        Err(msg) => return Response::error(msg),
     };
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs.clamp(1, 300));
@@ -398,7 +421,7 @@ async fn wait_for_session(
             let snap = status.borrow_and_update();
             snap.sessions
                 .iter()
-                .find(|s| s.id == id)
+                .find(|s| s.id == id && s.effective_host().eq_ignore_ascii_case(&host_id))
                 .map(|s| (s.status, s.summary.clone()))
         };
         let Some((st, summary)) = found else {
@@ -406,6 +429,11 @@ async fn wait_for_session(
         };
         if matches_target(st) {
             return Response::WaitResult {
+                host_id: if is_local_host(&host_id) {
+                    String::new()
+                } else {
+                    host_id
+                },
                 session_id: id,
                 status: st,
                 timed_out: false,
@@ -420,10 +448,15 @@ async fn wait_for_session(
                 let (st, summary) = snap
                     .sessions
                     .iter()
-                    .find(|s| s.id == id)
+                    .find(|s| s.id == id && s.effective_host().eq_ignore_ascii_case(&host_id))
                     .map(|s| (s.status, s.summary.clone()))
                     .unwrap_or((SessionStatus::Dead, String::new()));
                 return Response::WaitResult {
+                    host_id: if is_local_host(&host_id) {
+                        String::new()
+                    } else {
+                        host_id
+                    },
                     session_id: id,
                     status: st,
                     timed_out: true,
@@ -464,29 +497,57 @@ struct PtySize {
     ypixel: u16,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_attach_stream(
     mut read: tokio::net::unix::OwnedReadHalf,
     mut write: tokio::net::unix::OwnedWriteHalf,
     mut in_buf: Vec<u8>,
     pty: Arc<PtyManager>,
+    remote: Option<Arc<RemoteManager>>,
     status: &watch::Receiver<DaemonStatus>,
+    host_hint: Option<&str>,
     target: &str,
     size: PtySize,
 ) -> std::io::Result<()> {
-    let canonical_id = {
+    let resolved = {
         let snap = status.borrow();
-        snap.find_session(target).map(|s| s.id.clone())
+        snap.resolve_session_target(host_hint, target)
+            .map(|s| (s.effective_host().to_owned(), s.id.clone()))
     };
-    let Some(session_id) = canonical_id else {
+    let (host_id, session_id) = match resolved {
+        Ok(pair) => pair,
+        Err(msg) => {
+            let mut frame = Vec::new();
+            encode_pty_frame(&mut frame, PTY_FRAME_ERROR, msg.as_bytes());
+            let _ = write.write_all(&frame).await;
+            return Ok(());
+        }
+    };
+
+    if !is_local_host(&host_id) {
+        if let Some(rm) = remote {
+            return Box::pin(rm.proxy_attach(
+                &host_id,
+                &session_id,
+                size.cols,
+                size.rows,
+                size.xpixel,
+                size.ypixel,
+                read,
+                write,
+                in_buf,
+            ))
+            .await;
+        }
         let mut frame = Vec::new();
         encode_pty_frame(
             &mut frame,
             PTY_FRAME_ERROR,
-            format!("session not found: {target}").as_bytes(),
+            format!("remote host '{host_id}' unavailable").as_bytes(),
         );
         let _ = write.write_all(&frame).await;
         return Ok(());
-    };
+    }
 
     let mut handle = match pty.attach(
         &session_id,
@@ -672,7 +733,7 @@ mod tests {
             let (exited_tx, _exited_rx) = mpsc::unbounded_channel();
             let pty = PtyManager::new(exited_tx);
             let (tx, mut rx) = mpsc::channel::<Incoming>(128);
-            hub.spawn_socket(tx, Arc::clone(&pty));
+            hub.spawn_socket(tx, Arc::clone(&pty), None);
 
             let hub_task = Arc::clone(&hub);
             let pty_task = Arc::clone(&pty);
@@ -683,7 +744,9 @@ mod tests {
 
                 while let Some((req, reply)) = rx.recv().await {
                     match req {
-                        Request::CreateGroup { name, directory } => {
+                        Request::CreateGroup {
+                            name, directory, ..
+                        } => {
                             let id = format!("g{next_id}");
                             next_id += 1;
                             let group = Group {
@@ -691,13 +754,14 @@ mod tests {
                                 name,
                                 directory,
                                 collapsed: false,
+                                host_id: String::new(),
                             };
                             status.groups.push(group.clone());
                             status.revision += 1;
                             hub_task.publish_status(status.clone());
                             reply.send(Response::Group(Box::new(group)));
                         }
-                        Request::RenameGroup { group_id, name } => {
+                        Request::RenameGroup { group_id, name, .. } => {
                             if let Some(g) = status.groups.iter_mut().find(|g| g.id == group_id) {
                                 g.name = name;
                                 let updated = g.clone();
@@ -708,7 +772,7 @@ mod tests {
                                 reply.send(Response::error(format!("group not found: {group_id}")));
                             }
                         }
-                        Request::DeleteGroup { group_id } => {
+                        Request::DeleteGroup { group_id, .. } => {
                             if let Some(pos) = status.groups.iter().position(|g| g.id == group_id) {
                                 let removed = status.groups.remove(pos);
                                 status.revision += 1;
@@ -752,6 +816,7 @@ mod tests {
                                         archived: false,
                                         created_at: 0,
                                         updated_at: 0,
+                                        host_id: String::new(),
                                     };
                                     status.sessions.push(sess.clone());
                                     status.revision += 1;
@@ -765,12 +830,14 @@ mod tests {
                             session_id,
                             lines,
                             ansi,
+                            ..
                         } => match pty_task.capture_pane(&session_id, lines, ansi) {
                             Ok(content) => {
                                 let st = status
                                     .find_session(&session_id)
                                     .map_or(SessionStatus::Dead, |s| s.status);
                                 reply.send(Response::Pane {
+                                    host_id: String::new(),
                                     session_id,
                                     status: st,
                                     content,
@@ -778,7 +845,9 @@ mod tests {
                             }
                             Err(e) => reply.send(Response::error(format!("{e:#}"))),
                         },
-                        Request::SendKeys { session_id, keys } => {
+                        Request::SendKeys {
+                            session_id, keys, ..
+                        } => {
                             let pty_c = Arc::clone(&pty_task);
                             tokio::spawn(async move {
                                 match pty_c.send_keys(&session_id, &keys).await {
@@ -787,7 +856,7 @@ mod tests {
                                 }
                             });
                         }
-                        Request::RestartSession { session_id } => {
+                        Request::RestartSession { session_id, .. } => {
                             if let Some(s) = status.sessions.iter_mut().find(|s| s.id == session_id)
                             {
                                 pty_task.kill_and_wait(&session_id).await;
@@ -811,7 +880,7 @@ mod tests {
                                 )));
                             }
                         }
-                        Request::KillSession { session_id } => {
+                        Request::KillSession { session_id, .. } => {
                             if let Some(s) = status.sessions.iter_mut().find(|s| s.id == session_id)
                             {
                                 pty_task.kill_and_wait(&session_id).await;
@@ -825,7 +894,7 @@ mod tests {
                                 )));
                             }
                         }
-                        Request::GetDiff { session_id } => {
+                        Request::GetDiff { session_id, .. } => {
                             let found = status
                                 .find_session(&session_id)
                                 .map(|s| (s.id.clone(), s.directory.clone()));
@@ -847,13 +916,16 @@ mod tests {
                                 )));
                             }
                         }
-                        Request::Show { session_id } => {
+                        Request::Show { session_id, .. } => {
                             if let Some(sid) = session_id {
-                                hub_task.broadcast(Response::FocusSession { session_id: sid });
+                                hub_task.broadcast(Response::FocusSession {
+                                    host_id: String::new(),
+                                    session_id: sid,
+                                });
                             }
                             reply.send(Response::ok("shown"));
                         }
-                        Request::AcknowledgeSession { session_id } => {
+                        Request::AcknowledgeSession { session_id, .. } => {
                             if let Some(s) = status.sessions.iter_mut().find(|s| s.id == session_id)
                             {
                                 s.status = SessionStatus::Finished;
@@ -968,6 +1040,7 @@ mod tests {
         // CreateGroup -> Status + Watch update.
         let Response::Group(created) = client
             .send(&Request::CreateGroup {
+                host_id: None,
                 name: "backend".to_owned(),
                 directory: "/tmp".to_owned(),
             })
@@ -986,6 +1059,7 @@ mod tests {
         // RenameGroup -> verified via Status.
         let Response::Group(renamed) = client
             .send(&Request::RenameGroup {
+                host_id: None,
                 group_id: created.id.clone(),
                 name: "platform".to_owned(),
             })
@@ -1004,13 +1078,14 @@ mod tests {
         // Broadcast FocusSession via Show -> Watch receives it.
         let Response::Ok { .. } = client
             .send(&Request::Show {
+                host_id: None,
                 session_id: Some("sess-focus".to_owned()),
             })
             .await
         else {
             panic!("expected Ok on Show");
         };
-        let Response::FocusSession { session_id } = watcher.read_response().await else {
+        let Response::FocusSession { session_id, .. } = watcher.read_response().await else {
             panic!("expected FocusSession broadcast");
         };
         assert_eq!(session_id, "sess-focus");
@@ -1018,6 +1093,7 @@ mod tests {
         // DeleteGroup -> removed from Status.
         let Response::Ok { .. } = client
             .send(&Request::DeleteGroup {
+                host_id: None,
                 group_id: created.id,
             })
             .await
@@ -1032,6 +1108,7 @@ mod tests {
         // WaitSession: missing session returns Error; live session resolves on status transition.
         let Response::Error { message } = client
             .send(&Request::WaitSession {
+                host_id: None,
                 session_id: "nonexistent".to_owned(),
                 until: vec![],
                 timeout_secs: 1,
@@ -1044,6 +1121,7 @@ mod tests {
 
         let Response::Session(sess) = client
             .send(&Request::CreateSession {
+                host_id: None,
                 name: Some("wait-target".to_owned()),
                 tool: Some("shell".to_owned()),
                 directory: Some("/tmp".to_owned()),
@@ -1062,6 +1140,7 @@ mod tests {
             let mut waiter = TestClient::connect(&sock_for_wait).await;
             waiter
                 .send(&Request::WaitSession {
+                    host_id: None,
                     session_id: wait_sid,
                     until: vec![SessionStatus::Finished],
                     timeout_secs: 5,
@@ -1071,6 +1150,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(30)).await;
         let Response::Ok { .. } = client
             .send(&Request::AcknowledgeSession {
+                host_id: None,
                 session_id: sess.id.clone(),
             })
             .await
@@ -1082,6 +1162,7 @@ mod tests {
             status: waited_status,
             timed_out,
             summary,
+            ..
         } = wait_task.await.expect("wait task join")
         else {
             panic!("expected WaitResult");
@@ -1147,6 +1228,7 @@ mod tests {
                 let mut c = TestClient::connect(&sock).await;
                 let Response::Group(g) = c
                     .send(&Request::CreateGroup {
+                        host_id: None,
                         name: format!("grp-{idx}"),
                         directory: "/tmp".to_owned(),
                     })
@@ -1160,6 +1242,7 @@ mod tests {
                 assert!(st.groups.iter().any(|item| item.id == g.id));
                 let Response::Group(renamed) = c
                     .send(&Request::RenameGroup {
+                        host_id: None,
                         group_id: g.id.clone(),
                         name: format!("grp-{idx}-renamed"),
                     })
@@ -1169,7 +1252,10 @@ mod tests {
                 };
                 assert_eq!(renamed.name, format!("grp-{idx}-renamed"));
                 let Response::Ok { .. } = c
-                    .send(&Request::DeleteGroup { group_id: g.id })
+                    .send(&Request::DeleteGroup {
+                        host_id: None,
+                        group_id: g.id,
+                    })
                     .await
                 else {
                     panic!("expected Ok deleting group in worker {idx}");
@@ -1208,6 +1294,7 @@ mod tests {
         // 1) Spawn a live PTY session via CreateSession.
         let Response::Session(sess) = client
             .send(&Request::CreateSession {
+                host_id: None,
                 name: Some("ipc-sh".to_owned()),
                 tool: Some("shell".to_owned()),
                 directory: Some("/tmp".to_owned()),
@@ -1227,6 +1314,7 @@ mod tests {
         while tokio::time::Instant::now() < deadline {
             if let Response::Pane { content, .. } = client
                 .send(&Request::ReadPane {
+                    host_id: None,
                     session_id: sess.id.clone(),
                     lines: 40,
                     ansi: false,
@@ -1244,6 +1332,7 @@ mod tests {
         // 3) SendKeys into the live PTY and confirm echoed text via ReadPane.
         let Response::Ok { .. } = client
             .send(&Request::SendKeys {
+                host_id: None,
                 session_id: sess.id.clone(),
                 keys: vec!["from_send_keys".to_owned(), "Enter".to_owned()],
             })
@@ -1256,6 +1345,7 @@ mod tests {
         while tokio::time::Instant::now() < keys_deadline {
             if let Response::Pane { content, .. } = client
                 .send(&Request::ReadPane {
+                    host_id: None,
                     session_id: sess.id.clone(),
                     lines: 40,
                     ansi: false,
@@ -1276,6 +1366,7 @@ mod tests {
                 .await
                 .expect("connect bad attach");
             let mut req_line = serde_json::to_vec(&Request::Attach {
+                host_id: None,
                 session_id: "does-not-exist".to_owned(),
                 cols: 80,
                 rows: 24,
@@ -1321,6 +1412,7 @@ mod tests {
                 .expect("connect live attach");
             let (mut a_read, mut a_write) = attach_stream.into_split();
             let mut req_line = serde_json::to_vec(&Request::Attach {
+                host_id: None,
                 session_id: sess.id.clone(),
                 cols: 80,
                 rows: 24,
@@ -1399,6 +1491,7 @@ mod tests {
         // 6) RestartSession respawns a fresh PTY cleanly.
         let Response::Session(restarted) = client
             .send(&Request::RestartSession {
+                host_id: None,
                 session_id: sess.id.clone(),
             })
             .await
@@ -1411,6 +1504,7 @@ mod tests {
         while tokio::time::Instant::now() < restart_deadline {
             if let Response::Pane { content, .. } = client
                 .send(&Request::ReadPane {
+                    host_id: None,
                     session_id: sess.id.clone(),
                     lines: 40,
                     ansi: false,
@@ -1432,6 +1526,7 @@ mod tests {
         // 7) KillSession terminates the PTY and marks session Dead.
         let Response::Ok { .. } = client
             .send(&Request::KillSession {
+                host_id: None,
                 session_id: sess.id.clone(),
             })
             .await
@@ -1482,6 +1577,7 @@ mod tests {
         let mut client = TestClient::connect(&server.sock_path).await;
         let Response::Session(sess) = client
             .send(&Request::CreateSession {
+                host_id: None,
                 name: Some("diff-sess".to_owned()),
                 tool: Some("shell".to_owned()),
                 directory: Some(repo_dir.to_string_lossy().into_owned()),
@@ -1497,6 +1593,7 @@ mod tests {
 
         let Response::Diff(diff) = client
             .send(&Request::GetDiff {
+                host_id: None,
                 session_id: sess.id.clone(),
             })
             .await
@@ -1519,5 +1616,181 @@ mod tests {
         assert!(extra_file.additions >= 1);
 
         server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn ipc_federated_remote_watch_rpc_and_attach_stream() {
+        use crate::remote::{RemoteEvent, RemoteManager};
+        use velterm_core::config::HostConfig;
+        use velterm_core::model::HostConnectionState;
+
+        // Start a mock "remote" veltermd on a temp Unix socket.
+        let remote_server = TestServer::start("fed-remote");
+        let mut remote_direct = TestClient::connect(&remote_server.sock_path).await;
+        let Response::Session(remote_sess) = remote_direct
+            .send(&Request::CreateSession {
+                host_id: None,
+                name: Some("remote-sh".to_owned()),
+                tool: Some("shell".to_owned()),
+                directory: Some("/tmp".to_owned()),
+                group_id: None,
+                prompt: Some("printf 'hello_remote_fed\\n'; exec cat".to_owned()),
+                saved_prompt: None,
+                worktree: false,
+            })
+            .await
+        else {
+            panic!("expected remote Session");
+        };
+
+        // Connect a local RemoteManager to the remote daemon using test `unix://` transport.
+        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<RemoteEvent>();
+        let rm = RemoteManager::new(ev_tx);
+        rm.sync_hosts(vec![(
+            HostConfig {
+                name: "linux-box".to_owned(),
+                ssh: format!("unix://{}", remote_server.sock_path.display()),
+                auto_connect: true,
+                remote_bin: None,
+                color: Some("#7aa2f7".to_owned()),
+                ssh_args: Vec::new(),
+            },
+            false,
+        )]);
+
+        // Wait until the remote host reaches Connected and reports `remote-sh`.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        let mut synced = false;
+        while tokio::time::Instant::now() < deadline {
+            let infos = rm.host_infos();
+            let (_, sesses) = rm.merged_remote_groups_and_sessions();
+            if infos.iter().any(|h| h.id == "linux-box" && h.state == HostConnectionState::Connected)
+                && sesses.iter().any(|s| s.id == remote_sess.id && s.host_id == "linux-box")
+            {
+                synced = true;
+                break;
+            }
+            let _ = tokio::time::timeout(Duration::from_millis(50), ev_rx.recv()).await;
+        }
+        assert!(synced, "remote host failed to connect and sync sessions");
+
+        // Forward an RPC (`CreateGroup`) through RemoteManager and confirm host tagging.
+        let resp = rm
+            .forward_rpc(
+                "linux-box",
+                Request::CreateGroup {
+                    host_id: Some("linux-box".to_owned()),
+                    name: "backend".to_owned(),
+                    directory: "/tmp".to_owned(),
+                },
+                None,
+            )
+            .await;
+        let Response::Group(g) = resp else {
+            panic!("expected Group response from remote forward_rpc, got {resp:?}");
+        };
+        assert_eq!(g.name, "backend");
+        assert_eq!(g.host_id, "linux-box");
+
+        // Start a local Hub backed by `rm` and attach to the remote session through the local socket!
+        let local_dir = TempTestDir::new("fed-local");
+        let local_sock = local_dir.path().join("local.sock");
+        let Claim::Ours(local_hub) = claim_at(local_sock.clone()).expect("claim local hub") else {
+            panic!("expected Claim::Ours");
+        };
+        let (local_exit_tx, _local_exit_rx) = mpsc::unbounded_channel();
+        let local_pty = PtyManager::new(local_exit_tx);
+        let (local_tx, _local_rx) = mpsc::channel::<Incoming>(32);
+        local_hub.spawn_socket(local_tx, Arc::clone(&local_pty), Some(Arc::clone(&rm)));
+
+        // Publish merged status onto local Hub.
+        let (rg, rs) = rm.merged_remote_groups_and_sessions();
+        local_hub.publish_status(DaemonStatus {
+            groups: rg,
+            sessions: rs,
+            hosts: rm.host_infos(),
+            ..DaemonStatus::default()
+        });
+
+        let attach_stream = tokio::net::UnixStream::connect(&local_sock)
+            .await
+            .expect("connect local hub for remote attach");
+        let (mut a_read, mut a_write) = attach_stream.into_split();
+        let mut req_line = serde_json::to_vec(&Request::Attach {
+            host_id: Some("linux-box".to_owned()),
+            session_id: remote_sess.id.clone(),
+            cols: 80,
+            rows: 24,
+            xpixel: 640,
+            ypixel: 384,
+        })
+        .unwrap();
+        req_line.push(b'\n');
+        a_write.write_all(&req_line).await.unwrap();
+
+        let mut frame_buf = Vec::new();
+        let mut collected = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let replay_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < replay_deadline {
+            let n = tokio::time::timeout(Duration::from_millis(500), a_read.read(&mut tmp))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(n > 0);
+            frame_buf.extend_from_slice(&tmp[..n]);
+            drain_pty_frames(&mut frame_buf, |tag, payload| {
+                if tag == PTY_FRAME_DATA {
+                    collected.extend_from_slice(payload);
+                }
+                true
+            })
+            .unwrap();
+            if String::from_utf8_lossy(&collected).contains("hello_remote_fed") {
+                break;
+            }
+        }
+        assert!(
+            String::from_utf8_lossy(&collected).contains("hello_remote_fed"),
+            "expected remote replay over federated attach stream"
+        );
+
+        // Send live input through local Hub -> remote daemon -> echoed back!
+        let mut live_frame = Vec::new();
+        encode_pty_frame(&mut live_frame, PTY_FRAME_DATA, b"federated_echo_ok\n");
+        a_write.write_all(&live_frame).await.unwrap();
+
+        let echo_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < echo_deadline {
+            let n = tokio::time::timeout(Duration::from_millis(500), a_read.read(&mut tmp))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(n > 0);
+            frame_buf.extend_from_slice(&tmp[..n]);
+            drain_pty_frames(&mut frame_buf, |tag, payload| {
+                if tag == PTY_FRAME_DATA {
+                    collected.extend_from_slice(payload);
+                }
+                true
+            })
+            .unwrap();
+            if String::from_utf8_lossy(&collected).contains("federated_echo_ok") {
+                break;
+            }
+        }
+        assert!(String::from_utf8_lossy(&collected).contains("federated_echo_ok"));
+
+        // Shutting down local RemoteManager must NOT stop the remote daemon!
+        drop(a_read);
+        drop(a_write);
+        rm.shutdown_all().await;
+        let Response::Status(still_alive) = remote_direct.send(&Request::Status).await else {
+            panic!("remote daemon should remain alive after local hub disconnect");
+        };
+        assert_eq!(still_alive.sessions.len(), 1);
+
+        local_hub.close();
+        remote_server.shutdown().await;
     }
 }

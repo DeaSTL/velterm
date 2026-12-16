@@ -7,7 +7,8 @@ mod mcp;
 
 use velterm_core::model::{
     DaemonStatus, ExternalSession, ImportSessionItem, Session, SessionStatus, expand_path,
-    format_age, now_secs, short_id_prefix, shorten_home, sibling_binary,
+    format_age, is_local_host, normalize_host_id, now_secs, short_id_prefix, shorten_home,
+    sibling_binary,
 };
 use velterm_core::protocol::{
     BoundedLine, IPC_MAX_LINE_BYTES, PTY_FRAME_DATA, PTY_FRAME_ERROR, PTY_FRAME_EXITED, Request,
@@ -65,6 +66,10 @@ struct Cli {
     /// Override the veltermd Unix socket path (takes precedence over $VELTERM_SOCKET).
     #[arg(long, global = true, value_name = "PATH")]
     socket: Option<PathBuf>,
+
+    /// Target a specific host alias (e.g. `local` or a configured SSH host).
+    #[arg(long, global = true, value_name = "HOST")]
+    host: Option<String>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -203,10 +208,42 @@ enum Command {
         #[arg(long)]
         launch: bool,
     },
+    /// Manage remote SSH hosts.
+    Host {
+        #[command(subcommand)]
+        action: HostAction,
+    },
     /// Print shell completion script for bash, zsh, or fish.
     Completions { shell: CompletionShell },
     /// Run the Model Context Protocol (MCP) JSON-RPC server over stdio.
     Mcp,
+    /// Internal stdio <-> Unix socket bridge used by SSH ControlMaster channels.
+    #[command(hide = true)]
+    Proxy,
+}
+
+#[derive(Debug, Subcommand)]
+enum HostAction {
+    Ls,
+    Add {
+        name: String,
+        /// SSH destination (defaults to NAME, respecting ~/.ssh/config).
+        ssh: Option<String>,
+        /// Do not auto-connect to this host on daemon startup.
+        #[arg(long)]
+        no_auto_connect: bool,
+        /// Path to the remote `velterm` binary (defaults to `velterm`).
+        #[arg(long)]
+        remote_bin: Option<String>,
+        /// Optional hex accent color for the UI host chip (e.g. `#7aa2f7`).
+        #[arg(long)]
+        color: Option<String>,
+    },
+    Rm { host: String },
+    Connect { host: String },
+    Disconnect { host: String },
+    /// Explicitly stop the remote host's `veltermd` daemon and disconnect.
+    Quit { host: String },
 }
 
 #[derive(Debug, Subcommand)]
@@ -257,23 +294,46 @@ fn filter_sessions<'a>(
     st: &'a DaemonStatus,
     show_archived: bool,
     group_filter: Option<&str>,
+    host_filter: Option<&str>,
 ) -> Vec<&'a Session> {
-    let resolved_gid = group_filter.map(|g| {
+    let norm_host = host_filter
+        .filter(|h| !h.trim().is_empty())
+        .map(normalize_host_id);
+    let resolved_gids: Option<Vec<String>> = group_filter.map(|g| {
         let trimmed = g.trim();
         if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("root") {
-            String::new()
+            vec![String::new()]
         } else {
-            st.groups
+            let mut ids: Vec<String> = st
+                .groups
                 .iter()
-                .find(|gr| gr.id == trimmed || gr.name.eq_ignore_ascii_case(trimmed))
+                .filter(|gr| {
+                    norm_host
+                        .as_deref()
+                        .is_none_or(|h| gr.effective_host().eq_ignore_ascii_case(h))
+                })
+                .filter(|gr| gr.id == trimmed || gr.name.eq_ignore_ascii_case(trimmed))
                 .map(|gr| gr.id.clone())
-                .unwrap_or_else(|| trimmed.to_owned())
+                .collect();
+            if ids.is_empty() {
+                ids.push(trimmed.to_owned());
+            }
+            ids
         }
     });
     st.sessions
         .iter()
         .filter(|s| show_archived || !s.archived)
-        .filter(|s| resolved_gid.as_deref().is_none_or(|gid| s.group_id == gid))
+        .filter(|s| {
+            norm_host
+                .as_deref()
+                .is_none_or(|h| s.effective_host().eq_ignore_ascii_case(h))
+        })
+        .filter(|s| {
+            resolved_gids
+                .as_deref()
+                .is_none_or(|gids| gids.contains(&s.group_id))
+        })
         .collect()
 }
 
@@ -295,9 +355,14 @@ fn run(cli: Cli) -> Result<ExitCode> {
 
     let json_mode = cli.json;
     let quiet = cli.quiet;
+    let host_opt = cli.host.filter(|h| !h.trim().is_empty());
     let cmd = cli.command.unwrap_or(Command::Show { session: None });
 
     match cmd {
+        Command::Proxy => {
+            run_stdio_proxy()?;
+            Ok(ExitCode::SUCCESS)
+        }
         Command::Mcp => {
             mcp::run_mcp_stdio()?;
             Ok(ExitCode::SUCCESS)
@@ -381,9 +446,9 @@ fn run(cli: Cli) -> Result<ExitCode> {
             let Response::Status(st) = resp else {
                 bail!("unexpected daemon response");
             };
-            let Some(s) = st.find_session(&session) else {
-                bail!("session not found: {session}");
-            };
+            let s = st
+                .resolve_session_target(host_opt.as_deref(), &session)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
             if !s.status.is_alive() {
                 bail!(
                     "session '{}' is dead — run `velterm revive {}` first",
@@ -391,15 +456,22 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     s.id
                 );
             }
+            let target_host = if s.is_local() {
+                None
+            } else {
+                Some(s.effective_host().to_owned())
+            };
+            let sid = s.id.clone();
             drop(conn);
-            attach_native_pty(&s.id)?;
+            attach_native_pty(target_host, &sid)?;
             Ok(ExitCode::SUCCESS)
         }
         Command::Ls { archived, group } => {
             let mut conn = connect_or_spawn()?;
             let resp = send_request(&mut conn, &Request::Status)?;
             if let Response::Status(st) = resp {
-                let visible = filter_sessions(&st, archived, group.as_deref());
+                let visible =
+                    filter_sessions(&st, archived, group.as_deref(), host_opt.as_deref());
                 if json_mode {
                     println!("{}", serde_json::to_string(&visible)?);
                 } else if quiet {
@@ -414,33 +486,107 @@ fn run(cli: Cli) -> Result<ExitCode> {
             print_response(&resp, json_mode, quiet);
             Ok(ExitCode::FAILURE)
         }
+        Command::Host {
+            action: HostAction::Ls,
+        } => {
+            let mut conn = connect_or_spawn()?;
+            let resp = send_request(&mut conn, &Request::Status)?;
+            if let Response::Status(st) = resp {
+                if json_mode {
+                    println!("{}", serde_json::to_string(&st.hosts)?);
+                } else if quiet {
+                    for h in &st.hosts {
+                        println!("{}", h.id);
+                    }
+                } else if st.hosts.is_empty() {
+                    println!("local (local)");
+                } else {
+                    for h in &st.hosts {
+                        let count = st
+                            .sessions
+                            .iter()
+                            .filter(|s| {
+                                !s.archived && s.effective_host().eq_ignore_ascii_case(&h.id)
+                            })
+                            .count();
+                        let target = if h.ssh.is_empty() { "-" } else { &h.ssh };
+                        let err = h
+                            .error
+                            .as_deref()
+                            .map(|e| format!("  [{e}]"))
+                            .unwrap_or_default();
+                        println!(
+                            "{:<14} {:<12} {:>2} sessions  {}{}",
+                            h.id,
+                            h.state.short_label(),
+                            count,
+                            target,
+                            err
+                        );
+                    }
+                }
+                return Ok(ExitCode::SUCCESS);
+            }
+            print_response(&resp, json_mode, quiet);
+            Ok(ExitCode::FAILURE)
+        }
         Command::Group {
             action: GroupAction::Ls,
         } => {
             let mut conn = connect_or_spawn()?;
             let resp = send_request(&mut conn, &Request::Status)?;
             if let Response::Status(st) = resp {
+                let norm_host = host_opt.as_deref().map(normalize_host_id);
+                let groups: Vec<_> = st
+                    .groups
+                    .iter()
+                    .filter(|g| {
+                        norm_host
+                            .as_deref()
+                            .is_none_or(|h| g.effective_host().eq_ignore_ascii_case(h))
+                    })
+                    .collect();
                 if json_mode {
-                    println!("{}", serde_json::to_string(&st.groups)?);
+                    println!("{}", serde_json::to_string(&groups)?);
                 } else if quiet {
-                    for g in &st.groups {
+                    for g in &groups {
                         println!("{}", g.id);
                     }
-                } else if st.groups.is_empty() {
+                } else if groups.is_empty() {
                     println!("no groups");
                 } else {
-                    for g in &st.groups {
+                    let multi = st.is_multi_host();
+                    for g in &groups {
                         let count = st
                             .sessions
                             .iter()
-                            .filter(|s| !s.archived && s.group_id == g.id)
+                            .filter(|s| {
+                                !s.archived
+                                    && s.group_id == g.id
+                                    && s.effective_host()
+                                        .eq_ignore_ascii_case(g.effective_host())
+                            })
                             .count();
                         let dir = if g.directory.is_empty() {
                             "-".to_owned()
                         } else {
-                            shorten_home(&g.directory)
+                            st.shorten_path_for_host(g.effective_host(), &g.directory)
                         };
-                        println!("{:<10} {:<18} {:>2} sessions   {}", g.id, g.name, count, dir);
+                        if multi {
+                            println!(
+                                "{:<10} {:<12} {:<18} {:>2} sessions   {}",
+                                g.id,
+                                g.effective_host(),
+                                g.name,
+                                count,
+                                dir
+                            );
+                        } else {
+                            println!(
+                                "{:<10} {:<18} {:>2} sessions   {}",
+                                g.id, g.name, count, dir
+                            );
+                        }
                     }
                 }
                 return Ok(ExitCode::SUCCESS);
@@ -466,17 +612,22 @@ fn run(cli: Cli) -> Result<ExitCode> {
             let disc = send_request(
                 &mut conn,
                 &Request::DiscoverExternal {
+                    host_id: host_opt.clone(),
                     tool,
                     limit: fetch_limit,
                     exclude_imported,
                 },
             )?;
-            let Response::ExternalSessions { sessions } = disc else {
+            let Response::ExternalSessions { host_id, sessions } = disc else {
                 print_response(&disc, json_mode, quiet);
                 return Ok(ExitCode::FAILURE);
             };
             if list {
-                print_response(&Response::ExternalSessions { sessions }, json_mode, quiet);
+                print_response(
+                    &Response::ExternalSessions { host_id, sessions },
+                    json_mode,
+                    quiet,
+                );
                 return Ok(ExitCode::SUCCESS);
             }
 
@@ -516,6 +667,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             let resp = send_request(
                 &mut conn,
                 &Request::ImportSessions {
+                    host_id: host_opt,
                     items: selected,
                     group_id: group,
                     launch,
@@ -529,7 +681,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             })
         }
         other => {
-            let (req, custom_timeout) = build_rpc_request(other)?;
+            let (req, custom_timeout) = build_rpc_request(other, host_opt)?;
             let mut conn = connect_or_spawn()?;
             if let Some(t) = custom_timeout {
                 let _ = conn.set_read_timeout(Some(t));
@@ -565,9 +717,19 @@ fn read_prompt_from_stdin() -> Result<String> {
     Ok(trimmed.to_owned())
 }
 
-fn build_rpc_request(cmd: Command) -> Result<(Request, Option<Duration>)> {
+fn build_rpc_request(
+    cmd: Command,
+    host_id: Option<String>,
+) -> Result<(Request, Option<Duration>)> {
+    let is_remote = host_id.as_deref().is_some_and(|h| !is_local_host(h));
     Ok(match cmd {
-        Command::Show { session } => (Request::Show { session_id: session }, None),
+        Command::Show { session } => (
+            Request::Show {
+                host_id,
+                session_id: session,
+            },
+            None,
+        ),
         Command::Spawn {
             prompt,
             saved,
@@ -577,17 +739,22 @@ fn build_rpc_request(cmd: Command) -> Result<(Request, Option<Duration>)> {
             dir,
             group,
         } => {
-            let resolved_dir = dir.map(|d| resolve_dir(&d)).or_else(|| {
-                if group.is_none() {
-                    std::env::current_dir()
-                        .ok()
-                        .map(|p| p.to_string_lossy().into_owned())
-                } else {
-                    None
-                }
-            });
+            let resolved_dir = if is_remote {
+                dir
+            } else {
+                dir.map(|d| resolve_dir(&d)).or_else(|| {
+                    if group.is_none() {
+                        std::env::current_dir()
+                            .ok()
+                            .map(|p| p.to_string_lossy().into_owned())
+                    } else {
+                        None
+                    }
+                })
+            };
             (
                 Request::CreateSession {
+                    host_id,
                     name,
                     tool,
                     directory: resolved_dir,
@@ -611,6 +778,7 @@ fn build_rpc_request(cmd: Command) -> Result<(Request, Option<Duration>)> {
             };
             (
                 Request::SendPrompt {
+                    host_id,
                     session_id: session,
                     prompt,
                 },
@@ -619,6 +787,7 @@ fn build_rpc_request(cmd: Command) -> Result<(Request, Option<Duration>)> {
         }
         Command::Keys { session, keys } => (
             Request::SendKeys {
+                host_id,
                 session_id: session,
                 keys,
             },
@@ -630,6 +799,7 @@ fn build_rpc_request(cmd: Command) -> Result<(Request, Option<Duration>)> {
             ansi,
         } => (
             Request::ReadPane {
+                host_id,
                 session_id: session,
                 lines,
                 ansi,
@@ -652,27 +822,54 @@ fn build_rpc_request(cmd: Command) -> Result<(Request, Option<Duration>)> {
             }
             (
                 Request::WaitSession {
+                    host_id,
                     session_id: session,
                     until: states,
                     timeout_secs: timeout,
                 },
-                Some(Duration::from_secs(timeout + 5)),
+                Some(Duration::from_secs(timeout + 10)),
             )
         }
-        Command::Diff { session } => (Request::GetDiff { session_id: session }, None),
+        Command::Diff { session } => (
+            Request::GetDiff {
+                host_id,
+                session_id: session,
+            },
+            None,
+        ),
         Command::Archive { session, unarchive } => (
             Request::ArchiveSession {
+                host_id,
                 session_id: session,
                 archived: !unarchive,
             },
             None,
         ),
-        Command::Kill { session } => (Request::KillSession { session_id: session }, None),
-        Command::Revive { session } => (Request::ReviveSession { session_id: session }, None),
-        Command::Restart { session } => (Request::RestartSession { session_id: session }, None),
+        Command::Kill { session } => (
+            Request::KillSession {
+                host_id,
+                session_id: session,
+            },
+            None,
+        ),
+        Command::Revive { session } => (
+            Request::ReviveSession {
+                host_id,
+                session_id: session,
+            },
+            None,
+        ),
+        Command::Restart { session } => (
+            Request::RestartSession {
+                host_id,
+                session_id: session,
+            },
+            None,
+        ),
         Command::Rename { first, second } => match second {
             Some(new_name) => (
                 Request::RenameSession {
+                    host_id,
                     session_id: first,
                     name: new_name,
                 },
@@ -685,6 +882,7 @@ fn build_rpc_request(cmd: Command) -> Result<(Request, Option<Duration>)> {
                     .context("provide <SESSION_OR_NAME> <NEW_NAME> or run inside a velterm session")?;
                 (
                     Request::RenameSession {
+                        host_id,
                         session_id: sid,
                         name: first,
                     },
@@ -694,18 +892,28 @@ fn build_rpc_request(cmd: Command) -> Result<(Request, Option<Duration>)> {
         },
         Command::Move { session, group } => (
             Request::MoveSession {
+                host_id,
                 session_id: session,
                 group_id: normalize_group_target(&group),
             },
             None,
         ),
-        Command::Rm { session } => (Request::DeleteSession { session_id: session }, None),
+        Command::Rm { session } => (
+            Request::DeleteSession {
+                host_id,
+                session_id: session,
+            },
+            None,
+        ),
         Command::Group { action } => match action {
             GroupAction::Add { name, dir } => (
                 Request::CreateGroup {
+                    host_id,
                     name,
                     directory: if dir.trim().is_empty() {
                         String::new()
+                    } else if is_remote {
+                        dir
                     } else {
                         resolve_dir(&dir)
                     },
@@ -714,13 +922,44 @@ fn build_rpc_request(cmd: Command) -> Result<(Request, Option<Duration>)> {
             ),
             GroupAction::Rename { group, name } => (
                 Request::RenameGroup {
+                    host_id,
                     group_id: group,
                     name,
                 },
                 None,
             ),
-            GroupAction::Rm { group } => (Request::DeleteGroup { group_id: group }, None),
+            GroupAction::Rm { group } => (
+                Request::DeleteGroup {
+                    host_id,
+                    group_id: group,
+                },
+                None,
+            ),
             GroupAction::Ls => bail!("internal error: group ls handled separately"),
+        },
+        Command::Host { action } => match action {
+            HostAction::Add {
+                name,
+                ssh,
+                no_auto_connect,
+                remote_bin,
+                color,
+            } => (
+                Request::HostAdd {
+                    ssh: ssh.unwrap_or_else(|| name.clone()),
+                    name,
+                    auto_connect: !no_auto_connect,
+                    remote_bin,
+                    color,
+                    ssh_args: Vec::new(),
+                },
+                None,
+            ),
+            HostAction::Rm { host } => (Request::HostRemove { host_id: host }, None),
+            HostAction::Connect { host } => (Request::HostConnect { host_id: host }, None),
+            HostAction::Disconnect { host } => (Request::HostDisconnect { host_id: host }, None),
+            HostAction::Quit { host } => (Request::HostQuit { host_id: host }, None),
+            HostAction::Ls => bail!("internal error: host ls handled separately"),
         },
         _ => bail!("internal error: command handled separately"),
     })
@@ -863,24 +1102,45 @@ fn print_session_table(st: &DaemonStatus, visible: &[&Session]) {
         println!("no sessions (use `velterm spawn` or press `n` in veltermui)");
         return;
     }
+    let multi = st.is_multi_host();
     for s in visible {
         let group_name = st
             .groups
             .iter()
-            .find(|g| g.id == s.group_id)
+            .find(|g| {
+                g.id == s.group_id
+                    && g.effective_host()
+                        .eq_ignore_ascii_case(s.effective_host())
+            })
             .map(|g| g.name.as_str())
             .unwrap_or("-");
-        println!(
-            "{} {:<4}  {:<10} {:<18} {:<9} {:<12} {:>4}  {}",
-            s.status.glyph(),
-            s.status.short_label(),
-            s.id,
-            s.name,
-            s.tool,
-            group_name,
-            format_age(s.updated_at, now),
-            shorten_home(&s.directory),
-        );
+        let dir = st.shorten_path_for_host(s.effective_host(), &s.directory);
+        if multi {
+            println!(
+                "{} {:<4}  {:<12} {:<10} {:<18} {:<9} {:<12} {:>4}  {}",
+                s.status.glyph(),
+                s.status.short_label(),
+                s.effective_host(),
+                s.id,
+                s.name,
+                s.tool,
+                group_name,
+                format_age(s.updated_at, now),
+                dir,
+            );
+        } else {
+            println!(
+                "{} {:<4}  {:<10} {:<18} {:<9} {:<12} {:>4}  {}",
+                s.status.glyph(),
+                s.status.short_label(),
+                s.id,
+                s.name,
+                s.tool,
+                group_name,
+                format_age(s.updated_at, now),
+                dir,
+            );
+        }
     }
 }
 
@@ -915,6 +1175,14 @@ fn print_response(resp: &Response, as_json: bool, quiet: bool) {
                 c.total, c.working, c.waiting, c.finished, c.errored, c.idle, c.dead
             );
             println!("groups:   {}", st.groups.len());
+            if st.is_multi_host() {
+                let host_list: Vec<String> = st
+                    .hosts
+                    .iter()
+                    .map(|h| format!("{}({})", h.id, h.state.as_str()))
+                    .collect();
+                println!("hosts:    {}", host_list.join(", "));
+            }
         }
         Response::Session(s) => {
             if quiet {
@@ -950,6 +1218,7 @@ fn print_response(resp: &Response, as_json: bool, quiet: bool) {
             session_id,
             status,
             content,
+            ..
         } => {
             if !content.is_empty() {
                 print!("{content}");
@@ -968,6 +1237,7 @@ fn print_response(resp: &Response, as_json: bool, quiet: bool) {
             status,
             timed_out,
             summary,
+            ..
         } => {
             if quiet {
                 println!("{}", status.as_str());
@@ -984,7 +1254,7 @@ fn print_response(resp: &Response, as_json: bool, quiet: bool) {
                 println!("  {summary}");
             }
         }
-        Response::FocusSession { session_id } => {
+        Response::FocusSession { session_id, .. } => {
             if quiet {
                 println!("{session_id}");
             } else {
@@ -1018,10 +1288,12 @@ fn print_response(resp: &Response, as_json: bool, quiet: bool) {
                 }
             }
         }
-        Response::ExternalSessions { sessions } => {
+        Response::ExternalSessions { sessions, .. } => {
             print_external_sessions(sessions, quiet);
         }
-        Response::Imported { sessions, skipped } => {
+        Response::Imported {
+            sessions, skipped, ..
+        } => {
             if quiet {
                 for s in sessions {
                     println!("{}", s.id);
@@ -1048,6 +1320,11 @@ fn print_response(resp: &Response, as_json: bool, quiet: bool) {
                 );
             }
         }
+        Response::DirCompletions { entries, .. } => {
+            for e in entries {
+                println!("{e}");
+            }
+        }
     }
 }
 
@@ -1058,7 +1335,7 @@ fn completion_script(shell: CompletionShell) -> &'static str {
     COMPREPLY=()
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev="${COMP_WORDS[COMP_CWORD-1]}"
-    local cmds="show hide quit status watch ls spawn send keys read wait diff archive kill revive restart rename move rm attach group import completions mcp"
+    local cmds="show hide quit status watch ls spawn send keys read wait diff archive kill revive restart rename move rm attach group host import completions mcp"
     if [[ "${prev}" == "--socket" ]]; then
         COMPREPLY=( $(compgen -f -- "${cur}") )
         return 0
@@ -1088,6 +1365,9 @@ fn completion_script(shell: CompletionShell) -> &'static str {
     case "${cmd}" in
         group)
             COMPREPLY=( $(compgen -W "ls add rename rm" -- "${cur}") )
+            ;;
+        host)
+            COMPREPLY=( $(compgen -W "ls add rm connect disconnect quit" -- "${cur}") )
             ;;
         completions)
             COMPREPLY=( $(compgen -W "bash zsh fish" -- "${cur}") )
@@ -1144,6 +1424,7 @@ _velterm() {
         'rm:Permanently delete a session'
         'attach:Attach directly to a session PTY'
         'group:Manage project groups'
+        'host:Manage remote SSH hosts'
         'import:Discover or import external sessions'
         'completions:Generate shell completions'
         'mcp:Run MCP JSON-RPC server over stdio'
@@ -1291,13 +1572,201 @@ fn write_all_fd(fd: libc::c_int, mut data: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
+fn set_fd_nonblocking(fd: libc::c_int) {
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags >= 0 {
+            let _ = libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+        }
+    }
+}
+
+/// Ensures local `veltermd` is running, connects to its Unix socket, and splices
+/// stdin/stdout <-> Unix socket bidirectionally for SSH `ControlMaster` channels.
+fn run_stdio_proxy() -> Result<()> {
+    let stream = connect_or_spawn()?;
+    let _ = stream.set_read_timeout(None);
+    let _ = stream.set_write_timeout(None);
+    stream.set_nonblocking(true)?;
+    set_fd_nonblocking(libc::STDIN_FILENO);
+    set_fd_nonblocking(libc::STDOUT_FILENO);
+    pump_proxy_fds(libc::STDIN_FILENO, libc::STDOUT_FILENO, &stream)
+}
+
+fn pump_proxy_fds(in_fd: libc::c_int, out_fd: libc::c_int, stream: &UnixStream) -> Result<()> {
+    const MAX_PENDING_BYTES: usize = 512 * 1024;
+    let sock_fd = stream.as_raw_fd();
+    let mut to_sock: Vec<u8> = Vec::with_capacity(16 * 1024);
+    let mut to_sock_off = 0usize;
+    let mut to_out: Vec<u8> = Vec::with_capacity(16 * 1024);
+    let mut to_out_off = 0usize;
+    let mut in_open = true;
+    let mut sock_read_open = true;
+    let mut sock_write_shutdown = false;
+    let mut tmp = [0u8; 16 * 1024];
+
+    loop {
+        let sock_pending = to_sock.len().saturating_sub(to_sock_off);
+        let out_pending = to_out.len().saturating_sub(to_out_off);
+
+        if !in_open && sock_pending == 0 && !sock_write_shutdown {
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+            sock_write_shutdown = true;
+        }
+        if !sock_read_open && out_pending == 0 {
+            break;
+        }
+
+        let mut pfds = [
+            libc::pollfd {
+                fd: if in_open && sock_pending < MAX_PENDING_BYTES {
+                    in_fd
+                } else {
+                    -1
+                },
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: if out_pending > 0 { out_fd } else { -1 },
+                events: libc::POLLOUT,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: if sock_read_open || sock_pending > 0 {
+                    sock_fd
+                } else {
+                    -1
+                },
+                events: (if sock_read_open && out_pending < MAX_PENDING_BYTES {
+                    libc::POLLIN
+                } else {
+                    0
+                }) | (if sock_pending > 0 { libc::POLLOUT } else { 0 }),
+                revents: 0,
+            },
+        ];
+
+        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, -1) };
+        if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err.into());
+        }
+
+        // Read from stdin -> queue for socket
+        if pfds[0].fd >= 0 && (pfds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0
+        {
+            loop {
+                if to_sock.len().saturating_sub(to_sock_off) >= MAX_PENDING_BYTES {
+                    break;
+                }
+                let n = unsafe { libc::read(in_fd, tmp.as_mut_ptr().cast(), tmp.len()) };
+                if n > 0 {
+                    to_sock.extend_from_slice(&tmp[..n as usize]);
+                } else if n == 0 {
+                    in_open = false;
+                    break;
+                } else {
+                    let err = std::io::Error::last_os_error();
+                    match err.kind() {
+                        std::io::ErrorKind::WouldBlock => break,
+                        std::io::ErrorKind::Interrupted => continue,
+                        _ => {
+                            in_open = false;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Read from socket -> queue for stdout
+        if pfds[2].fd >= 0 && (pfds[2].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0
+        {
+            loop {
+                if to_out.len().saturating_sub(to_out_off) >= MAX_PENDING_BYTES {
+                    break;
+                }
+                let n = unsafe { libc::read(sock_fd, tmp.as_mut_ptr().cast(), tmp.len()) };
+                if n > 0 {
+                    to_out.extend_from_slice(&tmp[..n as usize]);
+                } else if n == 0 {
+                    sock_read_open = false;
+                    break;
+                } else {
+                    let err = std::io::Error::last_os_error();
+                    match err.kind() {
+                        std::io::ErrorKind::WouldBlock => break,
+                        std::io::ErrorKind::Interrupted => continue,
+                        _ => {
+                            sock_read_open = false;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Flush queue -> socket
+        while to_sock_off < to_sock.len() {
+            let slice = &to_sock[to_sock_off..];
+            let n = unsafe { libc::write(sock_fd, slice.as_ptr().cast(), slice.len()) };
+            if n > 0 {
+                to_sock_off += n as usize;
+            } else {
+                let err = std::io::Error::last_os_error();
+                match err.kind() {
+                    std::io::ErrorKind::WouldBlock => break,
+                    std::io::ErrorKind::Interrupted => continue,
+                    _ => {
+                        to_sock.clear();
+                        to_sock_off = 0;
+                        in_open = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if to_sock_off > 0 && to_sock_off >= to_sock.len() {
+            to_sock.clear();
+            to_sock_off = 0;
+        }
+
+        // Flush queue -> stdout
+        while to_out_off < to_out.len() {
+            let slice = &to_out[to_out_off..];
+            let n = unsafe { libc::write(out_fd, slice.as_ptr().cast(), slice.len()) };
+            if n > 0 {
+                to_out_off += n as usize;
+            } else {
+                let err = std::io::Error::last_os_error();
+                match err.kind() {
+                    std::io::ErrorKind::WouldBlock => break,
+                    std::io::ErrorKind::Interrupted => continue,
+                    _ => return Ok(()),
+                }
+            }
+        }
+        if to_out_off > 0 && to_out_off >= to_out.len() {
+            to_out.clear();
+            to_out_off = 0;
+        }
+    }
+
+    Ok(())
+}
+
 /// Attaches the current terminal directly to a live `veltermd` PTY session over the
 /// framed binary Unix socket stream (zero `tmux` required; press `Ctrl+]` to detach).
-fn attach_native_pty(session_id: &str) -> Result<()> {
+fn attach_native_pty(host_id: Option<String>, session_id: &str) -> Result<()> {
     let (cols, rows, xpixel, ypixel) = query_tty_winsize();
     let mut stream = UnixStream::connect(effective_socket_path())
         .context("failed to connect to veltermd attach socket")?;
     let req = Request::Attach {
+        host_id,
         session_id: session_id.to_owned(),
         cols,
         rows,
@@ -1495,13 +1964,44 @@ mod tests {
         ));
 
         let mv = Cli::try_parse_from(["velterm", "move", "s1", "root"]).unwrap();
-        let (req, _) = build_rpc_request(mv.command.unwrap()).unwrap();
+        let (req, _) = build_rpc_request(mv.command.unwrap(), None).unwrap();
         assert!(matches!(
             req,
             Request::MoveSession {
+                host_id: None,
                 ref session_id,
                 ref group_id
             } if session_id == "s1" && group_id.is_empty()
+        ));
+
+        let host_spawn = Cli::try_parse_from([
+            "velterm",
+            "--host",
+            "linux-box",
+            "spawn",
+            "--dir",
+            "~/work",
+            "--tool",
+            "claude",
+        ])
+        .unwrap();
+        assert_eq!(host_spawn.host.as_deref(), Some("linux-box"));
+        let (req, _) = build_rpc_request(host_spawn.command.unwrap(), host_spawn.host).unwrap();
+        assert!(matches!(
+            req,
+            Request::CreateSession {
+                host_id: Some(ref h),
+                directory: Some(ref d),
+                ..
+            } if h == "linux-box" && d == "~/work"
+        ));
+
+        let host_add = Cli::try_parse_from(["velterm", "host", "add", "gpu", "ubuntu@gpu"]).unwrap();
+        let (req, _) = build_rpc_request(host_add.command.unwrap(), None).unwrap();
+        assert!(matches!(
+            req,
+            Request::HostAdd { ref name, ref ssh, auto_connect: true, .. }
+                if name == "gpu" && ssh == "ubuntu@gpu"
         ));
 
         let send_stdin = Cli::try_parse_from(["velterm", "send", "s1", "--stdin"]).unwrap();
@@ -1561,6 +2061,7 @@ mod tests {
             name: "Alpha".into(),
             directory: String::new(),
             collapsed: false,
+            host_id: String::new(),
         });
         st.sessions = vec![
             Session {
@@ -1577,6 +2078,7 @@ mod tests {
                 archived: false,
                 created_at: 0,
                 updated_at: 0,
+                host_id: String::new(),
             },
             Session {
                 id: "s2".into(),
@@ -1592,14 +2094,50 @@ mod tests {
                 archived: true,
                 created_at: 0,
                 updated_at: 0,
+                host_id: "linux-box".into(),
             },
         ];
 
-        assert_eq!(filter_sessions(&st, false, None).len(), 1);
-        assert_eq!(filter_sessions(&st, true, None).len(), 2);
-        assert_eq!(filter_sessions(&st, false, Some("alpha")).len(), 1);
-        assert_eq!(filter_sessions(&st, true, Some("root")).len(), 1);
-        assert_eq!(filter_sessions(&st, false, Some("root")).len(), 0);
+        assert_eq!(filter_sessions(&st, false, None, None).len(), 1);
+        assert_eq!(filter_sessions(&st, true, None, None).len(), 2);
+        assert_eq!(filter_sessions(&st, false, Some("alpha"), None).len(), 1);
+        assert_eq!(filter_sessions(&st, true, Some("root"), None).len(), 1);
+        assert_eq!(filter_sessions(&st, false, Some("root"), None).len(), 0);
+        assert_eq!(filter_sessions(&st, true, None, Some("linux-box")).len(), 1);
+        assert_eq!(filter_sessions(&st, true, None, Some("local")).len(), 1);
+    }
+
+    #[test]
+    fn pump_proxy_fds_forwards_bidirectionally_and_exits_on_eof() {
+        let (client_sock, mut server_sock) = UnixStream::pair().unwrap();
+        client_sock.set_nonblocking(true).unwrap();
+        let (in_r, mut in_w) = UnixStream::pair().unwrap();
+        let (mut out_r, out_w) = UnixStream::pair().unwrap();
+        in_r.set_nonblocking(true).unwrap();
+        out_w.set_nonblocking(true).unwrap();
+
+        let in_fd = in_r.as_raw_fd();
+        let out_fd = out_w.as_raw_fd();
+        let pump = std::thread::spawn(move || {
+            let _keep_in = in_r;
+            let _keep_out = out_w;
+            pump_proxy_fds(in_fd, out_fd, &client_sock).unwrap();
+        });
+
+        in_w.write_all(b"{\"cmd\":\"status\"}\n").unwrap();
+        in_w.shutdown(std::net::Shutdown::Write).unwrap();
+
+        let mut received = String::new();
+        server_sock.read_to_string(&mut received).unwrap();
+        assert_eq!(received, "{\"cmd\":\"status\"}\n");
+
+        server_sock.write_all(b"{\"type\":\"ok\",\"message\":\"pong\"}\n").unwrap();
+        drop(server_sock);
+
+        let mut reply = String::new();
+        out_r.read_to_string(&mut reply).unwrap();
+        assert_eq!(reply, "{\"type\":\"ok\",\"message\":\"pong\"}\n");
+        pump.join().unwrap();
     }
 
     #[test]

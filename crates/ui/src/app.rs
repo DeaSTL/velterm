@@ -7,10 +7,12 @@
 //! - Git worktree spawning (`n` toggle) and saved prompt templates (`~/.config/velterm/config.toml`)
 
 use crate::commands::{
-    CmdMode, ExAction, VELTERM_OPACITY_ZONES, build_suggestions, parse_ex_command, status_color,
+    CmdMode, ExAction, HostExAction, RemoteDirCache, VELTERM_OPACITY_ZONES,
+    build_suggestions_with_context, detect_remote_dir_query, parse_ex_command, status_color,
 };
 use crate::icons::{AgIcon, draw_icon_centered};
 use crate::term::{EmbeddedTerm, cell_metrics};
+use std::collections::HashSet;
 use std::time::{Duration, Instant};
 use vellum::clipboard::read_clipboard;
 use vellum::cmdbar::{CommandBar, CommandBarEvent, fuzzy_match};
@@ -33,8 +35,9 @@ use vellum::event::{
 };
 use vellum::widgets::{HitList, ScrollbarGeom, draw_throbber, mix_rgba};
 use velterm_core::model::{
-    DaemonStatus, DiffLineKind, ExternalSession, Group, ImportSessionItem, Session, SessionDiff,
-    SessionStatus, ToolInfo, format_age, home_dir_str, now_secs, shorten_home,
+    DaemonStatus, DiffLineKind, ExternalSession, Group, HostConnectionState, HostInfo,
+    ImportSessionItem, LOCAL_HOST_ID, Session, SessionDiff, SessionStatus, ToolInfo, format_age,
+    home_dir_str, is_local_host, normalize_host_id, now_secs, shorten_home,
 };
 use velterm_core::protocol::{Request, Response};
 use velterm_core::tools::find_tool;
@@ -63,6 +66,51 @@ const R_SURFACE: f32 = R_MD;
 #[inline]
 fn zone_tint_u32(color: [f32; 4], zone_alpha: f32) -> u32 {
     to_u32(zone_tint(color, zone_alpha))
+}
+
+fn parse_hex_rgba(hex: &str) -> Option<[f32; 4]> {
+    let raw = hex.trim().trim_start_matches('#');
+    if raw.len() != 6 {
+        return None;
+    }
+    let r = u8::from_str_radix(&raw[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&raw[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&raw[4..6], 16).ok()?;
+    Some([r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 1.0])
+}
+
+fn warn_rgba(pal: &Palette) -> [f32; 4] {
+    if is_monochrome_palette(pal) {
+        pal.fg
+    } else if pal.light {
+        [0.73, 0.39, 0.12, 1.0]
+    } else {
+        [0.91, 0.58, 0.27, 1.0]
+    }
+}
+
+fn host_accent_rgba(host: Option<&HostInfo>, pal: &Palette) -> [f32; 4] {
+    if let Some(h) = host {
+        match h.state {
+            HostConnectionState::AuthRequired => return warn_rgba(pal),
+            HostConnectionState::VersionMismatch => return pal.err,
+            HostConnectionState::Offline => return pal.mut_fg,
+            HostConnectionState::Connecting | HostConnectionState::Reconnecting => {
+                return warn_rgba(pal);
+            }
+            HostConnectionState::Local | HostConnectionState::Connected => {
+                if let Some(col) = h.color.as_deref().and_then(parse_hex_rgba) {
+                    return col;
+                }
+                return if h.state == HostConnectionState::Local {
+                    pal.acc
+                } else {
+                    pal.ok
+                };
+            }
+        }
+    }
+    pal.acc
 }
 
 fn plural(count: usize, singular: &str, plural_word: &str) -> String {
@@ -114,9 +162,18 @@ pub enum FocusMode {
     Term,
 }
 
+#[derive(Debug, Clone)]
+pub struct MergedGroup {
+    pub key: String,
+    pub name: String,
+    pub backing: Vec<(String, String)>, // (host_id, group_id)
+    pub collapsed: bool,
+    pub primary_group_idx: usize,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RailItem {
-    GroupHeader { group_idx: usize },
+    GroupHeader { merged_idx: usize },
     SessionRow { sess_idx: usize, indented: bool },
 }
 
@@ -125,6 +182,8 @@ pub enum HitTarget {
     RailDivider,
     RailScrollbar,
     ToggleRail,
+    HostChip(usize),
+    HostAddBtn,
     RailNewSessionBtn,
     RailEmptyNewSessionBtn,
     WelcomeNewSessionBtn,
@@ -151,6 +210,7 @@ pub enum HitTarget {
     ModalCancel,
     ModalCloseBtn,
     ModalField(usize),
+    ModalHost(usize),
     ModalTool(usize),
     DiffFileRow(usize),
     DiffLineRow(usize),
@@ -162,6 +222,7 @@ pub enum HitTarget {
     DiffSendReview,
     DiffRefresh,
     ImportFilter(ImportToolFilter),
+    ImportHost(usize),
     ImportSearchInput,
     ImportRow(usize),
     ImportSubmit(bool), // launch
@@ -187,6 +248,7 @@ pub struct DiffCommentCompose {
 
 #[derive(Debug, Clone)]
 pub struct DiffViewState {
+    pub host_id: String,
     pub session_id: String,
     pub session_name: String,
     pub loading: bool,
@@ -222,6 +284,7 @@ impl ImportToolFilter {
 
 #[derive(Debug, Clone)]
 pub struct ImportViewState {
+    pub host_id: String,
     pub loading: bool,
     pub items: Vec<ExternalSession>,
     pub selected: Vec<String>, // external_ids checked for import
@@ -262,9 +325,17 @@ impl ImportViewState {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfirmKind {
-    DeleteSession { session_id: String },
-    DeleteGroup { group_id: String },
-    RestartSession { session_id: String },
+    DeleteSession {
+        host_id: Option<String>,
+        session_id: String,
+    },
+    DeleteGroup {
+        targets: Vec<(Option<String>, String)>,
+    },
+    RestartSession {
+        host_id: Option<String>,
+        session_id: String,
+    },
     QuitDaemon,
 }
 
@@ -272,11 +343,12 @@ pub enum ConfirmKind {
 pub enum Overlay {
     None,
     NewSession {
+        host_id: String,
         tool_idx: usize,
         name: TextInputState,
         directory: TextInputState,
         dir_edited: bool,
-        group_idx: usize, // 0 = ungrouped, 1.. = groups[idx-1]
+        group_idx: usize, // 0 = ungrouped, 1.. = host_groups[idx-1]
         prompt: TextInputState,
         worktree: bool,
         saved_idx: usize, // 0 = none, 1.. = saved_prompts[idx-1]
@@ -284,13 +356,16 @@ pub enum Overlay {
         scroll_y: f32,
     },
     NewGroup {
+        host_id: String,
         name: TextInputState,
         directory: TextInputState,
         field: usize, // 0=name, 1=dir
     },
     Rename {
+        host_id: Option<String>,
         target_id: String,
         is_group: bool,
+        group_targets: Vec<(Option<String>, String)>,
         input: TextInputState,
     },
     ConfirmAction {
@@ -313,6 +388,7 @@ pub enum Overlay {
 
 #[derive(Debug, Clone)]
 pub struct RailDrag {
+    pub sess_host: String,
     pub sess_id: String,
     pub sess_name: String,
     pub already_active: bool,
@@ -328,6 +404,7 @@ pub enum UiAction {
     SaveTheme(ThemeKind),
     SaveOpacity(OpacityConfig),
     AttachTerm {
+        host_id: Option<String>,
         session_id: String,
     },
     DetachTerm,
@@ -419,11 +496,18 @@ pub struct AppState {
 
     pub connected: bool,
     pub status: DaemonStatus,
+    pub merged_groups: Vec<MergedGroup>,
+    pub hidden_hosts: HashSet<String>,
+    pub solo_host: Option<String>,
+    pub pending_reattach: Option<(String, String)>,
+    pub remote_dir_cache: Option<RemoteDirCache>,
+    pub remote_dir_inflight: Option<(String, String)>,
     pub rail_items: Vec<RailItem>,
     pub selected_idx: usize,
     pub active_session_id: Option<String>,
+    pub active_session_host: Option<String>,
     pub pending_focus_session: Option<String>,
-    pub attached_session: Option<String>,
+    pub attached_session: Option<(String, String)>,
     pub attach_error: Option<String>,
     pub auto_detached_at: Option<Instant>,
 
@@ -558,9 +642,16 @@ impl AppState {
             last_prims: 0,
             connected: false,
             status: DaemonStatus::default(),
+            merged_groups: Vec::new(),
+            hidden_hosts: HashSet::new(),
+            solo_host: None,
+            pending_reattach: None,
+            remote_dir_cache: None,
+            remote_dir_inflight: None,
             rail_items: Vec::new(),
             selected_idx: 0,
             active_session_id: None,
+            active_session_host: None,
             pending_focus_session: initial_session,
             attached_session: None,
             attach_error: None,
@@ -681,10 +772,15 @@ impl AppState {
     pub fn window_title(&self) -> String {
         let c = self.status.counts();
         if let Some(s) = self.active_session() {
-            if c.waiting > 0 {
-                format!("velterm · {} [{} WAIT]", s.name, c.waiting)
+            let label = if !s.is_local() {
+                format!("{}:{}", s.effective_host(), s.name)
             } else {
-                format!("velterm · {}", s.name)
+                s.name.clone()
+            };
+            if c.waiting > 0 {
+                format!("velterm · {label} [{} WAIT]", c.waiting)
+            } else {
+                format!("velterm · {label}")
             }
         } else {
             "velterm".to_owned()
@@ -711,6 +807,8 @@ impl AppState {
             Some(
                 HitTarget::RailScrollbar
                 | HitTarget::ToggleRail
+                | HitTarget::HostChip(_)
+                | HitTarget::HostAddBtn
                 | HitTarget::RailNewSessionBtn
                 | HitTarget::RailEmptyNewSessionBtn
                 | HitTarget::WelcomeNewSessionBtn
@@ -733,6 +831,7 @@ impl AppState {
                 | HitTarget::ModalSubmit
                 | HitTarget::ModalCancel
                 | HitTarget::ModalCloseBtn
+                | HitTarget::ModalHost(_)
                 | HitTarget::ModalTool(_)
                 | HitTarget::DiffFileRow(_)
                 | HitTarget::DiffLineRow(_)
@@ -743,6 +842,7 @@ impl AppState {
                 | HitTarget::DiffSendReview
                 | HitTarget::DiffRefresh
                 | HitTarget::ImportFilter(_)
+                | HitTarget::ImportHost(_)
                 | HitTarget::ImportRow(_)
                 | HitTarget::ImportSubmit(_)
                 | HitTarget::ImportRefresh
@@ -768,7 +868,12 @@ impl AppState {
             &self.overlay,
             Overlay::ImportSessions(iv) if iv.loading
         );
-        (self.show_rail && self.any_visible_throbber) || modal_loading
+        let host_connecting = self
+            .status
+            .hosts
+            .iter()
+            .any(|h| h.state.is_connecting());
+        (self.show_rail && (self.any_visible_throbber || host_connecting)) || modal_loading
     }
 
     pub fn toast_deadline(&self) -> Option<Instant> {
@@ -827,9 +932,148 @@ impl AppState {
         self.term_font_px = (13.0 * s).round().max(10.0);
     }
 
-    pub fn active_session(&self) -> Option<&Session> {
+    pub fn is_host_visible(&self, host_id: &str) -> bool {
+        let norm = normalize_host_id(host_id);
+        !self.hidden_hosts.contains(&norm)
+    }
+
+    pub fn visible_host_count(&self) -> usize {
+        if self.status.hosts.is_empty() {
+            return 1;
+        }
+        self.status
+            .hosts
+            .iter()
+            .filter(|h| self.is_host_visible(&h.id))
+            .count()
+    }
+
+    pub fn toggle_host_filter(&mut self, host_id: &str) {
+        let norm = normalize_host_id(host_id);
+        self.solo_host = None;
+        if !self.hidden_hosts.remove(&norm) {
+            self.hidden_hosts.insert(norm);
+        }
+        self.rebuild_rail();
+        self.dirty = true;
+    }
+
+    pub fn solo_host_filter(&mut self, host_id: &str) {
+        let norm = normalize_host_id(host_id);
+        if self
+            .solo_host
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case(&norm))
+        {
+            self.solo_host = None;
+            self.hidden_hosts.clear();
+        } else {
+            self.solo_host = Some(norm.clone());
+            self.hidden_hosts.clear();
+            for h in &self.status.hosts {
+                let hid = normalize_host_id(&h.id);
+                if !hid.eq_ignore_ascii_case(&norm) {
+                    self.hidden_hosts.insert(hid);
+                }
+            }
+        }
+        self.rebuild_rail();
+        self.dirty = true;
+    }
+
+    pub fn show_all_hosts(&mut self) {
+        self.solo_host = None;
+        self.hidden_hosts.clear();
+        self.rebuild_rail();
+        self.dirty = true;
+    }
+
+    fn ensure_host_visible(&mut self, host_id: &str) {
+        let norm = normalize_host_id(host_id);
+        if self.hidden_hosts.remove(&norm) {
+            self.solo_host = None;
+        }
+    }
+
+    /// Picks the best default host for spawning/creating a group:
+    /// solo-filtered host if active, else the active session's host, else local.
+    fn default_target_host(&self) -> String {
+        if let Some(solo) = self.solo_host.as_deref()
+            && self.status.find_host(solo).is_some()
+        {
+            return solo.to_owned();
+        }
+        if let Some(s) = self.active_session() {
+            return s.effective_host().to_owned();
+        }
+        let visible: Vec<&HostInfo> = self
+            .status
+            .hosts
+            .iter()
+            .filter(|h| self.is_host_visible(&h.id))
+            .collect();
+        if visible.len() == 1 {
+            return visible[0].id.clone();
+        }
+        LOCAL_HOST_ID.to_owned()
+    }
+
+    fn tools_for_host(&self, host_id: &str) -> &[ToolInfo] {
+        if let Some(h) = self.status.find_host(host_id)
+            && !h.tools.is_empty()
+        {
+            return &h.tools;
+        }
+        &self.status.tools
+    }
+
+    fn groups_for_host(&self, host_id: &str) -> Vec<&Group> {
+        let norm = normalize_host_id(host_id);
+        self.status
+            .groups
+            .iter()
+            .filter(|g| g.effective_host().eq_ignore_ascii_case(&norm))
+            .collect()
+    }
+
+    fn host_has_hidden_attention(&self, host_id: &str) -> bool {
+        let norm = normalize_host_id(host_id);
+        self.status.sessions.iter().any(|s| {
+            !s.archived
+                && s.effective_host().eq_ignore_ascii_case(&norm)
+                && matches!(s.status, SessionStatus::Waiting | SessionStatus::Errored)
+        })
+    }
+
+    fn host_id_opt(host_id: &str) -> Option<String> {
+        if is_local_host(host_id) {
+            None
+        } else {
+            Some(normalize_host_id(host_id))
+        }
+    }
+
+    fn set_active_session_ref(&mut self, host_id: &str, session_id: String) {
+        self.active_session_id = Some(session_id);
+        self.active_session_host = Some(normalize_host_id(host_id));
+    }
+
+    fn active_session_idx(&self) -> Option<usize> {
         let id = self.active_session_id.as_deref()?;
-        self.status.sessions.iter().find(|s| s.id == id)
+        if let Some(h) = self.active_session_host.as_deref() {
+            self.status
+                .sessions
+                .iter()
+                .position(|s| s.id == id && s.effective_host().eq_ignore_ascii_case(h))
+                .or_else(|| self.status.sessions.iter().position(|s| s.id == id))
+        } else {
+            self.status.sessions.iter().position(|s| s.id == id)
+        }
+    }
+
+    pub fn active_session(&self) -> Option<&Session> {
+        self.active_session_idx()
+            .and_then(|i| self.status.sessions.get(i))
     }
 
     pub fn selected_session(&self) -> Option<&Session> {
@@ -841,24 +1085,30 @@ impl AppState {
 
     pub fn selected_group(&self) -> Option<&Group> {
         match self.rail_items.get(self.selected_idx)? {
-            RailItem::GroupHeader { group_idx } => self.status.groups.get(*group_idx),
+            RailItem::GroupHeader { merged_idx } => self
+                .merged_groups
+                .get(*merged_idx)
+                .and_then(|mg| self.status.groups.get(mg.primary_group_idx)),
             RailItem::SessionRow { sess_idx, .. } => {
                 let s = self.status.sessions.get(*sess_idx)?;
-                self.status.groups.iter().find(|g| g.id == s.group_id)
+                self.status.groups.iter().find(|g| {
+                    g.id == s.group_id
+                        && g.effective_host()
+                            .eq_ignore_ascii_case(s.effective_host())
+                })
             }
         }
     }
 
-    fn installed_tool_indices(&self) -> Vec<usize> {
-        let mut out: Vec<usize> = self
-            .status
-            .tools
+    fn installed_tool_indices_for(&self, host_id: &str) -> Vec<usize> {
+        let tools = self.tools_for_host(host_id);
+        let mut out: Vec<usize> = tools
             .iter()
             .enumerate()
             .filter(|(_, t)| t.installed)
             .map(|(i, _)| i)
             .collect();
-        if out.is_empty() && !self.status.tools.is_empty() {
+        if out.is_empty() && !tools.is_empty() {
             out.push(0);
         }
         out
@@ -905,6 +1155,22 @@ impl AppState {
         match resp {
             Response::Status(st) => {
                 self.status = *st;
+                // Auto-reattach active remote terminal seamlessly when its host recovers!
+                if let Some((ref phost, ref psid)) = self.pending_reattach.clone()
+                    && self.status.host_is_online(phost)
+                    && self.status.sessions.iter().any(|s| {
+                        s.id == *psid
+                            && s.effective_host().eq_ignore_ascii_case(phost)
+                            && s.status.is_alive()
+                    })
+                {
+                    self.pending_reattach = None;
+                    self.attach_error = None;
+                    if self.active_session_id.as_deref() == Some(psid.as_str()) {
+                        self.attached_session = None;
+                        self.notify("SSH", format!("reconnected to {phost} — reattaching"));
+                    }
+                }
                 self.rebuild_rail();
                 self.sync_active_attachment(true);
                 self.title_dirty = true;
@@ -912,22 +1178,34 @@ impl AppState {
             }
             Response::Session(sess) => {
                 let id = sess.id.clone();
+                let host = sess.effective_host().to_owned();
                 let name = sess.name.clone();
                 let gid = sess.group_id.clone();
-                if let Some(existing) = self.status.sessions.iter_mut().find(|s| s.id == id) {
+                self.ensure_host_visible(&host);
+                if let Some(existing) = self.status.sessions.iter_mut().find(|s| {
+                    s.id == id && s.effective_host().eq_ignore_ascii_case(&host)
+                }) {
                     *existing = *sess;
                 } else {
                     self.status.sessions.push(*sess);
                 }
                 if !gid.is_empty()
-                    && let Some(g) = self.status.groups.iter_mut().find(|g| g.id == gid)
+                    && let Some(g) = self.status.groups.iter_mut().find(|g| {
+                        g.id == gid && g.effective_host().eq_ignore_ascii_case(&host)
+                    })
                     && g.collapsed
                 {
                     g.collapsed = false;
-                    self.actions
-                        .push(UiAction::Rpc(Request::ToggleGroup { group_id: gid }));
+                    self.actions.push(UiAction::Rpc(Request::ToggleGroup {
+                        host_id: Self::host_id_opt(&host),
+                        group_id: gid,
+                    }));
                 }
-                self.pending_focus_session = Some(id);
+                self.pending_focus_session = Some(if is_local_host(&host) {
+                    id
+                } else {
+                    format!("{host}/{id}")
+                });
                 self.rebuild_rail();
                 self.sync_active_attachment(true);
                 self.notify("SESSION", name);
@@ -938,8 +1216,15 @@ impl AppState {
                 self.notify("GROUP", g.name);
                 self.dirty = true;
             }
-            Response::FocusSession { session_id } => {
-                self.pending_focus_session = Some(session_id);
+            Response::FocusSession {
+                host_id,
+                session_id,
+            } => {
+                self.pending_focus_session = Some(if is_local_host(&host_id) {
+                    session_id
+                } else {
+                    format!("{host_id}/{session_id}")
+                });
                 self.rebuild_rail();
                 self.sync_active_attachment(true);
                 self.title_dirty = true;
@@ -991,8 +1276,13 @@ impl AppState {
                 }
                 self.notify("ERR", message);
             }
-            Response::ExternalSessions { sessions } => {
-                if let Overlay::ImportSessions(iv) = &mut self.overlay {
+            Response::ExternalSessions {
+                host_id, sessions, ..
+            } => {
+                if let Overlay::ImportSessions(iv) = &mut self.overlay
+                    && normalize_host_id(&iv.host_id)
+                        .eq_ignore_ascii_case(&normalize_host_id(&host_id))
+                {
                     iv.loading = false;
                     iv.items = sessions;
                     iv.cursor = 0;
@@ -1000,9 +1290,22 @@ impl AppState {
                     self.dirty = true;
                 }
             }
-            Response::Imported { sessions, skipped } => {
+            Response::Imported {
+                host_id,
+                sessions,
+                skipped,
+            } => {
                 if let Some(first) = sessions.first() {
-                    self.pending_focus_session = Some(first.id.clone());
+                    let h = if !first.host_id.is_empty() {
+                        first.host_id.as_str()
+                    } else {
+                        host_id.as_str()
+                    };
+                    self.pending_focus_session = Some(if is_local_host(h) {
+                        first.id.clone()
+                    } else {
+                        format!("{h}/{}", first.id)
+                    });
                 }
                 let detail = if sessions.is_empty() {
                     format!("0 imported ({skipped} skipped)")
@@ -1014,29 +1317,55 @@ impl AppState {
                 self.notify("IMPORT", detail);
                 self.dirty = true;
             }
+            Response::DirCompletions {
+                host_id,
+                prefix,
+                entries,
+            } => {
+                self.remote_dir_inflight = None;
+                self.remote_dir_cache = Some(RemoteDirCache {
+                    host_id: normalize_host_id(&host_id),
+                    prefix,
+                    entries,
+                });
+                if let Overlay::CommandBar { mode, .. } = self.overlay {
+                    self.refresh_command_bar_suggestions(mode);
+                    self.dirty = true;
+                }
+            }
             Response::Pane { .. } | Response::WaitResult { .. } => {}
         }
     }
 
     fn rebuild_rail(&mut self) {
-        let prev_identity: Option<(bool, String)> = match self.rail_items.get(self.selected_idx) {
-            Some(RailItem::GroupHeader { group_idx }) => self
-                .status
-                .groups
-                .get(*group_idx)
-                .map(|g| (true, g.id.clone())),
-            Some(RailItem::SessionRow { sess_idx, .. }) => self
-                .status
-                .sessions
-                .get(*sess_idx)
-                .map(|s| (false, s.id.clone())),
-            None => None,
-        };
+        let prev_identity: Option<(bool, String, String)> =
+            match self.rail_items.get(self.selected_idx) {
+                Some(RailItem::GroupHeader { merged_idx }) => self
+                    .merged_groups
+                    .get(*merged_idx)
+                    .map(|mg| (true, mg.key.clone(), String::new())),
+                Some(RailItem::SessionRow { sess_idx, .. }) => self
+                    .status
+                    .sessions
+                    .get(*sess_idx)
+                    .map(|s| (false, s.id.clone(), s.effective_host().to_owned())),
+                None => None,
+            };
+
+        // Ensure host visibility if pending focus targets a specific host.
+        if let Some(target) = self.pending_focus_session.clone()
+            && let Some(s) = self.status.find_session(&target)
+        {
+            let h = s.effective_host().to_owned();
+            self.ensure_host_visible(&h);
+        }
 
         self.rail_items.clear();
+        self.merged_groups.clear();
 
+        // 1. Ungrouped root sessions from visible hosts.
         for (sess_idx, s) in self.status.sessions.iter().enumerate() {
-            if !s.archived && s.group_id.is_empty() {
+            if !s.archived && s.group_id.is_empty() && self.is_host_visible(s.effective_host()) {
                 self.rail_items.push(RailItem::SessionRow {
                     sess_idx,
                     indented: false,
@@ -1044,11 +1373,43 @@ impl AppState {
             }
         }
 
+        // 2. Merge visible hosts' groups by case-insensitive group name (shared workspace!).
         for (group_idx, g) in self.status.groups.iter().enumerate() {
-            self.rail_items.push(RailItem::GroupHeader { group_idx });
-            if !g.collapsed {
+            let ghost = g.effective_host().to_owned();
+            if !self.is_host_visible(&ghost) {
+                continue;
+            }
+            let key = g.name.trim().to_ascii_lowercase();
+            if let Some(mg) = self.merged_groups.iter_mut().find(|m| m.key == key) {
+                mg.backing.push((ghost, g.id.clone()));
+                // Keep merged group expanded if ANY backing host group is expanded.
+                mg.collapsed = mg.collapsed && g.collapsed;
+            } else {
+                self.merged_groups.push(MergedGroup {
+                    key,
+                    name: g.name.clone(),
+                    backing: vec![(ghost, g.id.clone())],
+                    collapsed: g.collapsed,
+                    primary_group_idx: group_idx,
+                });
+            }
+        }
+
+        for merged_idx in 0..self.merged_groups.len() {
+            self.rail_items.push(RailItem::GroupHeader { merged_idx });
+            if !self.merged_groups[merged_idx].collapsed {
                 for (sess_idx, s) in self.status.sessions.iter().enumerate() {
-                    if !s.archived && s.group_id == g.id {
+                    if s.archived || s.group_id.is_empty() {
+                        continue;
+                    }
+                    let shost = s.effective_host();
+                    if !self.is_host_visible(shost) {
+                        continue;
+                    }
+                    let belongs = self.merged_groups[merged_idx].backing.iter().any(|(h, gid)| {
+                        gid == &s.group_id && h.eq_ignore_ascii_case(shost)
+                    });
+                    if belongs {
                         self.rail_items.push(RailItem::SessionRow {
                             sess_idx,
                             indented: true,
@@ -1059,15 +1420,18 @@ impl AppState {
         }
 
         if let Some(target) = self.pending_focus_session.clone()
-            && let Some(sess_idx) = self
-                .status
-                .sessions
-                .iter()
-                .position(|s| !s.archived && (s.id == target || s.name == target))
+            && let Some(found) = self.status.find_session(&target).cloned()
+            && !found.archived
+            && let Some(sess_idx) = self.status.sessions.iter().position(|s| {
+                s.id == found.id
+                    && s.effective_host()
+                        .eq_ignore_ascii_case(found.effective_host())
+            })
         {
             let sid = self.status.sessions[sess_idx].id.clone();
+            let shost = self.status.sessions[sess_idx].effective_host().to_owned();
             let alive = self.status.sessions[sess_idx].status.is_alive();
-            self.active_session_id = Some(sid);
+            self.set_active_session_ref(&shost, sid);
             if let Some(ridx) = self.rail_items.iter().position(|it| {
                 matches!(it, RailItem::SessionRow { sess_idx: i, .. } if *i == sess_idx)
             }) {
@@ -1081,14 +1445,19 @@ impl AppState {
             return;
         }
 
-        if let Some((is_group, id)) = prev_identity {
+        if let Some((is_group, id_or_key, host)) = prev_identity {
             let found = self.rail_items.iter().position(|it| match (it, is_group) {
-                (RailItem::GroupHeader { group_idx }, true) => {
-                    self.status.groups.get(*group_idx).is_some_and(|g| g.id == id)
-                }
-                (RailItem::SessionRow { sess_idx, .. }, false) => {
-                    self.status.sessions.get(*sess_idx).is_some_and(|s| s.id == id)
-                }
+                (RailItem::GroupHeader { merged_idx }, true) => self
+                    .merged_groups
+                    .get(*merged_idx)
+                    .is_some_and(|mg| mg.key == id_or_key),
+                (RailItem::SessionRow { sess_idx, .. }, false) => self
+                    .status
+                    .sessions
+                    .get(*sess_idx)
+                    .is_some_and(|s| {
+                        s.id == id_or_key && s.effective_host().eq_ignore_ascii_case(&host)
+                    }),
                 _ => false,
             });
             if let Some(idx) = found {
@@ -1100,36 +1469,47 @@ impl AppState {
             self.selected_idx = 0;
         }
 
-        let active_exists = self
-            .active_session_id
-            .as_deref()
-            .is_some_and(|id| self.status.sessions.iter().any(|s| s.id == id && !s.archived));
+        // Keep currently attached active session even if its host chip is toggled OFF!
+        let active_exists = self.active_session().is_some_and(|s| !s.archived);
         if !active_exists {
-            self.active_session_id = self
+            let next_active = self
                 .status
                 .sessions
                 .iter()
-                .find(|s| !s.archived)
-                .map(|s| s.id.clone());
-            if let Some(active_id) = self.active_session_id.as_deref()
-                && let Some(ridx) = self.rail_items.iter().position(|it| {
+                .find(|s| !s.archived && self.is_host_visible(s.effective_host()))
+                .or_else(|| self.status.sessions.iter().find(|s| !s.archived))
+                .map(|s| (s.effective_host().to_owned(), s.id.clone()));
+            if let Some((h, sid)) = next_active {
+                self.set_active_session_ref(&h, sid.clone());
+                if let Some(ridx) = self.rail_items.iter().position(|it| {
                     matches!(
                         it,
                         RailItem::SessionRow { sess_idx, .. }
-                            if self.status.sessions.get(*sess_idx).is_some_and(|s| s.id == active_id)
+                            if self.status.sessions.get(*sess_idx).is_some_and(|s| {
+                                s.id == sid && s.effective_host().eq_ignore_ascii_case(&h)
+                            })
                     )
-                })
-            {
-                self.selected_idx = ridx;
+                }) {
+                    self.selected_idx = ridx;
+                }
+            } else {
+                self.active_session_id = None;
+                self.active_session_host = None;
             }
         }
     }
 
     fn select_session_by_idx(&mut self, sess_idx: usize) {
-        let Some(sid) = self.status.sessions.get(sess_idx).map(|s| s.id.clone()) else {
+        let Some((shost, sid)) = self
+            .status
+            .sessions
+            .get(sess_idx)
+            .map(|s| (s.effective_host().to_owned(), s.id.clone()))
+        else {
             return;
         };
-        self.active_session_id = Some(sid);
+        self.pending_reattach = None;
+        self.set_active_session_ref(&shost, sid);
         if let Some(ridx) = self.rail_items.iter().position(|it| {
             matches!(it, RailItem::SessionRow { sess_idx: i, .. } if *i == sess_idx)
         }) {
@@ -1142,8 +1522,9 @@ impl AppState {
 
     fn sync_active_attachment(&mut self, unexpected: bool) {
         let desired = self.active_session().and_then(|s| {
-            if s.status.is_alive() {
-                Some(s.id.clone())
+            let host = s.effective_host().to_owned();
+            if s.status.is_alive() && self.status.host_is_online(&host) {
+                Some((host, s.id.clone()))
             } else {
                 None
             }
@@ -1152,9 +1533,13 @@ impl AppState {
             self.attached_session = desired.clone();
             self.attach_error = None;
             match desired {
-                Some(session_id) => {
+                Some((host, session_id)) => {
                     self.auto_detached_at = None;
-                    self.actions.push(UiAction::AttachTerm { session_id });
+                    self.pending_reattach = None;
+                    self.actions.push(UiAction::AttachTerm {
+                        host_id: Self::host_id_opt(&host),
+                        session_id,
+                    });
                 }
                 None => {
                     self.actions.push(UiAction::DetachTerm);
@@ -1168,7 +1553,17 @@ impl AppState {
     }
 
     pub fn on_term_detached(&mut self, err: Option<String>) {
-        self.attached_session = None;
+        // Arm automatic re-attach if we detached from a remote session due to connection loss.
+        if let Some((host, sid)) = self.attached_session.take()
+            && !is_local_host(&host)
+            && self
+                .status
+                .sessions
+                .iter()
+                .any(|s| s.id == sid && s.effective_host().eq_ignore_ascii_case(&host) && s.status.is_alive())
+        {
+            self.pending_reattach = Some((host, sid));
+        }
         self.term_selecting = false;
         self.term_mouse_button = None;
         self.term_hover_hyperlink = false;
@@ -1435,12 +1830,17 @@ impl AppState {
                                         .status
                                         .sessions
                                         .iter()
-                                        .find(|s| s.id == drag.sess_id)
+                                        .find(|s| {
+                                            s.id == drag.sess_id
+                                                && s.effective_host()
+                                                    .eq_ignore_ascii_case(&drag.sess_host)
+                                        })
                                         .is_some_and(|s| s.status.is_alive());
                                     if alive {
                                         self.focus = FocusMode::Term;
                                     } else {
                                         self.actions.push(UiAction::Rpc(Request::ReviveSession {
+                                            host_id: Self::host_id_opt(&drag.sess_host),
                                             session_id: drag.sess_id,
                                         }));
                                     }
@@ -1478,22 +1878,40 @@ impl AppState {
                             self.dirty = true;
                         }
                     }
+                    BTN_RIGHT if pressed && matches!(self.overlay, Overlay::None) => {
+                        if let Some(HitTarget::HostChip(idx)) = self.hits.hit_at(x, y).cloned()
+                            && let Some(host_id) = self.status.hosts.get(idx).map(|h| h.id.clone())
+                        {
+                            self.solo_host_filter(&host_id);
+                            return;
+                        }
+                        if self.focus == FocusMode::Term && hit_rect(self.term_rect, x, y) {
+                            let (col, row) = self.pointer_to_cell(x, y);
+                            if self.term_mouse_reporting {
+                                self.term_mouse_button = Some(2);
+                            }
+                            self.actions.push(UiAction::TermMouseButton {
+                                button_code: 2,
+                                pressed: true,
+                                col,
+                                row,
+                                modifiers: self.modifiers,
+                            });
+                        }
+                    }
                     BTN_RIGHT
-                        if matches!(self.overlay, Overlay::None)
+                        if !pressed
+                            && matches!(self.overlay, Overlay::None)
                             && self.focus == FocusMode::Term
                             && hit_rect(self.term_rect, x, y) =>
                     {
                         let (col, row) = self.pointer_to_cell(x, y);
-                        if pressed {
-                            if self.term_mouse_reporting {
-                                self.term_mouse_button = Some(2);
-                            }
-                        } else if self.term_mouse_button == Some(2) {
+                        if self.term_mouse_button == Some(2) {
                             self.term_mouse_button = None;
                         }
                         self.actions.push(UiAction::TermMouseButton {
                             button_code: 2,
-                            pressed,
+                            pressed: false,
                             col,
                             row,
                             modifiers: self.modifiers,
@@ -1610,71 +2028,174 @@ impl AppState {
     }
 
     fn commit_rail_drop(&mut self, drag: &RailDrag) {
+        let host_opt = Self::host_id_opt(&drag.sess_host);
         if drag.drop_to_root {
             let first_root = self
                 .status
                 .sessions
                 .iter()
-                .find(|s| !s.archived && s.group_id.is_empty() && s.id != drag.sess_id)
+                .find(|s| {
+                    !s.archived
+                        && s.group_id.is_empty()
+                        && s.effective_host().eq_ignore_ascii_case(&drag.sess_host)
+                        && s.id != drag.sess_id
+                })
                 .map(|s| s.id.clone());
             self.actions.push(UiAction::Rpc(Request::ReorderSession {
+                host_id: host_opt,
                 session_id: drag.sess_id.clone(),
                 target_group_id: String::new(),
+                target_group_name: None,
                 before_session_id: first_root,
             }));
             return;
         }
-        let drop_idx = drag.drop_rail_idx.min(self.rail_items.len());
-        let (target_group_id, before_session_id) = if drop_idx < self.rail_items.len() {
-            match self.rail_items[drop_idx] {
-                RailItem::GroupHeader { group_idx } => {
-                    let gid = self
-                        .status
-                        .groups
-                        .get(group_idx)
-                        .map(|g| g.id.clone())
-                        .unwrap_or_default();
-                    // Dropping onto a group header places at top of that group.
-                    let first_in_group = self
-                        .status
-                        .sessions
-                        .iter()
-                        .find(|s| !s.archived && s.group_id == gid && s.id != drag.sess_id)
-                        .map(|s| s.id.clone());
-                    (gid, first_in_group)
+
+        // Helper: resolve merged group -> (same-host group_id, fallback auto-create group_name).
+        let resolve_merged_for_host =
+            |merged_idx: usize| -> (String, Option<String>) {
+                let Some(mg) = self.merged_groups.get(merged_idx) else {
+                    return (String::new(), None);
+                };
+                if let Some((_, gid)) = mg
+                    .backing
+                    .iter()
+                    .find(|(h, _)| h.eq_ignore_ascii_case(&drag.sess_host))
+                {
+                    (gid.clone(), None)
+                } else {
+                    // Auto-create matching group on the dragged session's host!
+                    (String::new(), Some(mg.name.clone()))
                 }
-                RailItem::SessionRow { sess_idx, .. } => {
-                    let target_s = self.status.sessions.get(sess_idx);
-                    let gid = target_s.map(|s| s.group_id.clone()).unwrap_or_default();
-                    let bid = target_s
-                        .filter(|s| s.id != drag.sess_id)
-                        .map(|s| s.id.clone());
-                    (gid, bid)
-                }
-            }
-        } else {
-            // Dropped past the end of the rail: join last item's group (or root).
-            let gid = match self.rail_items.last().copied() {
-                Some(RailItem::GroupHeader { group_idx }) => self
-                    .status
-                    .groups
-                    .get(group_idx)
-                    .map(|g| g.id.clone())
-                    .unwrap_or_default(),
-                Some(RailItem::SessionRow { sess_idx, .. }) => self
-                    .status
-                    .sessions
-                    .get(sess_idx)
-                    .map(|s| s.group_id.clone())
-                    .unwrap_or_default(),
-                None => String::new(),
             };
-            (gid, None)
-        };
+
+        let drop_idx = drag.drop_rail_idx.min(self.rail_items.len());
+        let (target_group_id, target_group_name, before_session_id) =
+            if drop_idx < self.rail_items.len() {
+                match self.rail_items[drop_idx] {
+                    RailItem::GroupHeader { merged_idx } => {
+                        let (gid, gname) = resolve_merged_for_host(merged_idx);
+                        let first_in_group = if gid.is_empty() {
+                            None
+                        } else {
+                            self.status
+                                .sessions
+                                .iter()
+                                .find(|s| {
+                                    !s.archived
+                                        && s.group_id == gid
+                                        && s.effective_host()
+                                            .eq_ignore_ascii_case(&drag.sess_host)
+                                        && s.id != drag.sess_id
+                                })
+                                .map(|s| s.id.clone())
+                        };
+                        (gid, gname, first_in_group)
+                    }
+                    RailItem::SessionRow { sess_idx, .. } => {
+                        let target_s = self.status.sessions.get(sess_idx);
+                        if let Some(ts) = target_s {
+                            if ts.group_id.is_empty() {
+                                let bid = if ts.effective_host()
+                                    .eq_ignore_ascii_case(&drag.sess_host)
+                                    && ts.id != drag.sess_id
+                                {
+                                    Some(ts.id.clone())
+                                } else {
+                                    None
+                                };
+                                (String::new(), None, bid)
+                            } else if ts
+                                .effective_host()
+                                .eq_ignore_ascii_case(&drag.sess_host)
+                            {
+                                let bid = (ts.id != drag.sess_id).then(|| ts.id.clone());
+                                (ts.group_id.clone(), None, bid)
+                            } else {
+                                // Target row belongs to another host in a merged group: resolve group by name.
+                                let target_gname = self
+                                    .status
+                                    .groups
+                                    .iter()
+                                    .find(|g| {
+                                        g.id == ts.group_id
+                                            && g.effective_host()
+                                                .eq_ignore_ascii_case(ts.effective_host())
+                                    })
+                                    .map(|g| g.name.clone());
+                                if let Some(gn) = target_gname {
+                                    if let Some(local_g) = self.status.groups.iter().find(|g| {
+                                        g.effective_host()
+                                            .eq_ignore_ascii_case(&drag.sess_host)
+                                            && g.name.eq_ignore_ascii_case(&gn)
+                                    }) {
+                                        (local_g.id.clone(), None, None)
+                                    } else {
+                                        (String::new(), Some(gn), None)
+                                    }
+                                } else {
+                                    (String::new(), None, None)
+                                }
+                            }
+                        } else {
+                            (String::new(), None, None)
+                        }
+                    }
+                }
+            } else {
+                // Dropped past the end of the rail: join last item's group (or root).
+                match self.rail_items.last().copied() {
+                    Some(RailItem::GroupHeader { merged_idx }) => {
+                        let (gid, gname) = resolve_merged_for_host(merged_idx);
+                        (gid, gname, None)
+                    }
+                    Some(RailItem::SessionRow { sess_idx, .. }) => {
+                        if let Some(ts) = self.status.sessions.get(sess_idx) {
+                            if ts.group_id.is_empty() {
+                                (String::new(), None, None)
+                            } else if ts
+                                .effective_host()
+                                .eq_ignore_ascii_case(&drag.sess_host)
+                            {
+                                (ts.group_id.clone(), None, None)
+                            } else {
+                                let gn = self
+                                    .status
+                                    .groups
+                                    .iter()
+                                    .find(|g| {
+                                        g.id == ts.group_id
+                                            && g.effective_host()
+                                                .eq_ignore_ascii_case(ts.effective_host())
+                                    })
+                                    .map(|g| g.name.clone());
+                                if let Some(gn) = gn {
+                                    if let Some(same) = self.status.groups.iter().find(|g| {
+                                        g.effective_host()
+                                            .eq_ignore_ascii_case(&drag.sess_host)
+                                            && g.name.eq_ignore_ascii_case(&gn)
+                                    }) {
+                                        (same.id.clone(), None, None)
+                                    } else {
+                                        (String::new(), Some(gn), None)
+                                    }
+                                } else {
+                                    (String::new(), None, None)
+                                }
+                            }
+                        } else {
+                            (String::new(), None, None)
+                        }
+                    }
+                    None => (String::new(), None, None),
+                }
+            };
 
         self.actions.push(UiAction::Rpc(Request::ReorderSession {
+            host_id: host_opt,
             session_id: drag.sess_id.clone(),
             target_group_id,
+            target_group_name,
             before_session_id,
         }));
     }
@@ -1710,6 +2231,27 @@ impl AppState {
                 self.recompute_layout_metrics();
                 self.dirty = true;
             }
+            HitTarget::HostChip(idx) => {
+                if let Some(h) = self.status.hosts.get(idx).cloned() {
+                    if self.modifiers.shift {
+                        self.solo_host_filter(&h.id);
+                    } else if h.state == HostConnectionState::AuthRequired {
+                        self.actions
+                            .push(UiAction::Rpc(Request::HostAuthSession { host_id: h.id.clone() }));
+                        self.notify("SSH", format!("opening auth terminal for {}…", h.id));
+                    } else if h.state == HostConnectionState::Offline {
+                        self.ensure_host_visible(&h.id);
+                        self.actions
+                            .push(UiAction::Rpc(Request::HostConnect { host_id: h.id.clone() }));
+                        self.notify("SSH", format!("connecting to {}…", h.id));
+                    } else {
+                        self.toggle_host_filter(&h.id);
+                    }
+                }
+            }
+            HitTarget::HostAddBtn => {
+                self.open_command_bar(CmdMode::Ex, "host connect ");
+            }
             HitTarget::RailNewSessionBtn
             | HitTarget::RailEmptyNewSessionBtn
             | HitTarget::WelcomeNewSessionBtn => self.open_new_session_modal(None),
@@ -1732,37 +2274,58 @@ impl AppState {
                 self.actions.push(UiAction::RespawnDaemon);
                 self.notify("DAEMON", "reconnecting / respawning veltermd…");
             }
-            HitTarget::GroupRow(group_idx) => {
+            HitTarget::GroupRow(merged_idx) => {
                 self.focus = FocusMode::Nav;
-                if let Some(gid) = self.status.groups.get(group_idx).map(|g| g.id.clone()) {
+                if let Some(mg) = self.merged_groups.get(merged_idx).cloned() {
                     if let Some(idx) = self.rail_items.iter().position(|it| {
-                        matches!(it, RailItem::GroupHeader { group_idx: i } if *i == group_idx)
+                        matches!(it, RailItem::GroupHeader { merged_idx: i } if *i == merged_idx)
                     }) {
                         self.selected_idx = idx;
                     }
-                    self.actions
-                        .push(UiAction::Rpc(Request::ToggleGroup { group_id: gid }));
+                    let target_collapsed = !mg.collapsed;
+                    for (host, gid) in mg.backing {
+                        let currently_collapsed = self
+                            .status
+                            .groups
+                            .iter()
+                            .find(|g| g.id == gid && g.effective_host().eq_ignore_ascii_case(&host))
+                            .is_some_and(|g| g.collapsed);
+                        if currently_collapsed != target_collapsed {
+                            self.actions.push(UiAction::Rpc(Request::ToggleGroup {
+                                host_id: Self::host_id_opt(&host),
+                                group_id: gid,
+                            }));
+                        }
+                    }
                     self.dirty = true;
                 }
             }
-            HitTarget::GroupAddBtn(group_idx) => {
-                let gid = self.status.groups.get(group_idx).map(|g| g.id.clone());
-                self.open_new_session_modal(gid);
+            HitTarget::GroupAddBtn(merged_idx) => {
+                let gname = self
+                    .merged_groups
+                    .get(merged_idx)
+                    .map(|mg| mg.name.clone());
+                self.open_new_session_modal(gname);
             }
             HitTarget::SessionRow(sess_idx) => {
-                let Some((sid, sname)) = self
+                let Some((shost, sid, sname)) = self
                     .status
                     .sessions
                     .get(sess_idx)
-                    .map(|s| (s.id.clone(), s.name.clone()))
+                    .map(|s| (s.effective_host().to_owned(), s.id.clone(), s.name.clone()))
                 else {
                     return;
                 };
-                let already_active = self.active_session_id.as_deref() == Some(sid.as_str());
+                let already_active = self.active_session_id.as_deref() == Some(sid.as_str())
+                    && self
+                        .active_session_host
+                        .as_deref()
+                        .is_none_or(|h| h.eq_ignore_ascii_case(&shost));
                 // Arm drag-to-reorder (activates once moved >= 6px).
                 // Defer FocusMode::Term / ReviveSession on an already-active row to mouse-up
                 // when !drag.active so dragging a dead active row never accidentally revives it.
                 self.rail_drag = Some(RailDrag {
+                    sess_host: shost.clone(),
                     sess_id: sid.clone(),
                     sess_name: sname,
                     already_active,
@@ -1773,21 +2336,21 @@ impl AppState {
                 });
 
                 self.select_session_by_idx(sess_idx);
-                self.acknowledge_if_finished(&sid);
+                self.acknowledge_if_finished(&shost, &sid);
                 if !already_active {
                     self.focus = FocusMode::Nav;
                 }
                 self.dirty = true;
             }
             HitTarget::TermArea => {
-                if let Some((sid, alive)) = self
+                if let Some((shost, sid, alive)) = self
                     .active_session()
-                    .map(|s| (s.id.clone(), s.status.is_alive()))
+                    .map(|s| (s.effective_host().to_owned(), s.id.clone(), s.status.is_alive()))
                     && alive
                 {
                     let was_focused = self.focus == FocusMode::Term;
                     self.focus = FocusMode::Term;
-                    self.acknowledge_if_finished(&sid);
+                    self.acknowledge_if_finished(&shost, &sid);
                     if hit_rect(self.term_rect, x, y) {
                         let (col, row) = self.pointer_to_cell(x, y);
                         // Ctrl+Click opens OSC 8 hyperlinks (bypassing selection and mouse reporting).
@@ -1820,26 +2383,33 @@ impl AppState {
             }
             HitTarget::ActionDiff => self.open_diff_review(),
             HitTarget::NoticeRevive => {
-                if let Some(sid) = self
+                if let Some((host, sid)) = self
                     .active_session()
                     .filter(|s| !s.status.is_alive())
-                    .map(|s| s.id.clone())
+                    .map(|s| (s.effective_host().to_owned(), s.id.clone()))
                 {
-                    self.actions
-                        .push(UiAction::Rpc(Request::ReviveSession { session_id: sid }));
+                    self.actions.push(UiAction::Rpc(Request::ReviveSession {
+                        host_id: Self::host_id_opt(&host),
+                        session_id: sid,
+                    }));
                 }
             }
             HitTarget::ActionKillOrRevive => {
-                if let Some((sid, alive)) = self
+                if let Some((host, sid, alive)) = self
                     .active_session()
-                    .map(|s| (s.id.clone(), s.status.is_alive()))
+                    .map(|s| (s.effective_host().to_owned(), s.id.clone(), s.status.is_alive()))
                 {
+                    let host_id = Self::host_id_opt(&host);
                     if alive {
-                        self.actions
-                            .push(UiAction::Rpc(Request::KillSession { session_id: sid }));
+                        self.actions.push(UiAction::Rpc(Request::KillSession {
+                            host_id,
+                            session_id: sid,
+                        }));
                     } else {
-                        self.actions
-                            .push(UiAction::Rpc(Request::ReviveSession { session_id: sid }));
+                        self.actions.push(UiAction::Rpc(Request::ReviveSession {
+                            host_id,
+                            session_id: sid,
+                        }));
                     }
                 }
             }
@@ -1849,11 +2419,11 @@ impl AppState {
                 }
             }
             HitTarget::NoticeDelete => {
-                if let Some((sid, sname)) = self
+                if let Some((host, sid, sname)) = self
                     .active_session()
-                    .map(|s| (s.id.clone(), s.name.clone()))
+                    .map(|s| (s.effective_host().to_owned(), s.id.clone(), s.name.clone()))
                 {
-                    self.open_confirm_delete_session(sid, sname);
+                    self.open_confirm_delete_session(Self::host_id_opt(&host), sid, sname);
                 }
             }
             HitTarget::ModalBackdrop | HitTarget::ModalCancel | HitTarget::ModalCloseBtn => {
@@ -1873,18 +2443,24 @@ impl AppState {
             }
             HitTarget::ModalSubmit => self.submit_overlay(),
             HitTarget::ModalField(f) => {
-                let group_count = self.status.groups.len() + 1;
-                let saved_count = self.status.saved_prompts.len() + 1;
-                let default_dir_for_group = |gidx: usize| -> Option<String> {
-                    if gidx > 0
-                        && let Some(g) = self.status.groups.get(gidx - 1)
-                        && !g.directory.is_empty()
-                    {
-                        Some(shorten_home(&g.directory))
-                    } else {
-                        None
-                    }
+                let modal_host = match &self.overlay {
+                    Overlay::NewSession { host_id, .. } => host_id.clone(),
+                    _ => LOCAL_HOST_ID.to_owned(),
                 };
+                let host_groups: Vec<(String, String)> = self
+                    .groups_for_host(&modal_host)
+                    .into_iter()
+                    .map(|g| {
+                        let d = if g.directory.is_empty() {
+                            String::new()
+                        } else {
+                            self.status.shorten_path_for_host(&modal_host, &g.directory)
+                        };
+                        (g.id.clone(), d)
+                    })
+                    .collect();
+                let group_count = host_groups.len() + 1;
+                let saved_count = self.status.saved_prompts.len() + 1;
                 match &mut self.overlay {
                     Overlay::NewSession {
                         field,
@@ -1899,9 +2475,11 @@ impl AppState {
                         if f == 3 {
                             *group_idx = (*group_idx + 1) % group_count;
                             if !*dir_edited
-                                && let Some(gdir) = default_dir_for_group(*group_idx)
+                                && *group_idx > 0
+                                && let Some((_, gdir)) = host_groups.get(*group_idx - 1)
+                                && !gdir.is_empty()
                             {
-                                directory.set(gdir);
+                                directory.set(gdir.clone());
                             }
                         } else if f == 4 {
                             *worktree = !*worktree;
@@ -1913,6 +2491,55 @@ impl AppState {
                     _ => {}
                 }
                 self.dirty = true;
+            }
+            HitTarget::ModalHost(idx) => {
+                if let Some(h) = self.status.hosts.get(idx).cloned() {
+                    let target_host = h.id.clone();
+                    let installed = self.installed_tool_indices_for(&target_host);
+                    let tools = self.tools_for_host(&target_host);
+                    let default_tool = if !h.default_tool.is_empty() {
+                        h.default_tool.as_str()
+                    } else {
+                        self.status.default_tool.as_str()
+                    };
+                    let new_tool_idx = tools
+                        .iter()
+                        .position(|t| t.installed && t.id == default_tool)
+                        .or_else(|| installed.first().copied())
+                        .unwrap_or(0);
+                    let new_default_dir = if is_local_host(&target_host) {
+                        shorten_home(home_dir_str())
+                    } else {
+                        "~".to_owned()
+                    };
+                    match &mut self.overlay {
+                        Overlay::NewSession {
+                            host_id,
+                            tool_idx,
+                            group_idx,
+                            directory,
+                            dir_edited,
+                            ..
+                        } => {
+                            *host_id = target_host;
+                            *tool_idx = new_tool_idx;
+                            *group_idx = 0;
+                            if !*dir_edited {
+                                directory.set(new_default_dir);
+                            }
+                        }
+                        Overlay::NewGroup {
+                            host_id, directory, ..
+                        } => {
+                            *host_id = target_host;
+                            if directory.as_str().trim().is_empty() {
+                                directory.set(new_default_dir);
+                            }
+                        }
+                        _ => {}
+                    }
+                    self.dirty = true;
+                }
             }
             HitTarget::ModalTool(idx) => {
                 if let Overlay::NewSession { tool_idx, .. } = &mut self.overlay {
@@ -1990,8 +2617,11 @@ impl AppState {
                 if let Overlay::DiffReview(dv) = &mut self.overlay {
                     dv.loading = true;
                     let sid = dv.session_id.clone();
-                    self.actions
-                        .push(UiAction::Rpc(Request::GetDiff { session_id: sid }));
+                    let host_id = Self::host_id_opt(&dv.host_id);
+                    self.actions.push(UiAction::Rpc(Request::GetDiff {
+                        host_id,
+                        session_id: sid,
+                    }));
                     self.dirty = true;
                 }
             }
@@ -2001,6 +2631,26 @@ impl AppState {
                     iv.filter = f;
                     iv.cursor = 0;
                     iv.scroll = 0;
+                    self.dirty = true;
+                }
+            }
+            HitTarget::ImportHost(idx) => {
+                if let Some(h) = self.status.hosts.get(idx).cloned()
+                    && let Overlay::ImportSessions(iv) = &mut self.overlay
+                    && !iv.host_id.eq_ignore_ascii_case(&h.id)
+                {
+                    iv.host_id = h.id.clone();
+                    iv.loading = true;
+                    iv.items.clear();
+                    iv.selected.clear();
+                    iv.cursor = 0;
+                    iv.scroll = 0;
+                    self.actions.push(UiAction::Rpc(Request::DiscoverExternal {
+                        host_id: Self::host_id_opt(&h.id),
+                        tool: None,
+                        limit: 60,
+                        exclude_imported: false,
+                    }));
                     self.dirty = true;
                 }
             }
@@ -2026,7 +2676,9 @@ impl AppState {
             HitTarget::ImportRefresh => {
                 if let Overlay::ImportSessions(iv) = &mut self.overlay {
                     iv.loading = true;
+                    let host_id = Self::host_id_opt(&iv.host_id);
                     self.actions.push(UiAction::Rpc(Request::DiscoverExternal {
+                        host_id,
                         tool: None,
                         limit: 60,
                         exclude_imported: false,
@@ -2212,34 +2864,47 @@ impl AppState {
             }
             KEY_R => self.open_rename_modal(),
             KEY_X => {
-                if let Some(sid) = self
+                if let Some((host, sid)) = self
                     .selected_session()
                     .filter(|s| s.status.is_alive())
-                    .map(|s| s.id.clone())
+                    .map(|s| (s.effective_host().to_owned(), s.id.clone()))
                 {
-                    self.actions
-                        .push(UiAction::Rpc(Request::KillSession { session_id: sid }));
+                    self.actions.push(UiAction::Rpc(Request::KillSession {
+                        host_id: Self::host_id_opt(&host),
+                        session_id: sid,
+                    }));
                 }
             }
             KEY_V => {
-                if let Some(sid) = self
+                if let Some((host, sid)) = self
                     .selected_session()
                     .filter(|s| !s.status.is_alive())
-                    .map(|s| s.id.clone())
+                    .map(|s| (s.effective_host().to_owned(), s.id.clone()))
                 {
-                    self.actions
-                        .push(UiAction::Rpc(Request::ReviveSession { session_id: sid }));
+                    self.actions.push(UiAction::Rpc(Request::ReviveSession {
+                        host_id: Self::host_id_opt(&host),
+                        session_id: sid,
+                    }));
                 }
             }
             KEY_D if mods.shift => match self.rail_items.get(self.selected_idx).copied() {
-                Some(RailItem::GroupHeader { group_idx }) => {
-                    if let Some(g) = self.status.groups.get(group_idx).cloned() {
-                        self.open_confirm_delete_group(g.id, g.name);
+                Some(RailItem::GroupHeader { merged_idx }) => {
+                    if let Some(mg) = self.merged_groups.get(merged_idx).cloned() {
+                        let targets = mg
+                            .backing
+                            .into_iter()
+                            .map(|(h, gid)| (Self::host_id_opt(&h), gid))
+                            .collect();
+                        self.open_confirm_delete_group(targets, mg.name);
                     }
                 }
                 Some(RailItem::SessionRow { sess_idx, .. }) => {
                     if let Some(s) = self.status.sessions.get(sess_idx).cloned() {
-                        self.open_confirm_delete_session(s.id, s.name);
+                        self.open_confirm_delete_session(
+                            Self::host_id_opt(s.effective_host()),
+                            s.id,
+                            s.name,
+                        );
                     }
                 }
                 None => {}
@@ -2254,14 +2919,16 @@ impl AppState {
     }
 
     fn open_diff_review(&mut self) {
-        let Some((sid, sname)) = self
+        let Some((host, sid, sname)) = self
             .active_session()
-            .map(|s| (s.id.clone(), s.name.clone()))
+            .map(|s| (s.effective_host().to_owned(), s.id.clone(), s.name.clone()))
         else {
             self.notify("DIFF", "select a session first");
             return;
         };
+        let host_opt = Self::host_id_opt(&host);
         self.overlay = Overlay::DiffReview(Box::new(DiffViewState {
+            host_id: host,
             session_id: sid.clone(),
             session_name: sname,
             loading: true,
@@ -2278,8 +2945,10 @@ impl AppState {
             confirm_discard: false,
         }));
         self.hovered = None;
-        self.actions
-            .push(UiAction::Rpc(Request::GetDiff { session_id: sid }));
+        self.actions.push(UiAction::Rpc(Request::GetDiff {
+            host_id: host_opt,
+            session_id: sid,
+        }));
         self.dirty = true;
     }
 
@@ -2306,10 +2975,12 @@ impl AppState {
                 c.body
             ));
         }
+        let host_opt = Self::host_id_opt(&dv.host_id);
         let sid = dv.session_id.clone();
         let count = dv.comments.len();
         self.close_overlay();
         self.actions.push(UiAction::Rpc(Request::SendPrompt {
+            host_id: host_opt,
             session_id: sid,
             prompt,
         }));
@@ -2518,8 +3189,11 @@ impl AppState {
             KEY_R => {
                 dv.loading = true;
                 let sid = dv.session_id.clone();
-                self.actions
-                    .push(UiAction::Rpc(Request::GetDiff { session_id: sid }));
+                let host_id = Self::host_id_opt(&dv.host_id);
+                self.actions.push(UiAction::Rpc(Request::GetDiff {
+                    host_id,
+                    session_id: sid,
+                }));
                 self.dirty = true;
             }
             _ => {}
@@ -2527,7 +3201,10 @@ impl AppState {
     }
 
     fn open_import_modal(&mut self) {
+        let host_id = self.default_target_host();
+        let host_opt = Self::host_id_opt(&host_id);
         self.overlay = Overlay::ImportSessions(Box::new(ImportViewState {
+            host_id,
             loading: true,
             items: Vec::new(),
             selected: Vec::new(),
@@ -2539,6 +3216,7 @@ impl AppState {
         }));
         self.hovered = None;
         self.actions.push(UiAction::Rpc(Request::DiscoverExternal {
+            host_id: host_opt,
             tool: None,
             limit: 60,
             exclude_imported: false,
@@ -2550,6 +3228,7 @@ impl AppState {
         let Overlay::ImportSessions(iv) = &self.overlay else {
             return;
         };
+        let host_opt = Self::host_id_opt(&iv.host_id);
         let filtered = iv.filtered_indices();
         let mut to_import: Vec<ImportSessionItem> = Vec::new();
         if !iv.selected.is_empty() {
@@ -2586,6 +3265,7 @@ impl AppState {
 
         self.close_overlay();
         self.actions.push(UiAction::Rpc(Request::ImportSessions {
+            host_id: host_opt,
             items: to_import,
             group_id: None,
             launch,
@@ -2661,7 +3341,9 @@ impl AppState {
                 }
                 KEY_R => {
                     iv.loading = true;
+                    let host_id = Self::host_id_opt(&iv.host_id);
                     self.actions.push(UiAction::Rpc(Request::DiscoverExternal {
+                        host_id,
                         tool: None,
                         limit: 60,
                         exclude_imported: false,
@@ -2804,7 +3486,46 @@ impl AppState {
     fn refresh_command_bar_suggestions(&mut self, mode: CmdMode) {
         let pal = self.theme.palette();
         let base_dir = self.command_base_dir();
-        let sugs = build_suggestions(mode, &self.cmdbar.input, &self.status, &base_dir, &pal);
+        let default_host = self.default_target_host();
+
+        // Trigger async remote directory completion when typing a remote path in `:spawn` / `:group`.
+        if let Some((target_host, dir_prefix)) =
+            detect_remote_dir_query(mode, &self.cmdbar.input, &default_host)
+            && self.status.host_is_online(&target_host)
+        {
+            let parent_key = match dir_prefix.rfind('/') {
+                Some(idx) => dir_prefix[..=idx].to_owned(),
+                None => String::new(),
+            };
+            let cache_hit = self.remote_dir_cache.as_ref().is_some_and(|c| {
+                c.host_id.eq_ignore_ascii_case(&target_host) && c.prefix == parent_key
+            });
+            let inflight_same = self.remote_dir_inflight.as_ref().is_some_and(|(h, p)| {
+                h.eq_ignore_ascii_case(&target_host) && *p == parent_key
+            });
+            if !cache_hit && !inflight_same {
+                let remote_base = self
+                    .active_session()
+                    .filter(|s| s.effective_host().eq_ignore_ascii_case(&target_host))
+                    .map(|s| s.directory.clone());
+                self.remote_dir_inflight = Some((target_host.clone(), parent_key.clone()));
+                self.actions.push(UiAction::Rpc(Request::CompleteDir {
+                    host_id: Some(target_host),
+                    prefix: parent_key,
+                    base_dir: remote_base,
+                }));
+            }
+        }
+
+        let sugs = build_suggestions_with_context(
+            mode,
+            &self.cmdbar.input,
+            &self.status,
+            &base_dir,
+            &default_host,
+            self.remote_dir_cache.as_ref(),
+            &pal,
+        );
         self.cmdbar.set_suggestions(sugs);
     }
 
@@ -2856,8 +3577,10 @@ impl AppState {
                     self.focus_session_by_key(sid, true);
                 } else if let Some(gid) = trimmed.strip_prefix("__group:") {
                     if let Some(ridx) = self.rail_items.iter().position(|it| {
-                        matches!(it, RailItem::GroupHeader { group_idx }
-                            if self.status.groups.get(*group_idx).is_some_and(|g| g.id == gid))
+                        matches!(it, RailItem::GroupHeader { merged_idx }
+                            if self.merged_groups.get(*merged_idx).is_some_and(|mg| {
+                                mg.backing.iter().any(|(_, id)| id == gid)
+                            }))
                     }) {
                         self.selected_idx = ridx;
                         self.focus = FocusMode::Nav;
@@ -2868,12 +3591,13 @@ impl AppState {
                 }
             }
             CmdMode::Prompt => {
-                if let Some(sid) = self
+                if let Some((host, sid)) = self
                     .active_session()
                     .filter(|s| s.status.is_alive())
-                    .map(|s| s.id.clone())
+                    .map(|s| (s.effective_host().to_owned(), s.id.clone()))
                 {
                     self.actions.push(UiAction::Rpc(Request::SendPrompt {
+                        host_id: Self::host_id_opt(&host),
                         session_id: sid,
                         prompt: trimmed.to_owned(),
                     }));
@@ -2883,36 +3607,84 @@ impl AppState {
                 let base_dir = self.command_base_dir();
                 match parse_ex_command(trimmed, &base_dir) {
                 ExAction::OpenNewSessionModal => self.open_new_session_modal(None),
+                ExAction::Host(hact) => match hact {
+                    HostExAction::Connect(host_id) => {
+                        self.ensure_host_visible(&host_id);
+                        self.actions
+                            .push(UiAction::Rpc(Request::HostConnect { host_id }));
+                    }
+                    HostExAction::Disconnect(host_id) => {
+                        self.actions
+                            .push(UiAction::Rpc(Request::HostDisconnect { host_id }));
+                    }
+                    HostExAction::Add { name, ssh } => {
+                        self.ensure_host_visible(&name);
+                        self.actions.push(UiAction::Rpc(Request::HostAdd {
+                            name,
+                            ssh,
+                            auto_connect: true,
+                            remote_bin: None,
+                            color: None,
+                            ssh_args: Vec::new(),
+                        }));
+                    }
+                    HostExAction::Remove(host_id) => {
+                        self.actions
+                            .push(UiAction::Rpc(Request::HostRemove { host_id }));
+                    }
+                    HostExAction::Auth(host_id) => {
+                        self.actions
+                            .push(UiAction::Rpc(Request::HostAuthSession { host_id }));
+                    }
+                    HostExAction::Quit(host_id) => {
+                        self.actions
+                            .push(UiAction::Rpc(Request::HostQuit { host_id }));
+                    }
+                    HostExAction::Solo(host_id) => {
+                        self.solo_host_filter(&host_id);
+                    }
+                    HostExAction::ShowAll => {
+                        self.show_all_hosts();
+                    }
+                },
                 ExAction::Spawn {
+                    host_id,
                     tool,
                     directory,
                     name,
                     worktree,
                     saved_prompt,
                 } => {
+                    let target_host = host_id.unwrap_or_else(|| self.default_target_host());
+                    let is_remote = !is_local_host(&target_host);
                     let (dir, group_id) = if let Some(explicit_dir) = directory {
                         let matched_group = self
                             .status
                             .groups
                             .iter()
-                            .find(|g| !g.directory.is_empty() && g.directory == explicit_dir)
+                            .find(|g| {
+                                g.effective_host().eq_ignore_ascii_case(&target_host)
+                                    && !g.directory.is_empty()
+                                    && g.directory == explicit_dir
+                            })
                             .map(|g| g.id.clone());
-                        (explicit_dir, matched_group)
+                        (Some(explicit_dir), matched_group)
+                    } else if let Some(active) = self
+                        .active_session()
+                        .filter(|s| s.effective_host().eq_ignore_ascii_case(&target_host))
+                    {
+                        let g = (!active.group_id.is_empty()).then(|| active.group_id.clone());
+                        (Some(active.directory.clone()), g)
+                    } else if is_remote {
+                        (None, None)
                     } else {
-                        let fallback_dir = self
-                            .active_session()
-                            .map(|s| s.directory.clone())
-                            .unwrap_or_else(|| base_dir.to_string_lossy().into_owned());
-                        let fallback_group = self
-                            .active_session()
-                            .map(|s| s.group_id.clone())
-                            .filter(|g| !g.is_empty());
-                        (fallback_dir, fallback_group)
+                        (Some(base_dir.to_string_lossy().into_owned()), None)
                     };
                     self.actions.push(UiAction::Rpc(Request::CreateSession {
+                        host_id: Self::host_id_opt(&target_host),
                         name,
                         tool: Some(tool),
-                        directory: Some(dir),
+                        directory: dir,
                         group_id,
                         prompt: None,
                         saved_prompt,
@@ -2923,8 +3695,9 @@ impl AppState {
                     self.focus_session_by_key(&target, true);
                 }
                 ExAction::SendToSession { target, prompt } => {
-                    if let Some(sid) = self.resolve_session_key(&target) {
+                    if let Some((host, sid)) = self.resolve_session_ref(&target) {
                         self.actions.push(UiAction::Rpc(Request::SendPrompt {
+                            host_id: Self::host_id_opt(&host),
                             session_id: sid,
                             prompt,
                         }));
@@ -2933,12 +3706,13 @@ impl AppState {
                     }
                 }
                 ExAction::PromptActive(prompt) => {
-                    if let Some(sid) = self
+                    if let Some((host, sid)) = self
                         .active_session()
                         .filter(|s| s.status.is_alive())
-                        .map(|s| s.id.clone())
+                        .map(|s| (s.effective_host().to_owned(), s.id.clone()))
                     {
                         self.actions.push(UiAction::Rpc(Request::SendPrompt {
+                            host_id: Self::host_id_opt(&host),
                             session_id: sid,
                             prompt,
                         }));
@@ -2960,33 +3734,37 @@ impl AppState {
                 }
                 ExAction::OpenDiff => self.open_diff_review(),
                 ExAction::Kill(target) => {
-                    let sid = target
+                    let resolved = target
                         .as_deref()
-                        .and_then(|t| self.resolve_session_key(t))
+                        .and_then(|t| self.resolve_session_ref(t))
                         .or_else(|| {
                             self.active_session()
                                 .filter(|s| s.status.is_alive())
-                                .map(|s| s.id.clone())
+                                .map(|s| (s.effective_host().to_owned(), s.id.clone()))
                         });
-                    if let Some(sid) = sid {
-                        self.actions
-                            .push(UiAction::Rpc(Request::KillSession { session_id: sid }));
+                    if let Some((host, sid)) = resolved {
+                        self.actions.push(UiAction::Rpc(Request::KillSession {
+                            host_id: Self::host_id_opt(&host),
+                            session_id: sid,
+                        }));
                     } else {
                         self.notify("CMD", "no running session to kill");
                     }
                 }
                 ExAction::Revive(target) => {
-                    let sid = target
+                    let resolved = target
                         .as_deref()
-                        .and_then(|t| self.resolve_session_key(t))
+                        .and_then(|t| self.resolve_session_ref(t))
                         .or_else(|| {
                             self.active_session()
                                 .filter(|s| !s.status.is_alive())
-                                .map(|s| s.id.clone())
+                                .map(|s| (s.effective_host().to_owned(), s.id.clone()))
                         });
-                    if let Some(sid) = sid {
-                        self.actions
-                            .push(UiAction::Rpc(Request::ReviveSession { session_id: sid }));
+                    if let Some((host, sid)) = resolved {
+                        self.actions.push(UiAction::Rpc(Request::ReviveSession {
+                            host_id: Self::host_id_opt(&host),
+                            session_id: sid,
+                        }));
                     } else {
                         self.notify("CMD", "no stopped session to revive");
                     }
@@ -2994,8 +3772,14 @@ impl AppState {
                 ExAction::Restart(target) => {
                     let resolved = target
                         .as_deref()
-                        .and_then(|t| self.resolve_session_key(t))
-                        .and_then(|id| self.status.sessions.iter().find(|s| s.id == id).cloned())
+                        .and_then(|t| self.resolve_session_ref(t))
+                        .and_then(|(h, id)| {
+                            self.status
+                                .sessions
+                                .iter()
+                                .find(|s| s.id == id && s.effective_host().eq_ignore_ascii_case(&h))
+                                .cloned()
+                        })
                         .or_else(|| self.active_session().cloned());
                     if let Some(sess) = resolved {
                         self.request_restart_session(&sess);
@@ -3005,16 +3789,23 @@ impl AppState {
                 }
                 ExAction::Rename(new_name) => {
                     if self.focus == FocusMode::Nav
-                        && let Some(RailItem::GroupHeader { group_idx }) =
+                        && let Some(RailItem::GroupHeader { merged_idx }) =
                             self.rail_items.get(self.selected_idx).copied()
-                        && let Some(g) = self.status.groups.get(group_idx)
+                        && let Some(mg) = self.merged_groups.get(merged_idx).cloned()
                     {
-                        self.actions.push(UiAction::Rpc(Request::RenameGroup {
-                            group_id: g.id.clone(),
-                            name: new_name,
-                        }));
-                    } else if let Some(sid) = self.active_session().map(|s| s.id.clone()) {
+                        for (host, gid) in mg.backing {
+                            self.actions.push(UiAction::Rpc(Request::RenameGroup {
+                                host_id: Self::host_id_opt(&host),
+                                group_id: gid,
+                                name: new_name.clone(),
+                            }));
+                        }
+                    } else if let Some((host, sid)) = self
+                        .active_session()
+                        .map(|s| (s.effective_host().to_owned(), s.id.clone()))
+                    {
                         self.actions.push(UiAction::Rpc(Request::RenameSession {
+                            host_id: Self::host_id_opt(&host),
                             session_id: sid,
                             name: new_name,
                         }));
@@ -3023,65 +3814,108 @@ impl AppState {
                     }
                 }
                 ExAction::MoveToGroup(grp) => {
-                    let Some(sid) = self.active_session().map(|s| s.id.clone()) else {
+                    let Some((host, sid)) = self
+                        .active_session()
+                        .map(|s| (s.effective_host().to_owned(), s.id.clone()))
+                    else {
                         self.notify("CMD", "no session selected");
                         return;
                     };
-                    let target_gid = if grp.eq_ignore_ascii_case("root") {
-                        String::new()
-                    } else if let Some(g) = self
-                        .status
-                        .groups
+                    let host_opt = Self::host_id_opt(&host);
+                    if grp.eq_ignore_ascii_case("root") {
+                        self.actions.push(UiAction::Rpc(Request::MoveSession {
+                            host_id: host_opt,
+                            session_id: sid,
+                            group_id: String::new(),
+                        }));
+                    } else if let Some(g) = self.status.groups.iter().find(|g| {
+                        g.effective_host().eq_ignore_ascii_case(&host)
+                            && (g.id == grp || g.name.eq_ignore_ascii_case(&grp))
+                    }) {
+                        self.actions.push(UiAction::Rpc(Request::MoveSession {
+                            host_id: host_opt,
+                            session_id: sid,
+                            group_id: g.id.clone(),
+                        }));
+                    } else if let Some(mg) = self
+                        .merged_groups
                         .iter()
-                        .find(|g| g.id == grp || g.name.eq_ignore_ascii_case(&grp))
+                        .find(|m| m.name.eq_ignore_ascii_case(&grp))
                     {
-                        g.id.clone()
+                        // Auto-create the merged group on this session's host!
+                        self.actions.push(UiAction::Rpc(Request::ReorderSession {
+                            host_id: host_opt,
+                            session_id: sid,
+                            target_group_id: String::new(),
+                            target_group_name: Some(mg.name.clone()),
+                            before_session_id: None,
+                        }));
                     } else {
                         self.notify("CMD", format!("group not found: {grp}"));
-                        return;
-                    };
-                    self.actions.push(UiAction::Rpc(Request::MoveSession {
-                        session_id: sid,
-                        group_id: target_gid,
-                    }));
+                    }
                 }
-                ExAction::CreateGroup { name, directory } => {
+                ExAction::CreateGroup {
+                    host_id,
+                    name,
+                    directory,
+                } => {
+                    let target_host = host_id.unwrap_or_else(|| self.default_target_host());
                     let dir = if directory.is_empty() {
                         self.active_session()
+                            .filter(|s| s.effective_host().eq_ignore_ascii_case(&target_host))
                             .map(|s| s.directory.clone())
                             .unwrap_or_default()
                     } else {
                         directory
                     };
-                    self.actions
-                        .push(UiAction::Rpc(Request::CreateGroup { name, directory: dir }));
+                    self.actions.push(UiAction::Rpc(Request::CreateGroup {
+                        host_id: Self::host_id_opt(&target_host),
+                        name,
+                        directory: dir,
+                    }));
                 }
                 ExAction::Delete(target) => {
                     if target.is_none()
                         && self.focus == FocusMode::Nav
-                        && let Some(RailItem::GroupHeader { group_idx }) =
+                        && let Some(RailItem::GroupHeader { merged_idx }) =
                             self.rail_items.get(self.selected_idx).copied()
-                        && let Some(g) = self.status.groups.get(group_idx).cloned()
+                        && let Some(mg) = self.merged_groups.get(merged_idx).cloned()
                     {
-                        self.open_confirm_delete_group(g.id, g.name);
+                        let targets = mg
+                            .backing
+                            .into_iter()
+                            .map(|(h, gid)| (Self::host_id_opt(&h), gid))
+                            .collect();
+                        self.open_confirm_delete_group(targets, mg.name);
                         return;
                     }
                     let resolved = target
                         .as_deref()
-                        .and_then(|t| self.resolve_session_key(t))
-                        .and_then(|id| {
+                        .and_then(|t| self.resolve_session_ref(t))
+                        .and_then(|(h, id)| {
                             self.status
                                 .sessions
                                 .iter()
-                                .find(|s| s.id == id)
-                                .map(|s| (s.id.clone(), s.name.clone()))
+                                .find(|s| s.id == id && s.effective_host().eq_ignore_ascii_case(&h))
+                                .map(|s| {
+                                    (
+                                        Self::host_id_opt(s.effective_host()),
+                                        s.id.clone(),
+                                        s.name.clone(),
+                                    )
+                                })
                         })
                         .or_else(|| {
-                            self.active_session()
-                                .map(|s| (s.id.clone(), s.name.clone()))
+                            self.active_session().map(|s| {
+                                (
+                                    Self::host_id_opt(s.effective_host()),
+                                    s.id.clone(),
+                                    s.name.clone(),
+                                )
+                            })
                         });
-                    if let Some((sid, sname)) = resolved {
-                        self.open_confirm_delete_session(sid, sname);
+                    if let Some((host_opt, sid, sname)) = resolved {
+                        self.open_confirm_delete_session(host_opt, sid, sname);
                     } else {
                         self.notify("CMD", "no session to delete");
                     }
@@ -3158,61 +3992,71 @@ impl AppState {
         }
     }
 
-    fn resolve_session_key(&self, key: &str) -> Option<String> {
+    fn resolve_session_ref(&self, key: &str) -> Option<(String, String)> {
         let q = key.trim();
         if q.is_empty() {
             return None;
         }
-        let low = q.to_ascii_lowercase();
+        let (host_prefix, target) = self.status.split_host_prefix(q);
+        let low = target.to_ascii_lowercase();
+        let host_ok = |s: &Session| {
+            host_prefix.is_none_or(|h| s.effective_host().eq_ignore_ascii_case(h))
+        };
         self.status
             .sessions
             .iter()
-            .find(|s| !s.archived && s.id.eq_ignore_ascii_case(&low))
+            .find(|s| !s.archived && host_ok(s) && s.id.eq_ignore_ascii_case(&low))
             .or_else(|| {
                 self.status
                     .sessions
                     .iter()
-                    .find(|s| !s.archived && s.name.eq_ignore_ascii_case(&low))
+                    .find(|s| !s.archived && host_ok(s) && s.name.eq_ignore_ascii_case(&low))
+            })
+            .or_else(|| {
+                self.status.sessions.iter().find(|s| {
+                    !s.archived && host_ok(s) && s.name.to_ascii_lowercase().contains(&low)
+                })
             })
             .or_else(|| {
                 self.status
                     .sessions
                     .iter()
-                    .find(|s| !s.archived && s.name.to_ascii_lowercase().contains(&low))
-            })
-            .or_else(|| {
-                self.status
-                    .sessions
-                    .iter()
-                    .filter(|s| !s.archived)
-                    .filter_map(|s| fuzzy_match(q, &s.name).map(|(score, _)| (score, s)))
+                    .filter(|s| !s.archived && host_ok(s))
+                    .filter_map(|s| fuzzy_match(target, &s.name).map(|(score, _)| (score, s)))
                     .max_by_key(|(score, _)| *score)
                     .map(|(_, s)| s)
             })
-            .map(|s| s.id.clone())
+            .map(|s| (s.effective_host().to_owned(), s.id.clone()))
     }
 
     fn focus_session_by_key(&mut self, key: &str, enter_term: bool) {
-        let Some(sid) = self.resolve_session_key(key) else {
+        let Some((shost, sid)) = self.resolve_session_ref(key) else {
             self.notify("JUMP", format!("session not found: {key}"));
             return;
         };
+        // Auto-unhide host chip when jumping directly to a session on a hidden host!
+        if !self.is_host_visible(&shost) {
+            self.ensure_host_visible(&shost);
+            self.rebuild_rail();
+        }
         if let Some(ridx) = self.rail_items.iter().position(|it| {
             matches!(it, RailItem::SessionRow { sess_idx, .. }
-                if self.status.sessions.get(*sess_idx).is_some_and(|s| s.id == sid))
+                if self.status.sessions.get(*sess_idx).is_some_and(|s| {
+                    s.id == sid && s.effective_host().eq_ignore_ascii_case(&shost)
+                }))
         }) {
             self.selected_idx = ridx;
             self.ensure_selected_visible();
         }
-        self.active_session_id = Some(sid.clone());
+        self.set_active_session_ref(&shost, sid.clone());
         self.sync_active_attachment(false);
-        self.acknowledge_if_finished(&sid);
+        self.acknowledge_if_finished(&shost, &sid);
         if enter_term
-            && self
-                .status
-                .sessions
-                .iter()
-                .any(|s| s.id == sid && s.status.is_alive())
+            && self.status.sessions.iter().any(|s| {
+                s.id == sid
+                    && s.effective_host().eq_ignore_ascii_case(&shost)
+                    && s.status.is_alive()
+            })
         {
             self.focus = FocusMode::Term;
         }
@@ -3240,11 +4084,13 @@ impl AppState {
             .position(|(ridx, _)| *ridx == self.selected_idx)
             .or_else(|| {
                 let active = self.active_session_id.as_deref()?;
+                let active_host = self.active_session_host.as_deref();
                 session_rows.iter().position(|(_, sidx)| {
-                    self.status
-                        .sessions
-                        .get(*sidx)
-                        .is_some_and(|s| s.id == active)
+                    self.status.sessions.get(*sidx).is_some_and(|s| {
+                        s.id == active
+                            && active_host
+                                .is_none_or(|h| s.effective_host().eq_ignore_ascii_case(h))
+                    })
                 })
             })
             .unwrap_or(0);
@@ -3252,10 +4098,11 @@ impl AppState {
         let (ridx, sidx) = session_rows[next_pos];
         self.selected_idx = ridx;
         if let Some(sess) = self.status.sessions.get(sidx) {
+            let shost = sess.effective_host().to_owned();
             let sid = sess.id.clone();
-            self.active_session_id = Some(sid.clone());
+            self.set_active_session_ref(&shost, sid.clone());
             self.sync_active_attachment(false);
-            self.acknowledge_if_finished(&sid);
+            self.acknowledge_if_finished(&shost, &sid);
         }
         self.ensure_selected_visible();
         self.title_dirty = true;
@@ -3336,6 +4183,7 @@ impl AppState {
                 name,
                 directory,
                 field,
+                ..
             } => {
                 match keycode {
                     KEY_TAB => {
@@ -3371,21 +4219,25 @@ impl AppState {
             | Overlay::CommandBar { .. } => return,
         }
 
-        let installed_tools = self.installed_tool_indices();
-        let group_count = self.status.groups.len() + 1;
-        let saved_count = self.status.saved_prompts.len() + 1;
-        let group_dirs: Vec<String> = self
-            .status
-            .groups
-            .iter()
+        let modal_host = match &self.overlay {
+            Overlay::NewSession { host_id, .. } => host_id.clone(),
+            _ => LOCAL_HOST_ID.to_owned(),
+        };
+        let installed_tools = self.installed_tool_indices_for(&modal_host);
+        let host_groups: Vec<String> = self
+            .groups_for_host(&modal_host)
+            .into_iter()
             .map(|g| {
                 if g.directory.is_empty() {
                     String::new()
                 } else {
-                    shorten_home(&g.directory)
+                    self.status.shorten_path_for_host(&modal_host, &g.directory)
                 }
             })
             .collect();
+        let group_count = host_groups.len() + 1;
+        let saved_count = self.status.saved_prompts.len() + 1;
+        let group_dirs = host_groups;
 
         if let Overlay::NewSession {
             tool_idx,
@@ -3539,6 +4391,7 @@ impl AppState {
         self.hovered = None;
         match ov {
             Overlay::NewSession {
+                host_id,
                 tool_idx,
                 name,
                 directory,
@@ -3548,15 +4401,21 @@ impl AppState {
                 saved_idx,
                 ..
             } => {
-                let tool = self
+                let host_tools = self.tools_for_host(&host_id);
+                let host_default_tool = self
                     .status
-                    .tools
+                    .find_host(&host_id)
+                    .filter(|h| !h.default_tool.is_empty())
+                    .map(|h| h.default_tool.clone())
+                    .unwrap_or_else(|| self.status.default_tool.clone());
+                let tool = host_tools
                     .get(tool_idx)
                     .filter(|t| t.installed)
                     .map(|t| t.id.clone())
-                    .or_else(|| Some(self.status.default_tool.clone()));
+                    .or(Some(host_default_tool));
+                let host_groups = self.groups_for_host(&host_id);
                 let group_id = if group_idx > 0 {
-                    self.status.groups.get(group_idx - 1).map(|g| g.id.clone())
+                    host_groups.get(group_idx - 1).map(|g| g.id.clone())
                 } else {
                     None
                 };
@@ -3572,6 +4431,7 @@ impl AppState {
                 let dir_t = directory.as_str().trim();
                 let prompt_t = prompt.as_str().trim();
                 self.actions.push(UiAction::Rpc(Request::CreateSession {
+                    host_id: Self::host_id_opt(&host_id),
                     name: (!name_t.is_empty()).then(|| name_t.to_owned()),
                     tool,
                     directory: (!dir_t.is_empty()).then(|| dir_t.to_owned()),
@@ -3582,42 +4442,75 @@ impl AppState {
                 }));
             }
             Overlay::NewGroup {
-                name, directory, ..
+                host_id,
+                name,
+                directory,
+                ..
             } => {
                 self.actions.push(UiAction::Rpc(Request::CreateGroup {
+                    host_id: Self::host_id_opt(&host_id),
                     name: name.as_str().trim().to_owned(),
                     directory: directory.as_str().trim().to_owned(),
                 }));
             }
             Overlay::Rename {
+                host_id,
                 target_id,
                 is_group,
+                group_targets,
                 input,
             } => {
+                let new_name = input.as_str().trim().to_owned();
                 if is_group {
-                    self.actions.push(UiAction::Rpc(Request::RenameGroup {
-                        group_id: target_id,
-                        name: input.as_str().trim().to_owned(),
-                    }));
+                    if group_targets.is_empty() {
+                        self.actions.push(UiAction::Rpc(Request::RenameGroup {
+                            host_id,
+                            group_id: target_id,
+                            name: new_name,
+                        }));
+                    } else {
+                        for (h, gid) in group_targets {
+                            self.actions.push(UiAction::Rpc(Request::RenameGroup {
+                                host_id: h,
+                                group_id: gid,
+                                name: new_name.clone(),
+                            }));
+                        }
+                    }
                 } else {
                     self.actions.push(UiAction::Rpc(Request::RenameSession {
+                        host_id,
                         session_id: target_id,
-                        name: input.as_str().trim().to_owned(),
+                        name: new_name,
                     }));
                 }
             }
             Overlay::ConfirmAction { kind, .. } => match kind {
-                ConfirmKind::DeleteSession { session_id } => {
-                    self.actions
-                        .push(UiAction::Rpc(Request::DeleteSession { session_id }));
+                ConfirmKind::DeleteSession {
+                    host_id,
+                    session_id,
+                } => {
+                    self.actions.push(UiAction::Rpc(Request::DeleteSession {
+                        host_id,
+                        session_id,
+                    }));
                 }
-                ConfirmKind::DeleteGroup { group_id } => {
-                    self.actions
-                        .push(UiAction::Rpc(Request::DeleteGroup { group_id }));
+                ConfirmKind::DeleteGroup { targets } => {
+                    for (host_id, group_id) in targets {
+                        self.actions.push(UiAction::Rpc(Request::DeleteGroup {
+                            host_id,
+                            group_id,
+                        }));
+                    }
                 }
-                ConfirmKind::RestartSession { session_id } => {
-                    self.actions
-                        .push(UiAction::Rpc(Request::RestartSession { session_id }));
+                ConfirmKind::RestartSession {
+                    host_id,
+                    session_id,
+                } => {
+                    self.actions.push(UiAction::Rpc(Request::RestartSession {
+                        host_id,
+                        session_id,
+                    }));
                 }
                 ConfirmKind::QuitDaemon => {
                     self.actions.push(UiAction::Rpc(Request::Quit));
@@ -3633,31 +4526,44 @@ impl AppState {
         self.dirty = true;
     }
 
-    fn open_confirm_delete_session(&mut self, session_id: String, session_name: String) {
+    fn open_confirm_delete_session(
+        &mut self,
+        host_id: Option<String>,
+        session_id: String,
+        session_name: String,
+    ) {
         self.overlay = Overlay::ConfirmAction {
             title: format!("Delete session \"{session_name}\"?"),
             body: "Kills PTY process and cleans up worktree if clean.".to_owned(),
             submit_label: "Delete".to_owned(),
             destructive: true,
-            kind: ConfirmKind::DeleteSession { session_id },
+            kind: ConfirmKind::DeleteSession {
+                host_id,
+                session_id,
+            },
         };
         self.hovered = None;
         self.dirty = true;
     }
 
-    fn open_confirm_delete_group(&mut self, group_id: String, group_name: String) {
+    fn open_confirm_delete_group(
+        &mut self,
+        targets: Vec<(Option<String>, String)>,
+        group_name: String,
+    ) {
         self.overlay = Overlay::ConfirmAction {
             title: format!("Delete group \"{group_name}\"?"),
             body: "Removes the group folder; sessions inside move to ungrouped root.".to_owned(),
             submit_label: "Delete group".to_owned(),
             destructive: true,
-            kind: ConfirmKind::DeleteGroup { group_id },
+            kind: ConfirmKind::DeleteGroup { targets },
         };
         self.hovered = None;
         self.dirty = true;
     }
 
     fn request_restart_session(&mut self, sess: &Session) {
+        let host_id = Self::host_id_opt(sess.effective_host());
         if sess.status.is_alive() {
             self.overlay = Overlay::ConfirmAction {
                 title: format!("Restart live session \"{}\"?", sess.name),
@@ -3665,6 +4571,7 @@ impl AppState {
                 submit_label: "Restart".to_owned(),
                 destructive: true,
                 kind: ConfirmKind::RestartSession {
+                    host_id,
                     session_id: sess.id.clone(),
                 },
             };
@@ -3672,28 +4579,38 @@ impl AppState {
             self.dirty = true;
         } else {
             self.actions.push(UiAction::Rpc(Request::RestartSession {
+                host_id,
                 session_id: sess.id.clone(),
             }));
         }
     }
 
     fn open_confirm_quit_daemon(&mut self) {
-        let alive = self
+        let local_alive = self
             .status
             .sessions
             .iter()
-            .filter(|s| !s.archived && s.status.is_alive())
+            .filter(|s| s.is_local() && !s.archived && s.status.is_alive())
             .count();
-        let body = if alive > 0 {
+        let has_remotes = self.status.is_multi_host();
+        let body = if local_alive > 0 && has_remotes {
+            format!(
+                "Stops local veltermd ({}) and disconnects SSH tunnels (remote sessions stay alive).",
+                plural(local_alive, "local session", "local sessions")
+            )
+        } else if local_alive > 0 {
             format!(
                 "Stops veltermd and terminates {}.",
-                plural(alive, "live session", "live sessions")
+                plural(local_alive, "live session", "live sessions")
             )
+        } else if has_remotes {
+            "Stops local veltermd and disconnects SSH tunnels (remote daemons stay running)."
+                .to_owned()
         } else {
             "Stops veltermd daemon completely.".to_owned()
         };
         self.overlay = Overlay::ConfirmAction {
-            title: "Shut down veltermd daemon?".to_owned(),
+            title: "Shut down local veltermd daemon?".to_owned(),
             body,
             submit_label: "Shut down".to_owned(),
             destructive: true,
@@ -3711,11 +4628,15 @@ impl AppState {
         if next != self.selected_idx {
             self.selected_idx = next;
             if let Some(RailItem::SessionRow { sess_idx, .. }) = self.rail_items.get(next).copied()
-                && let Some(sid) = self.status.sessions.get(sess_idx).map(|s| s.id.clone())
+                && let Some((shost, sid)) = self
+                    .status
+                    .sessions
+                    .get(sess_idx)
+                    .map(|s| (s.effective_host().to_owned(), s.id.clone()))
             {
-                self.active_session_id = Some(sid.clone());
+                self.set_active_session_ref(&shost, sid.clone());
                 self.sync_active_attachment(false);
-                self.acknowledge_if_finished(&sid);
+                self.acknowledge_if_finished(&shost, &sid);
                 self.title_dirty = true;
             }
             self.ensure_selected_visible();
@@ -3784,13 +4705,24 @@ impl AppState {
 
     fn collapse_or_jump_group(&mut self) {
         match self.rail_items.get(self.selected_idx).copied() {
-            Some(RailItem::GroupHeader { group_idx }) => {
-                if let Some(g) = self.status.groups.get(group_idx)
-                    && !g.collapsed
+            Some(RailItem::GroupHeader { merged_idx }) => {
+                if let Some(mg) = self.merged_groups.get(merged_idx).cloned()
+                    && !mg.collapsed
                 {
-                    self.actions.push(UiAction::Rpc(Request::ToggleGroup {
-                        group_id: g.id.clone(),
-                    }));
+                    for (host, gid) in mg.backing {
+                        let is_collapsed = self
+                            .status
+                            .groups
+                            .iter()
+                            .find(|g| g.id == gid && g.effective_host().eq_ignore_ascii_case(&host))
+                            .is_some_and(|g| g.collapsed);
+                        if !is_collapsed {
+                            self.actions.push(UiAction::Rpc(Request::ToggleGroup {
+                                host_id: Self::host_id_opt(&host),
+                                group_id: gid,
+                            }));
+                        }
+                    }
                 }
             }
             Some(RailItem::SessionRow {
@@ -3801,8 +4733,13 @@ impl AppState {
                     && let Some(idx) = self.rail_items.iter().position(|it| {
                         matches!(
                             it,
-                            RailItem::GroupHeader { group_idx }
-                                if self.status.groups.get(*group_idx).is_some_and(|g| g.id == s.group_id)
+                            RailItem::GroupHeader { merged_idx }
+                                if self.merged_groups.get(*merged_idx).is_some_and(|mg| {
+                                    mg.backing.iter().any(|(h, gid)| {
+                                        gid == &s.group_id
+                                            && h.eq_ignore_ascii_case(s.effective_host())
+                                    })
+                                })
                         )
                     })
                 {
@@ -3817,23 +4754,36 @@ impl AppState {
 
     fn activate_selected(&mut self) {
         match self.rail_items.get(self.selected_idx).copied() {
-            Some(RailItem::GroupHeader { group_idx }) => {
-                if let Some(gid) = self.status.groups.get(group_idx).map(|g| g.id.clone()) {
-                    self.actions
-                        .push(UiAction::Rpc(Request::ToggleGroup { group_id: gid }));
+            Some(RailItem::GroupHeader { merged_idx }) => {
+                if let Some(mg) = self.merged_groups.get(merged_idx).cloned() {
+                    let target_collapsed = !mg.collapsed;
+                    for (host, gid) in mg.backing {
+                        let cur_collapsed = self
+                            .status
+                            .groups
+                            .iter()
+                            .find(|g| g.id == gid && g.effective_host().eq_ignore_ascii_case(&host))
+                            .is_some_and(|g| g.collapsed);
+                        if cur_collapsed != target_collapsed {
+                            self.actions.push(UiAction::Rpc(Request::ToggleGroup {
+                                host_id: Self::host_id_opt(&host),
+                                group_id: gid,
+                            }));
+                        }
+                    }
                 }
             }
             Some(RailItem::SessionRow { sess_idx, .. }) => {
-                let Some((sid, alive)) = self
+                let Some((shost, sid, alive)) = self
                     .status
                     .sessions
                     .get(sess_idx)
-                    .map(|s| (s.id.clone(), s.status.is_alive()))
+                    .map(|s| (s.effective_host().to_owned(), s.id.clone(), s.status.is_alive()))
                 else {
                     return;
                 };
                 self.select_session_by_idx(sess_idx);
-                self.acknowledge_if_finished(&sid);
+                self.acknowledge_if_finished(&shost, &sid);
                 if alive {
                     self.focus = FocusMode::Term;
                 } else {
@@ -3845,45 +4795,61 @@ impl AppState {
         }
     }
 
-    fn acknowledge_if_finished(&mut self, session_id: &str) {
-        if self
-            .status
-            .sessions
-            .iter()
-            .any(|s| s.id == session_id && s.status == SessionStatus::Finished)
-        {
+    fn acknowledge_if_finished(&mut self, host_id: &str, session_id: &str) {
+        if self.status.sessions.iter().any(|s| {
+            s.id == session_id
+                && s.effective_host().eq_ignore_ascii_case(host_id)
+                && s.status == SessionStatus::Finished
+        }) {
             self.actions.push(UiAction::Rpc(Request::AcknowledgeSession {
+                host_id: Self::host_id_opt(host_id),
                 session_id: session_id.to_owned(),
             }));
         }
     }
 
     fn open_new_session_modal(&mut self, preselect_group: Option<String>) {
-        let installed = self.installed_tool_indices();
-        let tool_idx = self
+        let host_id = self.default_target_host();
+        let installed = self.installed_tool_indices_for(&host_id);
+        let host_tools = self.tools_for_host(&host_id);
+        let default_tool = self
             .status
-            .tools
+            .find_host(&host_id)
+            .filter(|h| !h.default_tool.is_empty())
+            .map(|h| h.default_tool.as_str())
+            .unwrap_or(self.status.default_tool.as_str());
+        let tool_idx = host_tools
             .iter()
-            .position(|t| t.installed && t.id == self.status.default_tool)
+            .position(|t| t.installed && t.id == default_tool)
             .or_else(|| installed.first().copied())
             .unwrap_or(0);
+        let host_groups = self.groups_for_host(&host_id);
         let group_idx = preselect_group
             .as_deref()
-            .or_else(|| self.selected_group().map(|g| g.id.as_str()))
-            .and_then(|gid| self.status.groups.iter().position(|g| g.id == gid))
+            .or_else(|| self.selected_group().map(|g| g.name.as_str()))
+            .and_then(|want| {
+                host_groups
+                    .iter()
+                    .position(|g| g.id == want || g.name.eq_ignore_ascii_case(want))
+            })
             .map(|i| i + 1)
             .unwrap_or(0);
-        let default_dir = if group_idx > 0
-            && !self.status.groups[group_idx - 1].directory.is_empty()
+        let default_dir = if group_idx > 0 && !host_groups[group_idx - 1].directory.is_empty() {
+            self.status
+                .shorten_path_for_host(&host_id, &host_groups[group_idx - 1].directory)
+        } else if let Some(s) = self
+            .active_session()
+            .filter(|s| s.effective_host().eq_ignore_ascii_case(&host_id))
         {
-            shorten_home(&self.status.groups[group_idx - 1].directory)
-        } else if let Some(s) = self.active_session() {
-            shorten_home(&s.directory)
-        } else {
+            self.status.shorten_path_for_host(&host_id, &s.directory)
+        } else if is_local_host(&host_id) {
             shorten_home(home_dir_str())
+        } else {
+            "~".to_owned()
         };
 
         self.overlay = Overlay::NewSession {
+            host_id,
             tool_idx,
             name: TextInputState::default(),
             directory: TextInputState::new(default_dir),
@@ -3900,11 +4866,20 @@ impl AppState {
     }
 
     fn open_new_group_modal(&mut self) {
+        let host_id = self.default_target_host();
         let dir = self
             .active_session()
-            .map(|s| shorten_home(&s.directory))
-            .unwrap_or_else(|| shorten_home(home_dir_str()));
+            .filter(|s| s.effective_host().eq_ignore_ascii_case(&host_id))
+            .map(|s| self.status.shorten_path_for_host(&host_id, &s.directory))
+            .unwrap_or_else(|| {
+                if is_local_host(&host_id) {
+                    shorten_home(home_dir_str())
+                } else {
+                    "~".to_owned()
+                }
+            });
         self.overlay = Overlay::NewGroup {
+            host_id,
             name: TextInputState::default(),
             directory: TextInputState::new(dir),
             field: 0,
@@ -3915,12 +4890,28 @@ impl AppState {
 
     fn open_rename_modal(&mut self) {
         match self.rail_items.get(self.selected_idx).copied() {
-            Some(RailItem::GroupHeader { group_idx }) => {
-                if let Some(g) = self.status.groups.get(group_idx) {
+            Some(RailItem::GroupHeader { merged_idx }) => {
+                if let Some(mg) = self.merged_groups.get(merged_idx).cloned() {
+                    let group_targets = mg
+                        .backing
+                        .iter()
+                        .map(|(h, gid)| (Self::host_id_opt(h), gid.clone()))
+                        .collect();
+                    let primary_id = mg
+                        .backing
+                        .first()
+                        .map(|(_, gid)| gid.clone())
+                        .unwrap_or_default();
+                    let primary_host = mg
+                        .backing
+                        .first()
+                        .and_then(|(h, _)| Self::host_id_opt(h));
                     self.overlay = Overlay::Rename {
-                        target_id: g.id.clone(),
+                        host_id: primary_host,
+                        target_id: primary_id,
                         is_group: true,
-                        input: TextInputState::new(g.name.clone()),
+                        group_targets,
+                        input: TextInputState::new(mg.name),
                     };
                     self.hovered = None;
                     self.dirty = true;
@@ -3929,8 +4920,10 @@ impl AppState {
             Some(RailItem::SessionRow { sess_idx, .. }) => {
                 if let Some(s) = self.status.sessions.get(sess_idx) {
                     self.overlay = Overlay::Rename {
+                        host_id: Self::host_id_opt(s.effective_host()),
                         target_id: s.id.clone(),
                         is_group: false,
+                        group_targets: Vec::new(),
                         input: TextInputState::new(s.name.clone()),
                     };
                     self.hovered = None;
@@ -3942,24 +4935,35 @@ impl AppState {
     }
 
     fn spawn_quick_shell(&mut self) {
+        let target_host = self.default_target_host();
         let dir = self
             .active_session()
+            .filter(|s| s.effective_host().eq_ignore_ascii_case(&target_host))
             .map(|s| s.directory.clone())
             .or_else(|| {
                 self.selected_group()
-                    .filter(|g| !g.directory.is_empty())
+                    .filter(|g| {
+                        g.effective_host().eq_ignore_ascii_case(&target_host)
+                            && !g.directory.is_empty()
+                    })
                     .map(|g| g.directory.clone())
             })
-            .unwrap_or_else(|| home_dir_str().to_owned());
+            .or_else(|| is_local_host(&target_host).then(|| home_dir_str().to_owned()));
         let group_id = self
             .selected_group()
+            .filter(|g| g.effective_host().eq_ignore_ascii_case(&target_host))
             .map(|g| g.id.clone())
-            .or_else(|| self.active_session().map(|s| s.group_id.clone()))
+            .or_else(|| {
+                self.active_session()
+                    .filter(|s| s.effective_host().eq_ignore_ascii_case(&target_host))
+                    .map(|s| s.group_id.clone())
+            })
             .filter(|id| !id.is_empty());
         self.actions.push(UiAction::Rpc(Request::CreateSession {
+            host_id: Self::host_id_opt(&target_host),
             name: None,
             tool: Some("shell".to_owned()),
-            directory: Some(dir),
+            directory: dir,
             group_id,
             prompt: None,
             saved_prompt: None,
@@ -3983,12 +4987,14 @@ impl AppState {
                     name: "workspace".into(),
                     directory: "/home/user/projects".into(),
                     collapsed: false,
+                    host_id: String::new(),
                 },
                 Group {
                     id: "g2".into(),
                     name: "homelab".into(),
                     directory: "/home/user/projects/k8s".into(),
                     collapsed: false,
+                    host_id: String::new(),
                 },
             ],
             sessions: vec![
@@ -4006,6 +5012,7 @@ impl AppState {
                     archived: false,
                     created_at: now_secs().saturating_sub(120),
                     updated_at: now_secs(),
+                    host_id: String::new(),
                 },
                 Session {
                     id: "s2".into(),
@@ -4021,6 +5028,7 @@ impl AppState {
                     archived: false,
                     created_at: now_secs().saturating_sub(420),
                     updated_at: now_secs().saturating_sub(15),
+                    host_id: String::new(),
                 },
                 Session {
                     id: "s3".into(),
@@ -4036,6 +5044,7 @@ impl AppState {
                     archived: false,
                     created_at: now_secs().saturating_sub(900),
                     updated_at: now_secs().saturating_sub(90),
+                    host_id: String::new(),
                 },
             ],
             tools: vec![ToolInfo {
@@ -4051,6 +5060,8 @@ impl AppState {
             window_open: true,
             revision: 1,
             protocol_version: velterm_core::protocol::PROTOCOL_VERSION,
+            home_dir: "/home/user".into(),
+            hosts: Vec::new(),
         };
         self.rebuild_rail();
         self.active_session_id = Some("s1".into());
@@ -4155,15 +5166,15 @@ impl AppState {
             HitTarget::TermArea,
         );
 
-        let active_idx = self
-            .active_session_id
-            .as_deref()
-            .and_then(|id| self.status.sessions.iter().position(|s| s.id == id));
+        let active_idx = self.active_session_idx();
 
         let pane_rect = [main_x, pane_top, main_w, (dock_y - pane_top).max(40.0)];
         if let Some(aidx) = active_idx {
             let alive = self.status.sessions[aidx].status.is_alive();
-            if alive {
+            let sname = self.status.sessions[aidx].name.clone();
+            let shost = self.status.sessions[aidx].effective_host().to_owned();
+            let host_online = self.status.host_is_online(&shost);
+            if alive && host_online {
                 if let Some(t) = term {
                     t.draw(
                         ctx.text,
@@ -4179,14 +5190,40 @@ impl AppState {
                 } else if let Some(err) = self.attach_error.clone() {
                     self.draw_center_notice(&mut ctx, pane_rect, "Attach failed", &err, false);
                 } else {
-                    let msg = format!(
-                        "Connecting to {}…",
-                        self.status.sessions[aidx].name
-                    );
+                    let msg = if is_local_host(&shost) {
+                        format!("Connecting to {sname}…")
+                    } else {
+                        format!("Connecting to {shost}:{sname}…")
+                    };
                     self.draw_center_notice(&mut ctx, pane_rect, "Attaching", &msg, false);
                 }
+            } else if !host_online {
+                let heading = format!("{sname} ({shost})");
+                let (state, err_msg) = self
+                    .status
+                    .find_host(&shost)
+                    .map(|h| (h.state, h.error.clone()))
+                    .unwrap_or((HostConnectionState::Offline, None));
+                let detail = match state {
+                    HostConnectionState::AuthRequired => {
+                        "SSH authentication required — click the host chip or run :host auth"
+                            .to_owned()
+                    }
+                    HostConnectionState::Connecting | HostConnectionState::Reconnecting => {
+                        format!("Reconnecting to {shost} — terminal will reattach automatically…")
+                    }
+                    HostConnectionState::VersionMismatch => err_msg.unwrap_or_else(|| {
+                        format!("Protocol version mismatch on {shost} — upgrade remote velterm")
+                    }),
+                    HostConnectionState::Offline => err_msg.unwrap_or_else(|| {
+                        format!("Host {shost} is offline — run :host connect {shost} to reconnect")
+                    }),
+                    HostConnectionState::Local | HostConnectionState::Connected => {
+                        "Reconnecting…".to_owned()
+                    }
+                };
+                self.draw_center_notice(&mut ctx, pane_rect, &heading, &detail, false);
             } else {
-                let sname = self.status.sessions[aidx].name.clone();
                 let detail = self
                     .attach_error
                     .as_deref()
@@ -4276,31 +5313,51 @@ impl AppState {
         );
     }
 
-    fn hover_hint(&self) -> Option<&'static str> {
+    fn hover_hint(&self) -> Option<String> {
         match self.hovered {
+            Some(HitTarget::HostChip(idx)) => self.status.hosts.get(idx).map(|h| match h.state {
+                HostConnectionState::AuthRequired => {
+                    format!("{} · SSH auth required · Click to authenticate", h.id)
+                }
+                HostConnectionState::VersionMismatch => format!(
+                    "{} · {} · Upgrade remote velterm",
+                    h.id,
+                    h.error.as_deref().unwrap_or("protocol mismatch")
+                ),
+                HostConnectionState::Offline => format!(
+                    "{} (offline) · Click toggle · :host connect {}",
+                    h.id, h.id
+                ),
+                _ => format!(
+                    "{} ({}) · Click toggle · Shift/Right-click solo",
+                    h.id,
+                    h.state.as_str()
+                ),
+            }),
+            Some(HitTarget::HostAddBtn) => Some(":host connect · Add remote SSH host".to_owned()),
             Some(
                 HitTarget::RailNewSessionBtn
                 | HitTarget::RailEmptyNewSessionBtn
                 | HitTarget::WelcomeNewSessionBtn,
-            ) => Some("n · New session"),
+            ) => Some("n · New session".to_owned()),
             Some(HitTarget::RailNewGroupBtn | HitTarget::WelcomeNewGroupBtn) => {
-                Some("g · New group")
+                Some("g · New group".to_owned())
             }
             Some(HitTarget::RailImportBtn | HitTarget::WelcomeImportBtn) => {
-                Some("Shift+I · Import sessions")
+                Some("Shift+I · Import sessions".to_owned())
             }
-            Some(HitTarget::WelcomeNewShellBtn) => Some("Shift+T · Quick shell"),
-            Some(HitTarget::ToggleRail) => Some("Ctrl+Shift+B · Toggle rail"),
-            Some(HitTarget::ActionDiff) => Some("Ctrl+Shift+D · Diff review"),
+            Some(HitTarget::WelcomeNewShellBtn) => Some("Shift+T · Quick shell".to_owned()),
+            Some(HitTarget::ToggleRail) => Some("Ctrl+Shift+B · Toggle rail".to_owned()),
+            Some(HitTarget::ActionDiff) => Some("Ctrl+Shift+D · Diff review".to_owned()),
             Some(HitTarget::ActionKillOrRevive | HitTarget::NoticeRevive) => {
-                Some("v · Revive session")
+                Some("v · Revive session".to_owned())
             }
-            Some(HitTarget::NoticeRestart) => Some("R · Restart fresh"),
-            Some(HitTarget::NoticeDelete) => Some("Shift+D · Delete session"),
-            Some(HitTarget::ThemeBtn) => Some("t · Cycle theme"),
-            Some(HitTarget::HelpBtn) => Some("? · Keybindings"),
-            Some(HitTarget::GroupAddBtn(_)) => Some("New session in group"),
-            Some(HitTarget::OfflineRespawnBtn) => Some(":reconnect · Respawn daemon"),
+            Some(HitTarget::NoticeRestart) => Some("R · Restart fresh".to_owned()),
+            Some(HitTarget::NoticeDelete) => Some("Shift+D · Delete session".to_owned()),
+            Some(HitTarget::ThemeBtn) => Some("t · Cycle theme".to_owned()),
+            Some(HitTarget::HelpBtn) => Some("? · Keybindings".to_owned()),
+            Some(HitTarget::GroupAddBtn(_)) => Some("New session in group".to_owned()),
+            Some(HitTarget::OfflineRespawnBtn) => Some(":reconnect · Respawn daemon".to_owned()),
             _ => None,
         }
     }
@@ -4664,7 +5721,7 @@ impl AppState {
                     baseline,
                     mid_w,
                     to_u32(pal.mut_fg),
-                    hh,
+                    &hh,
                 );
             } else if self.active_session().is_none() {
                 text.draw_elided(
@@ -4760,8 +5817,243 @@ impl AppState {
             bx -= btn_sz + 2.0 * s;
         }
 
-        let list_y = header_h;
-        let list_h = (h - header_h).max(1.0);
+        // Machine Filter Bar at top of left rail (hidden / 0px when single-machine).
+        let mut filter_h = 0.0f32;
+        if self.status.is_multi_host() {
+            let xs_px = TEXT_XS * s;
+            let pad_x = 8.0 * s;
+            let pad_y = 6.0 * s;
+            let chip_h = 20.0 * s;
+            let gap_x = 4.0 * s;
+            let gap_y = 4.0 * s;
+            let max_x = (rail_w - pad_x - bdr).max(pad_x + 40.0 * s);
+
+            // First pass: measure wrapped chips to compute total filter_h cleanly.
+            struct ChipLayout {
+                x: f32,
+                y: f32,
+                w: f32,
+                label: String,
+                host_idx: Option<usize>,
+            }
+            let mut chips: Vec<ChipLayout> = Vec::with_capacity(self.status.hosts.len() + 1);
+            let mut cx = pad_x;
+            let mut cy = header_h + pad_y;
+            for (idx, h) in self.status.hosts.iter().enumerate() {
+                let count = self
+                    .status
+                    .sessions
+                    .iter()
+                    .filter(|sess| {
+                        !sess.archived && sess.effective_host().eq_ignore_ascii_case(&h.id)
+                    })
+                    .count();
+                let label = if h.state == HostConnectionState::AuthRequired {
+                    format!("{} !", h.id)
+                } else if count > 0 {
+                    format!("{} {count}", h.id)
+                } else {
+                    h.id.clone()
+                };
+                let cw = (text.measure(FontFace::MonoBold, xs_px, &label) + 21.0 * s)
+                    .min(max_x - pad_x);
+                if cx + cw > max_x && cx > pad_x {
+                    cx = pad_x;
+                    cy += chip_h + gap_y;
+                }
+                chips.push(ChipLayout {
+                    x: cx,
+                    y: cy,
+                    w: cw,
+                    label,
+                    host_idx: Some(idx),
+                });
+                cx += cw + gap_x;
+            }
+            let add_w = 20.0 * s;
+            if cx + add_w > max_x && cx > pad_x {
+                cx = pad_x;
+                cy += chip_h + gap_y;
+            }
+            chips.push(ChipLayout {
+                x: cx,
+                y: cy,
+                w: add_w,
+                label: "+".to_owned(),
+                host_idx: None,
+            });
+
+            filter_h = (cy + chip_h + pad_y - header_h).round();
+            dl.rect(
+                0.0,
+                header_h + filter_h - bdr,
+                rail_w,
+                bdr,
+                R_NONE,
+                to_u32(pal.bdr),
+            );
+
+            for chip in chips {
+                if let Some(hidx) = chip.host_idx {
+                    let host = &self.status.hosts[hidx];
+                    let visible = self.is_host_visible(&host.id);
+                    let is_solo = self
+                        .solo_host
+                        .as_deref()
+                        .is_some_and(|sh| sh.eq_ignore_ascii_case(&host.id));
+                    let target = HitTarget::HostChip(hidx);
+                    let hov = self.hovered.as_ref() == Some(&target);
+                    let chip_dim = if visible { 1.0 } else { 0.52 };
+                    let dot_rgba = host_accent_rgba(Some(host), pal);
+                    let fill = if visible {
+                        zone_tint_u32(
+                            if is_solo || hov { pal.sel } else { pal.bg },
+                            rail_a,
+                        )
+                    } else if hov {
+                        zone_tint_u32(pal.hov, rail_a)
+                    } else {
+                        zone_tint_u32(pal.sec, rail_a)
+                    };
+                    let border_col = if host.state == HostConnectionState::AuthRequired {
+                        to_u32(warn_rgba(pal))
+                    } else if host.state == HostConnectionState::VersionMismatch {
+                        to_u32(pal.err)
+                    } else if is_solo {
+                        to_u32(dot_rgba)
+                    } else if visible {
+                        to_u32(pal.bdr)
+                    } else {
+                        to_u32(with_alpha(pal.bdr, 0.55))
+                    };
+                    dl.rect_bordered(
+                        chip.x,
+                        chip.y,
+                        chip.w,
+                        chip_h,
+                        R_CTRL * s,
+                        fill,
+                        bdr,
+                        border_col,
+                    );
+
+                    // Status dot / spinner on left side of chip.
+                    let dot_cx = chip.x + 8.0 * s;
+                    let dot_cy = chip.y + chip_h * 0.5;
+                    if host.state.is_connecting() {
+                        self.any_visible_throbber = true;
+                        draw_throbber(
+                            dl,
+                            dot_cx,
+                            dot_cy,
+                            8.0 * s,
+                            self.anim_tick,
+                            modulate_alpha(to_u32(dot_rgba), chip_dim),
+                        );
+                    } else if host.state == HostConnectionState::Offline {
+                        let dsz = 5.5 * s;
+                        dl.rect_bordered(
+                            dot_cx - dsz * 0.5,
+                            dot_cy - dsz * 0.5,
+                            dsz,
+                            dsz,
+                            dsz * 0.5,
+                            0,
+                            bdr,
+                            modulate_alpha(to_u32(pal.mut_fg), chip_dim),
+                        );
+                    } else {
+                        let dsz = 5.5 * s;
+                        dl.rect(
+                            dot_cx - dsz * 0.5,
+                            dot_cy - dsz * 0.5,
+                            dsz,
+                            dsz,
+                            dsz * 0.5,
+                            modulate_alpha(to_u32(dot_rgba), chip_dim),
+                        );
+                    }
+
+                    let txt_col = if host.state == HostConnectionState::AuthRequired {
+                        to_u32(warn_rgba(pal))
+                    } else if host.state == HostConnectionState::VersionMismatch {
+                        to_u32(pal.err)
+                    } else if visible {
+                        if host.state == HostConnectionState::Offline {
+                            to_u32(pal.mut_fg)
+                        } else {
+                            to_u32(pal.fg)
+                        }
+                    } else {
+                        modulate_alpha(to_u32(pal.mut_fg), 0.78)
+                    };
+                    let face = if visible && (is_solo || hov) {
+                        FontFace::MonoBold
+                    } else {
+                        FontFace::Mono
+                    };
+                    text.draw_elided(
+                        dl,
+                        face,
+                        xs_px,
+                        chip.x + 14.5 * s,
+                        baseline_center(chip.y, chip_h, xs_px),
+                        (chip.w - 19.0 * s).max(12.0 * s),
+                        txt_col,
+                        &chip.label,
+                    );
+
+                    // Attention pip on filtered-OFF chip when a hidden agent is Waiting/Errored.
+                    if !visible && self.host_has_hidden_attention(&host.id) {
+                        let has_err = self.status.sessions.iter().any(|sess| {
+                            !sess.archived
+                                && sess.effective_host().eq_ignore_ascii_case(&host.id)
+                                && sess.status == SessionStatus::Errored
+                        });
+                        let pip_col = to_u32(if has_err { pal.err } else { warn_rgba(pal) });
+                        let psz = 5.5 * s;
+                        dl.rect(
+                            chip.x + chip.w - psz * 0.65,
+                            chip.y - psz * 0.35,
+                            psz,
+                            psz,
+                            psz * 0.5,
+                            pip_col,
+                        );
+                    }
+                    self.hits
+                        .push([chip.x, chip.y, chip.w, chip_h], target);
+                } else {
+                    let target = HitTarget::HostAddBtn;
+                    let hov = self.hovered.as_ref() == Some(&target);
+                    dl.rect_bordered(
+                        chip.x,
+                        chip.y,
+                        chip.w,
+                        chip_h,
+                        R_CTRL * s,
+                        zone_tint_u32(if hov { pal.hov } else { pal.bg }, rail_a),
+                        bdr,
+                        to_u32(pal.bdr),
+                    );
+                    draw_icon_centered(
+                        text,
+                        dl,
+                        AgIcon::Plus,
+                        chip.x + chip.w * 0.5,
+                        chip.y + chip_h * 0.5,
+                        10.5,
+                        s,
+                        to_u32(if hov { pal.fg } else { pal.mut_fg }),
+                    );
+                    self.hits
+                        .push([chip.x, chip.y, chip.w, chip_h], target);
+                }
+            }
+        }
+
+        let list_y = header_h + filter_h;
+        let list_h = (h - list_y).max(1.0);
         self.rail_viewport = [0.0, list_y, rail_w, list_h];
 
         let group_h = (GROUP_ROW_H * s).round();
@@ -4837,14 +6129,14 @@ impl AppState {
                 }
                 let item = self.rail_items[idx];
                 match item {
-                    RailItem::GroupHeader { group_idx } => {
+                    RailItem::GroupHeader { merged_idx } => {
                         if cy + group_h >= list_y
                             && cy <= list_y + list_h
-                            && let Some(g) = self.status.groups.get(group_idx)
+                            && let Some(mg) = self.merged_groups.get(merged_idx)
                         {
                             let is_sel =
                                 idx == self.selected_idx && self.focus == FocusMode::Nav;
-                            let target = HitTarget::GroupRow(group_idx);
+                            let target = HitTarget::GroupRow(merged_idx);
                             let is_hov = self.hovered.as_ref() == Some(&target);
                             if is_sel || is_hov {
                                 dl.rect(
@@ -4866,7 +6158,7 @@ impl AppState {
                                     to_u32(pal.acc),
                                 );
                             }
-                            let chev = if g.collapsed {
+                            let chev = if mg.collapsed {
                                 AgIcon::ChevronRight
                             } else {
                                 AgIcon::ChevronDown
@@ -4885,7 +6177,16 @@ impl AppState {
                                 .status
                                 .sessions
                                 .iter()
-                                .filter(|s| !s.archived && s.group_id == g.id)
+                                .filter(|sess| {
+                                    !sess.archived
+                                        && self.is_host_visible(sess.effective_host())
+                                        && mg.backing.iter().any(|(h, gid)| {
+                                            sess.group_id == *gid
+                                                && sess
+                                                    .effective_host()
+                                                    .eq_ignore_ascii_case(h)
+                                        })
+                                })
                                 .count();
                             let count_str = format!("({count})");
                             let count_w = text.measure(FontFace::Mono, xs_px, &count_str) + 6.0 * s;
@@ -4896,7 +6197,7 @@ impl AppState {
                                 group_h - 8.0 * s,
                             ];
                             let name_max = (add_rect[0] - count_w - 28.0 * s).max(20.0 * s);
-                            let upper = g.name.to_ascii_uppercase();
+                            let upper = mg.name.to_ascii_uppercase();
                             let g_base = baseline_center(cy, group_h, xs_px);
                             let nw = text.draw_elided(
                                 dl,
@@ -4918,7 +6219,7 @@ impl AppState {
                                 to_u32(pal.mut_fg),
                                 &count_str,
                             );
-                            let add_target = HitTarget::GroupAddBtn(group_idx);
+                            let add_target = HitTarget::GroupAddBtn(merged_idx);
                             let add_hov = self.hovered.as_ref() == Some(&add_target);
                             if add_hov {
                                 dl.rect(
@@ -4955,15 +6256,22 @@ impl AppState {
                             && cy <= list_y + list_h
                             && let Some(sess) = self.status.sessions.get(sess_idx)
                         {
-                            let is_active =
-                                self.active_session_id.as_deref() == Some(sess.id.as_str());
+                            let is_active = self.active_session_idx() == Some(sess_idx);
                             let is_sel = idx == self.selected_idx;
                             let target = HitTarget::SessionRow(sess_idx);
                             let is_hov = self.hovered.as_ref() == Some(&target);
-                            let is_drag_src = active_drag
-                                .as_ref()
-                                .is_some_and(|d| d.sess_id == sess.id);
-                            let dim = if is_drag_src { 0.38 } else { 1.0 };
+                            let is_drag_src = active_drag.as_ref().is_some_and(|d| {
+                                d.sess_id == sess.id
+                                    && d.sess_host.eq_ignore_ascii_case(sess.effective_host())
+                            });
+                            let host_online = self.status.host_is_online(sess.effective_host());
+                            let dim = if is_drag_src {
+                                0.38
+                            } else if !host_online {
+                                0.52
+                            } else {
+                                1.0
+                            };
 
                             let row_x = if indented { 10.0 * s } else { 6.0 * s };
                             let row_w = rail_w - row_x - 8.0 * s;
@@ -5006,10 +6314,14 @@ impl AppState {
                                 );
                             }
 
-                            let st_col = modulate_alpha(status_color(sess.status, pal), dim);
+                            let st_col = if host_online {
+                                modulate_alpha(status_color(sess.status, pal), dim)
+                            } else {
+                                modulate_alpha(to_u32(pal.mut_fg), dim)
+                            };
                             let glyph_cx = row_x + 14.0 * s;
                             let glyph_cy = cy + 15.0 * s;
-                            if sess.status.is_active() {
+                            if host_online && sess.status.is_active() {
                                 self.any_visible_throbber = true;
                                 draw_throbber(
                                     dl,
@@ -5020,6 +6332,11 @@ impl AppState {
                                     st_col,
                                 );
                             } else {
+                                let glyph = if host_online {
+                                    sess.status.glyph()
+                                } else {
+                                    "○"
+                                };
                                 text.draw_line(
                                     dl,
                                     FontFace::Mono,
@@ -5028,7 +6345,7 @@ impl AppState {
                                     glyph_cy + 4.0 * s,
                                     14.0 * s,
                                     st_col,
-                                    sess.status.glyph(),
+                                    glyph,
                                 );
                             }
 
@@ -5037,11 +6354,15 @@ impl AppState {
                             let mut right_cursor = row_x + row_w - 8.0 * s;
                             let line1_base = cy + 18.5 * s;
 
-                            // Quiet unboxed WAIT / ERR alongside muted {age} (no bordered pills).
-                            let attn_tag = match sess.status {
-                                SessionStatus::Waiting => Some("WAIT"),
-                                SessionStatus::Errored => Some("ERR"),
-                                _ => None,
+                            // Quiet unboxed WAIT / ERR / OFFLINE alongside muted {age}.
+                            let attn_tag = if !host_online {
+                                Some("OFFLINE")
+                            } else {
+                                match sess.status {
+                                    SessionStatus::Waiting => Some("WAIT"),
+                                    SessionStatus::Errored => Some("ERR"),
+                                    _ => None,
+                                }
                             };
                             if let Some(tag) = attn_tag
                                 && row_w > 155.0 * s
@@ -5089,7 +6410,7 @@ impl AppState {
                             }
 
                             let name_col = modulate_alpha(
-                                if sess.status == SessionStatus::Dead {
+                                if sess.status == SessionStatus::Dead || !host_online {
                                     to_u32(pal.mut_fg)
                                 } else {
                                     to_u32(pal.fg)
@@ -5108,11 +6429,45 @@ impl AppState {
                                 &sess.name,
                             );
 
-                            // Line 2: quiet inline `⎇ wt` plain text in pal.mut_fg before summary.
-                            let sub_x = row_x + 25.0 * s;
-                            let sub_max = (row_x + row_w - 8.0 * s - sub_x).max(16.0 * s);
+                            // Line 2: optional compact host badge (when multi-host or remote) + `⎇ wt` + summary/dir.
+                            let mut sub_x = row_x + 25.0 * s;
+                            let sub_right = row_x + row_w - 8.0 * s;
                             let sub_col = modulate_alpha(to_u32(pal.mut_fg), dim);
                             let sub_base = cy + 34.5 * s;
+
+                            if self.status.is_multi_host()
+                                && (self.visible_host_count() > 1 || !sess.is_local())
+                            {
+                                let hname = sess.effective_host();
+                                let hinfo = self.status.find_host(hname);
+                                let hcol = host_accent_rgba(hinfo, pal);
+                                let hw = text.measure(FontFace::MonoBold, xs_px, hname) + 8.0 * s;
+                                if sub_x + hw + 14.0 * s < sub_right {
+                                    let pill_h = 13.5 * s;
+                                    let pill_y = cy + 24.5 * s;
+                                    dl.rect(
+                                        sub_x,
+                                        pill_y,
+                                        hw,
+                                        pill_h,
+                                        (R_CTRL * 0.75) * s,
+                                        modulate_alpha(to_u32(with_alpha(hcol, 0.16)), dim),
+                                    );
+                                    text.draw_line(
+                                        dl,
+                                        FontFace::MonoBold,
+                                        xs_px,
+                                        sub_x + 4.0 * s,
+                                        baseline_center(pill_y, pill_h, xs_px),
+                                        hw - 6.0 * s,
+                                        modulate_alpha(to_u32(hcol), dim),
+                                        hname,
+                                    );
+                                    sub_x += hw + 6.0 * s;
+                                }
+                            }
+
+                            let sub_max = (sub_right - sub_x).max(16.0 * s);
                             let body = if !sess.summary.is_empty() {
                                 sess.summary.as_str()
                             } else {
@@ -5137,7 +6492,9 @@ impl AppState {
                                     );
                                 }
                             } else {
-                                let short_dir = shorten_home(&sess.directory);
+                                let short_dir = self
+                                    .status
+                                    .shorten_path_for_host(sess.effective_host(), &sess.directory);
                                 if wt_prefix.is_empty() {
                                     text.draw_elided(
                                         dl, FontFace::Mono, xs_px, sub_x, sub_base, sub_max,
@@ -5323,10 +6680,7 @@ impl AppState {
         );
         self.hits.push(sb_rect, HitTarget::ToggleRail);
 
-        let active_idx = self
-            .active_session_id
-            .as_deref()
-            .and_then(|id| self.status.sessions.iter().position(|s| s.id == id));
+        let active_idx = self.active_session_idx();
 
         let sm_px = TEXT_SM * s;
         let Some(aidx) = active_idx else {
@@ -5418,10 +6772,11 @@ impl AppState {
             rx -= 4.0 * s;
         }
 
-        // Left: [ToggleRail] session_name  ⎇ branch  ~/dir_short
+        // Left: [ToggleRail] session_name  [host]  ⎇ branch  ~/dir_short
         let mut lx = x + 38.0 * s;
         let max_lx = (rx - 10.0 * s).max(lx);
         let md_px = TEXT_MD * s;
+        let xs_px = TEXT_XS * s;
 
         if lx + 20.0 * s < max_lx {
             let sess = &self.status.sessions[aidx];
@@ -5435,10 +6790,44 @@ impl AppState {
                 to_u32(pal.fg),
                 &sess.name,
             );
-            lx += nw + 12.0 * s;
+            lx += nw + 10.0 * s;
+
+            if self.status.is_multi_host() && (!sess.is_local() || self.visible_host_count() > 1) {
+                let hname = sess.effective_host();
+                let hinfo = self.status.find_host(hname);
+                let hcol = host_accent_rgba(hinfo, pal);
+                let pill_w = text.measure(FontFace::MonoBold, xs_px, hname) + 14.0 * s;
+                let pill_h = 18.0 * s;
+                let pill_y = (header_h - pill_h) * 0.5;
+                if lx + pill_w < max_lx {
+                    dl.rect_bordered(
+                        lx,
+                        pill_y,
+                        pill_w,
+                        pill_h,
+                        R_CTRL * s,
+                        to_u32(with_alpha(hcol, 0.14)),
+                        bdr,
+                        to_u32(with_alpha(hcol, 0.45)),
+                    );
+                    text.draw_line(
+                        dl,
+                        FontFace::MonoBold,
+                        xs_px,
+                        lx + 7.0 * s,
+                        baseline_center(pill_y, pill_h, xs_px),
+                        pill_w - 10.0 * s,
+                        to_u32(hcol),
+                        hname,
+                    );
+                    lx += pill_w + 10.0 * s;
+                }
+            }
 
             if lx + 40.0 * s < max_lx {
-                let dir_short = shorten_home(&sess.directory);
+                let dir_short = self
+                    .status
+                    .shorten_path_for_host(sess.effective_host(), &sess.directory);
                 let meta = match sess.worktree_branch.as_deref() {
                     Some(b) => format!("⎇ {b}  {dir_short}"),
                     None => dir_short,
@@ -5768,6 +7157,7 @@ impl AppState {
             }
             Overlay::CommandBar { .. } | Overlay::None => {}
             Overlay::NewSession {
+                host_id,
                 tool_idx,
                 name,
                 directory,
@@ -5779,6 +7169,7 @@ impl AppState {
                 scroll_y,
                 ..
             } => {
+                let host_id = host_id.clone();
                 let tool_idx = *tool_idx;
                 let group_idx = *group_idx;
                 let worktree = *worktree;
@@ -5788,10 +7179,32 @@ impl AppState {
                 let mw = (560.0 * s).min(w - 36.0 * s).max(260.0 * s);
                 let chip_start_x = (w - mw) * 0.5 + 96.0 * s;
                 let chip_max_x = (w - mw) * 0.5 + mw - 20.0 * s;
+                let sm_px = TEXT_SM * s;
+                let multi_host = self.status.is_multi_host();
+                let host_rows = if multi_host {
+                    let mut rows = 1usize;
+                    let mut px = chip_start_x;
+                    for h in &self.status.hosts {
+                        let cw = ctx.text.measure(FontFace::MonoBold, sm_px, &h.id) + 16.0 * s;
+                        if px + cw > chip_max_x && px > chip_start_x {
+                            rows += 1;
+                            px = chip_start_x;
+                        }
+                        px += cw + 6.0 * s;
+                    }
+                    rows
+                } else {
+                    0
+                };
+                let host_section_h = if host_rows > 0 {
+                    host_rows as f32 * 28.0 * s + 8.0 * s
+                } else {
+                    0.0
+                };
+                let host_tools = self.tools_for_host(&host_id).to_vec();
                 let mut chip_rows = 1usize;
                 let mut probe_x = chip_start_x;
-                let sm_px = TEXT_SM * s;
-                for t in &self.status.tools {
+                for t in &host_tools {
                     if !t.installed {
                         continue;
                     }
@@ -5805,7 +7218,7 @@ impl AppState {
                 let extra_chip_h = (chip_rows.saturating_sub(1) as f32) * 28.0 * s;
                 let header_h = 44.0 * s;
                 let footer_h = MODAL_FOOTER_H * s;
-                let natural_mh = 418.0 * s + extra_chip_h;
+                let natural_mh = 418.0 * s + extra_chip_h + host_section_h;
                 let mh = natural_mh.min((h - 32.0 * s).max(180.0 * s));
                 let mx = (w - mw) * 0.5;
                 let my = (h - mh) * 0.5;
@@ -5843,8 +7256,81 @@ impl AppState {
                 ctx.dl.push_clip(clip[0], clip[1], clip[2], clip[3]);
 
                 let chip_h = 24.0 * s;
-                let chip_top = body_top + 4.0 * s - clamped_scroll;
+                let mut cur_y = body_top + 4.0 * s - clamped_scroll;
                 let xs_px = TEXT_XS * s;
+
+                if multi_host {
+                    ctx.text.draw_line(
+                        ctx.dl,
+                        FontFace::Mono,
+                        xs_px,
+                        mx + 20.0 * s,
+                        baseline_center(cur_y, chip_h, xs_px),
+                        72.0 * s,
+                        to_u32(ctx.pal.mut_fg),
+                        "HOST",
+                    );
+                    let mut hx = mx + 96.0 * s;
+                    let mut hy = cur_y;
+                    for (hi, hinfo) in self.status.hosts.iter().enumerate() {
+                        let sel = hinfo.id.eq_ignore_ascii_case(&host_id);
+                        let face = if sel {
+                            FontFace::MonoBold
+                        } else {
+                            FontFace::Mono
+                        };
+                        let cw = ctx.text.measure(FontFace::MonoBold, sm_px, &hinfo.id) + 16.0 * s;
+                        if hx + cw > mx + mw - 20.0 * s && hx > mx + 96.0 * s {
+                            hx = mx + 96.0 * s;
+                            hy += 28.0 * s;
+                        }
+                        let target = HitTarget::ModalHost(hi);
+                        let hov = self.hovered.as_ref() == Some(&target);
+                        let rect = [hx, hy, cw, chip_h];
+                        let hdim = if hinfo.state.is_online() { 1.0 } else { 0.55 };
+                        ctx.dl.rect_bordered(
+                            rect[0],
+                            rect[1],
+                            rect[2],
+                            rect[3],
+                            R_CTRL * s,
+                            modulate_alpha(
+                                to_u32(if sel {
+                                    ctx.pal.sel
+                                } else if hov {
+                                    ctx.pal.hov
+                                } else {
+                                    ctx.pal.bg
+                                }),
+                                hdim,
+                            ),
+                            bdr,
+                            to_u32(if sel { ctx.pal.acc } else { ctx.pal.bdr }),
+                        );
+                        ctx.text.draw_line(
+                            ctx.dl,
+                            face,
+                            sm_px,
+                            hx + 8.0 * s,
+                            baseline_center(hy, chip_h, sm_px),
+                            cw - 12.0 * s,
+                            modulate_alpha(
+                                to_u32(if sel || hov {
+                                    ctx.pal.fg
+                                } else {
+                                    ctx.pal.mut_fg
+                                }),
+                                hdim,
+                            ),
+                            &hinfo.id,
+                        );
+                        self.hits.push_clipped(rect, clip, target);
+                        hx += cw + 6.0 * s;
+                    }
+                    cur_y = hy + chip_h + 12.0 * s;
+                }
+
+                let chip_top = cur_y;
                 ctx.text.draw_line(
                     ctx.dl,
                     FontFace::Mono,
@@ -5857,8 +7343,8 @@ impl AppState {
                 );
                 let mut tx = mx + 96.0 * s;
                 let mut ty = chip_top;
-                for i in 0..self.status.tools.len() {
-                    if !self.status.tools[i].installed {
+                for (i, t) in host_tools.iter().enumerate() {
+                    if !t.installed {
                         continue;
                     }
                     let sel = i == tool_idx;
@@ -5867,8 +7353,7 @@ impl AppState {
                     } else {
                         FontFace::Mono
                     };
-                    let cw = ctx.text.measure(FontFace::MonoBold, sm_px, &self.status.tools[i].id)
-                        + 16.0 * s;
+                    let cw = ctx.text.measure(FontFace::MonoBold, sm_px, &t.id) + 16.0 * s;
                     if tx + cw > mx + mw - 20.0 * s && tx > mx + 96.0 * s {
                         tx = mx + 96.0 * s;
                         ty += 28.0 * s;
@@ -5904,20 +7389,20 @@ impl AppState {
                         } else {
                             ctx.pal.mut_fg
                         }),
-                        &self.status.tools[i].id,
+                        &t.id,
                     );
                     self.hits.push_clipped(rect, clip, target);
                     tx += cw + 6.0 * s;
                 }
 
-                let group_label: &str = if group_idx == 0 {
-                    "Ungrouped"
+                let host_groups = self.groups_for_host(&host_id);
+                let group_label: String = if group_idx == 0 {
+                    "Ungrouped".to_owned()
                 } else {
-                    self.status
-                        .groups
+                    host_groups
                         .get(group_idx - 1)
-                        .map(|g| g.name.as_str())
-                        .unwrap_or("Ungrouped")
+                        .map(|g| g.name.clone())
+                        .unwrap_or_else(|| "Ungrouped".to_owned())
                 };
                 let wt_label = if worktree { "On (ag/<name>)" } else { "Off" };
                 let saved_label = if saved_idx == 0 {
@@ -5946,7 +7431,7 @@ impl AppState {
                         "auto from directory",
                     ),
                     (2, "DIR", ModalFieldValue::Editable(directory), "~/project"),
-                    (3, "GROUP", ModalFieldValue::Picker(group_label), ""),
+                    (3, "GROUP", ModalFieldValue::Picker(&group_label), ""),
                     (
                         4,
                         "WORKTREE",
@@ -6011,16 +7496,42 @@ impl AppState {
                 );
             }
             Overlay::NewGroup {
+                host_id,
                 name,
                 directory,
                 field,
             } => {
+                let host_id = host_id.clone();
                 let field = *field;
                 let bdr = (1.0 * s).max(1.0);
                 let header_h = 44.0 * s;
                 let footer_h = MODAL_FOOTER_H * s;
                 let mw = (460.0 * s).min(w - 36.0 * s).max(240.0 * s);
-                let mh = 212.0 * s;
+                let sm_px = TEXT_SM * s;
+                let xs_px = TEXT_XS * s;
+                let multi_host = self.status.is_multi_host();
+                let host_rows = if multi_host {
+                    let mut rows = 1usize;
+                    let mut px = 96.0 * s;
+                    let max_x = mw - 20.0 * s;
+                    for h in &self.status.hosts {
+                        let cw = ctx.text.measure(FontFace::MonoBold, sm_px, &h.id) + 16.0 * s;
+                        if px + cw > max_x && px > 96.0 * s {
+                            rows += 1;
+                            px = 96.0 * s;
+                        }
+                        px += cw + 6.0 * s;
+                    }
+                    rows
+                } else {
+                    0
+                };
+                let host_h = if host_rows > 0 {
+                    host_rows as f32 * 28.0 * s + 10.0 * s
+                } else {
+                    0.0
+                };
+                let mh = 212.0 * s + host_h;
                 let mx = (w - mw) * 0.5;
                 let my = (h - mh) * 0.5;
                 ctx.dl.rect_bordered(
@@ -6045,10 +7556,75 @@ impl AppState {
                     to_u32(ctx.pal.fg),
                     "New group",
                 );
+                let mut cur_y = my + 54.0 * s;
+                if multi_host {
+                    let chip_h = 24.0 * s;
+                    ctx.text.draw_line(
+                        ctx.dl,
+                        FontFace::Mono,
+                        xs_px,
+                        mx + 20.0 * s,
+                        baseline_center(cur_y, chip_h, xs_px),
+                        72.0 * s,
+                        to_u32(ctx.pal.mut_fg),
+                        "HOST",
+                    );
+                    let mut hx = mx + 96.0 * s;
+                    let mut hy = cur_y;
+                    for (hi, hinfo) in self.status.hosts.iter().enumerate() {
+                        let sel = hinfo.id.eq_ignore_ascii_case(&host_id);
+                        let face = if sel {
+                            FontFace::MonoBold
+                        } else {
+                            FontFace::Mono
+                        };
+                        let cw = ctx.text.measure(FontFace::MonoBold, sm_px, &hinfo.id) + 16.0 * s;
+                        if hx + cw > mx + mw - 20.0 * s && hx > mx + 96.0 * s {
+                            hx = mx + 96.0 * s;
+                            hy += 28.0 * s;
+                        }
+                        let target = HitTarget::ModalHost(hi);
+                        let hov = self.hovered.as_ref() == Some(&target);
+                        let rect = [hx, hy, cw, chip_h];
+                        ctx.dl.rect_bordered(
+                            rect[0],
+                            rect[1],
+                            rect[2],
+                            rect[3],
+                            R_CTRL * s,
+                            to_u32(if sel {
+                                ctx.pal.sel
+                            } else if hov {
+                                ctx.pal.hov
+                            } else {
+                                ctx.pal.bg
+                            }),
+                            bdr,
+                            to_u32(if sel { ctx.pal.acc } else { ctx.pal.bdr }),
+                        );
+                        ctx.text.draw_line(
+                            ctx.dl,
+                            face,
+                            sm_px,
+                            hx + 8.0 * s,
+                            baseline_center(hy, chip_h, sm_px),
+                            cw - 12.0 * s,
+                            to_u32(if sel || hov {
+                                ctx.pal.fg
+                            } else {
+                                ctx.pal.mut_fg
+                            }),
+                            &hinfo.id,
+                        );
+                        self.hits.push(rect, target);
+                        hx += cw + 6.0 * s;
+                    }
+                    cur_y = hy + chip_h + 14.0 * s;
+                }
                 draw_modal_input(
                     &mut self.hits,
                     ctx,
-                    [mx + 20.0 * s, my + 54.0 * s, mw - 40.0 * s],
+                    [mx + 20.0 * s, cur_y, mw - 40.0 * s],
                     ModalInput {
                         label: "NAME",
                         value: ModalFieldValue::Editable(name),
@@ -6061,7 +7637,7 @@ impl AppState {
                 draw_modal_input(
                     &mut self.hits,
                     ctx,
-                    [mx + 20.0 * s, my + 102.0 * s, mw - 40.0 * s],
+                    [mx + 20.0 * s, cur_y + 48.0 * s, mw - 40.0 * s],
                     ModalInput {
                         label: "DIR",
                         value: ModalFieldValue::Editable(directory),
@@ -6222,6 +7798,7 @@ impl AppState {
                     ("Drag / Ctrl+Shift+C", "Select terminal text / copy selection"),
                     ("Ctrl+Shift+V", "Paste clipboard into terminal"),
                     ("Shift+PgUp / PgDn", "Scroll terminal scrollback"),
+                    (":host connect|solo|all", "SSH hosts (Click toggle · Shift/Right-click solo)"),
                     (":opacity / :op", "Per-region transparency (solid|frosted|glass|zone val)"),
                     ("t / q / :qa", "Cycle theme / close window / stop daemon"),
                 ];
@@ -6409,9 +7986,13 @@ impl AppState {
             .map(|d| d.branch.as_str())
             .unwrap_or("...");
         let file_count = dv.diff.as_ref().map_or(0, |d| d.files.len());
+        let sess_disp = if is_local_host(&dv.host_id) {
+            dv.session_name.clone()
+        } else {
+            format!("{}:{}", dv.host_id, dv.session_name)
+        };
         let title = format!(
-            "Diff review · {} ({branch}) · {}",
-            dv.session_name,
+            "Diff review · {sess_disp} ({branch}) · {}",
             plural(file_count, "file", "files")
         );
 
@@ -7248,8 +8829,69 @@ impl AppState {
             "Import sessions",
         );
 
+        // Optional host selector row when multi-host is active (0px on single-machine setups).
+        let mut row2_y = my + top_h + 8.0 * s;
+        if self.status.is_multi_host() {
+            let hchip_h = 22.0 * s;
+            let mut hx = mx + 14.0 * s;
+            text.draw_line(
+                dl,
+                FontFace::Mono,
+                xs_px,
+                hx,
+                baseline_center(row2_y, hchip_h, xs_px),
+                42.0 * s,
+                to_u32(pal.mut_fg),
+                "HOST",
+            );
+            hx += 42.0 * s;
+            for (hi, hinfo) in self.status.hosts.iter().enumerate() {
+                let active = hinfo.id.eq_ignore_ascii_case(&iv.host_id);
+                let face = if active {
+                    FontFace::MonoBold
+                } else {
+                    FontFace::Mono
+                };
+                let hw = text.measure(FontFace::MonoBold, xs_px, &hinfo.id) + 14.0 * s;
+                if hx + hw > mx + mw - 14.0 * s {
+                    break;
+                }
+                let target = HitTarget::ImportHost(hi);
+                let hov = self.hovered.as_ref() == Some(&target);
+                let fill = if active {
+                    to_u32(pal.sel)
+                } else if hov {
+                    to_u32(pal.hov)
+                } else {
+                    to_u32(pal.bg)
+                };
+                dl.rect_bordered(
+                    hx,
+                    row2_y,
+                    hw,
+                    hchip_h,
+                    R_CTRL * s,
+                    fill,
+                    bdr,
+                    to_u32(if active { pal.acc } else { pal.bdr }),
+                );
+                text.draw_line(
+                    dl,
+                    face,
+                    xs_px,
+                    hx + 7.0 * s,
+                    baseline_center(row2_y, hchip_h, xs_px),
+                    hw - 10.0 * s,
+                    to_u32(if active || hov { pal.fg } else { pal.mut_fg }),
+                    &hinfo.id,
+                );
+                self.hits.push([hx, row2_y, hw, hchip_h], target);
+                hx += hw + 6.0 * s;
+            }
+            row2_y += hchip_h + 6.0 * s;
+        }
+
         // Row 2: Filter tabs (All / Claude / Agy) + Search input side-by-side.
-        let row2_y = my + top_h + 8.0 * s;
         let row2_h = 28.0 * s;
         let mut px = mx + 14.0 * s;
         for (label, f) in [
@@ -7539,7 +9181,12 @@ impl AppState {
                     &item.title,
                 );
                 let short_id: String = item.external_id.chars().take(8).collect();
-                let sub = format!("{}  ·  {}", shorten_home(&item.directory), short_id);
+                let sub = format!(
+                    "{}  ·  {}",
+                    self.status
+                        .shorten_path_for_host(&iv.host_id, &item.directory),
+                    short_id
+                );
                 text.draw_elided(
                     dl,
                     FontFace::Mono,
@@ -8113,10 +9760,12 @@ mod tests {
         let mut app = AppState::new(ThemeKind::Monolith, 1200, 800, 1.0, None);
         app.connected = true;
         app.overlay = Overlay::DiffReview(Box::new(DiffViewState {
+            host_id: LOCAL_HOST_ID.into(),
             session_id: "s1".into(),
             session_name: "demo".into(),
             loading: false,
             diff: Some(SessionDiff {
+                host_id: String::new(),
                 session_id: "s1".into(),
                 repo_root: "/tmp".into(),
                 branch: "main".into(),
@@ -8228,7 +9877,10 @@ mod tests {
         app.populate_bench_data();
 
         // Fuzzy `:go` resolves `vlvk` -> `velterm-vk` (id "s1").
-        assert_eq!(app.resolve_session_key("vlvk").as_deref(), Some("s1"));
+        assert_eq!(
+            app.resolve_session_ref("vlvk").map(|(_, id)| id).as_deref(),
+            Some("s1")
+        );
 
         // Ex history stays isolated from Jump history, and internal tokens are never saved.
         app.open_command_bar(CmdMode::Ex, "theme Paper");
@@ -8263,6 +9915,7 @@ mod tests {
     fn diff_comment_delete_shifts_editing_index_and_closes_when_deleted() {
         let mut app = AppState::new(ThemeKind::Monolith, 1200, 800, 1.0, None);
         app.overlay = Overlay::DiffReview(Box::new(DiffViewState {
+            host_id: LOCAL_HOST_ID.into(),
             session_id: "s1".into(),
             session_name: "demo".into(),
             loading: false,
@@ -8333,6 +9986,7 @@ mod tests {
     fn diff_reload_clamps_out_of_bounds_indices_and_clears_composing() {
         let mut app = AppState::new(ThemeKind::Monolith, 1200, 800, 1.0, None);
         app.overlay = Overlay::DiffReview(Box::new(DiffViewState {
+            host_id: LOCAL_HOST_ID.into(),
             session_id: "s1".into(),
             session_name: "demo".into(),
             loading: true,
@@ -8354,6 +10008,7 @@ mod tests {
         }));
 
         app.handle_response(Response::Diff(Box::new(SessionDiff {
+            host_id: String::new(),
             session_id: "s1".into(),
             repo_root: "/tmp".into(),
             branch: "main".into(),
@@ -8409,6 +10064,7 @@ mod tests {
             archived: false,
             created_at: 0,
             updated_at: 0,
+            host_id: String::new(),
         };
         app.status = DaemonStatus {
             sessions: vec![
@@ -8419,7 +10075,8 @@ mod tests {
         };
         app.rebuild_rail();
         app.active_session_id = Some("live".into());
-        app.attached_session = Some("live".into());
+        app.active_session_host = Some(LOCAL_HOST_ID.into());
+        app.attached_session = Some((LOCAL_HOST_ID.into(), "live".into()));
         app.selected_idx = 0;
         app.focus = FocusMode::Term;
         app.auto_detached_at = None;
@@ -8544,6 +10201,7 @@ mod tests {
             archived: false,
             created_at: 0,
             updated_at: 0,
+            host_id: String::new(),
         };
         app.status = DaemonStatus {
             groups: vec![
@@ -8552,12 +10210,14 @@ mod tests {
                     name: "backend".into(),
                     directory: "/tmp/be".into(),
                     collapsed: false,
+                    host_id: String::new(),
                 },
                 Group {
                     id: "g2".into(),
                     name: "frontend".into(),
                     directory: "/tmp/fe".into(),
                     collapsed: false,
+                    host_id: String::new(),
                 },
             ],
             sessions: vec![
@@ -8606,6 +10266,7 @@ mod tests {
                 session_id,
                 target_group_id,
                 before_session_id,
+                ..
             }) if session_id == "s3"
                 && target_group_id == "g1"
                 && before_session_id.as_deref() == Some("s2")
@@ -8642,6 +10303,7 @@ mod tests {
                 session_id,
                 target_group_id,
                 before_session_id,
+                ..
             }) if session_id == "s2"
                 && target_group_id.is_empty()
                 && before_session_id.as_deref() == Some("s1")
@@ -8677,6 +10339,7 @@ mod tests {
                 session_id,
                 target_group_id,
                 before_session_id,
+                ..
             }) if session_id == "s1"
                 && target_group_id == "g2"
                 && before_session_id.as_deref() == Some("s3")
@@ -8712,6 +10375,7 @@ mod tests {
                 name: "infra".into(),
                 directory: "/tmp/infra".into(),
                 collapsed: false,
+                host_id: String::new(),
             }],
             saved_prompts: vec![SavedPrompt {
                 name: "review".into(),
@@ -8772,6 +10436,7 @@ mod tests {
                 prompt,
                 saved_prompt,
                 worktree,
+                ..
             }) if name.as_deref() == Some("api")
                 && tool.as_deref() == Some("codex")
                 && directory.as_deref() == Some("/tmp/infra")
@@ -8794,6 +10459,7 @@ mod tests {
             .any(|a| matches!(a, UiAction::Rpc(Request::DiscoverExternal { .. }))));
 
         app.handle_response(Response::ExternalSessions {
+            host_id: String::new(),
             sessions: vec![
                 ExternalSession {
                     tool: "claude".into(),
@@ -8803,6 +10469,7 @@ mod tests {
                     directory: "/tmp/velterm".into(),
                     updated_at: 100,
                     already_imported: false,
+                    host_id: String::new(),
                 },
                 ExternalSession {
                     tool: "agy".into(),
@@ -8812,6 +10479,7 @@ mod tests {
                     directory: "/tmp/parser".into(),
                     updated_at: 200,
                     already_imported: false,
+                    host_id: String::new(),
                 },
                 ExternalSession {
                     tool: "claude".into(),
@@ -8821,6 +10489,7 @@ mod tests {
                     directory: "/tmp/old".into(),
                     updated_at: 50,
                     already_imported: true,
+                    host_id: String::new(),
                 },
             ],
         });
@@ -8874,6 +10543,7 @@ mod tests {
                 items,
                 group_id,
                 launch,
+                ..
             }) => Some((items, group_id, *launch)),
             _ => None,
         });
@@ -8917,7 +10587,7 @@ mod tests {
         app.build_draw_list(&mut text, &mut dl, None);
         app.close_overlay();
 
-        app.open_confirm_delete_session("s1".into(), "velterm-vk".into());
+        app.open_confirm_delete_session(None, "s1".into(), "velterm-vk".into());
         app.width = 360;
         app.build_draw_list(&mut text, &mut dl, None);
         app.close_overlay();
@@ -9056,6 +10726,7 @@ mod tests {
         app.set_window_focused(true);
         app.opacity = OpacityConfig::preset("frosted").unwrap();
         app.overlay = Overlay::DiffReview(Box::new(DiffViewState {
+            host_id: LOCAL_HOST_ID.into(),
             session_id: "s1".into(),
             session_name: "demo".into(),
             loading: false,
@@ -9084,6 +10755,259 @@ mod tests {
         assert!(
             dl.prims.iter().any(|p| p.color0 == expected_ovl_bg),
             "expected DiffReview viewport rect with overlays alpha (0.95)"
+        );
+    }
+
+    fn make_multi_host_status() -> DaemonStatus {
+        DaemonStatus {
+            groups: vec![
+                Group {
+                    id: "g-loc".into(),
+                    name: "backend".into(),
+                    directory: "/home/me/backend".into(),
+                    collapsed: false,
+                    host_id: LOCAL_HOST_ID.into(),
+                },
+                Group {
+                    id: "g-gpu".into(),
+                    name: "Backend".into(), // case-insensitive merge with g-loc
+                    directory: "/home/gpu/backend".into(),
+                    collapsed: false,
+                    host_id: "gpu".into(),
+                },
+                Group {
+                    id: "g-gpu-only".into(),
+                    name: "ml-only".into(),
+                    directory: "/home/gpu/ml".into(),
+                    collapsed: false,
+                    host_id: "gpu".into(),
+                },
+            ],
+            sessions: vec![
+                Session {
+                    id: "s-loc".into(),
+                    name: "api-local".into(),
+                    tool: "claude".into(),
+                    group_id: "g-loc".into(),
+                    directory: "/home/me/backend".into(),
+                    agent_session_id: None,
+                    worktree_branch: None,
+                    worktree_repo: None,
+                    status: SessionStatus::Working,
+                    summary: String::new(),
+                    archived: false,
+                    created_at: 10,
+                    updated_at: 20,
+                    host_id: LOCAL_HOST_ID.into(),
+                },
+                Session {
+                    id: "s-gpu".into(),
+                    name: "train-gpu".into(),
+                    tool: "claude".into(),
+                    group_id: "g-gpu".into(),
+                    directory: "/home/gpu/backend".into(),
+                    agent_session_id: None,
+                    worktree_branch: None,
+                    worktree_repo: None,
+                    status: SessionStatus::Waiting,
+                    summary: "Approve checkpoint?".into(),
+                    archived: false,
+                    created_at: 11,
+                    updated_at: 21,
+                    host_id: "gpu".into(),
+                },
+            ],
+            hosts: vec![
+                HostInfo {
+                    id: LOCAL_HOST_ID.into(),
+                    ssh: String::new(),
+                    state: HostConnectionState::Local,
+                    error: None,
+                    color: None,
+                    home_dir: "/home/me".into(),
+                    default_tool: "claude".into(),
+                    tools: Vec::new(),
+                    auto_connect: true,
+                    config_managed: false,
+                },
+                HostInfo {
+                    id: "gpu".into(),
+                    ssh: "gpu.lan".into(),
+                    state: HostConnectionState::Connected,
+                    error: None,
+                    color: Some("#7aa2f7".into()),
+                    home_dir: "/home/gpu".into(),
+                    default_tool: "claude".into(),
+                    tools: Vec::new(),
+                    auto_connect: true,
+                    config_managed: false,
+                },
+            ],
+            home_dir: "/home/me".into(),
+            default_tool: "claude".into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn multi_host_merged_groups_filter_solo_attention_and_keep_attached() {
+        let mut app = AppState::new(ThemeKind::Monolith, 1200, 800, 1.0, None);
+        app.connected = true;
+        app.status = make_multi_host_status();
+        app.rebuild_rail();
+
+        // "backend" + "Backend" merged into 1 group, plus "ml-only" = 2 merged groups.
+        assert_eq!(app.merged_groups.len(), 2);
+        assert_eq!(app.merged_groups[0].backing.len(), 2);
+        // Rail: [0]=backend hdr, [1]=s-loc, [2]=s-gpu, [3]=ml-only hdr
+        assert_eq!(app.rail_items.len(), 4);
+
+        // Attach to remote session s-gpu.
+        app.select_session_by_idx(1);
+        assert_eq!(app.active_session_id.as_deref(), Some("s-gpu"));
+        assert_eq!(app.active_session_host.as_deref(), Some("gpu"));
+
+        // Toggle gpu host chip OFF -> s-gpu disappears from rail, attention pip is true,
+        // AND active attached terminal stays open!
+        app.toggle_host_filter("gpu");
+        assert!(!app.is_host_visible("gpu"));
+        assert!(app.host_has_hidden_attention("gpu"));
+        assert_eq!(app.active_session_id.as_deref(), Some("s-gpu"));
+        assert_eq!(app.rail_items.len(), 2); // backend hdr + s-loc only
+
+        // Shift/Right-click solo "gpu" -> only gpu is visible; repeat to un-solo all.
+        app.solo_host_filter("gpu");
+        assert!(app.is_host_visible("gpu"));
+        assert!(!app.is_host_visible(LOCAL_HOST_ID));
+        app.solo_host_filter("gpu");
+        assert!(app.is_host_visible("gpu"));
+        assert!(app.is_host_visible(LOCAL_HOST_ID));
+
+        // Render multi-host rail, header, and modals cleanly without panics.
+        let mut text = TextEngine::new();
+        let mut dl = DrawList::new(16384);
+        app.build_draw_list(&mut text, &mut dl, None);
+        // Machine filter bar lives directly below HEADER_H and registers HostChip(0) at top-left.
+        assert!(matches!(
+            app.hits.hit_at(20.0, HEADER_H + 14.0),
+            Some(HitTarget::HostChip(0))
+        ));
+        app.open_new_session_modal(None);
+        app.build_draw_list(&mut text, &mut dl, None);
+        app.close_overlay();
+        app.open_new_group_modal();
+        app.build_draw_list(&mut text, &mut dl, None);
+        app.close_overlay();
+        app.open_import_modal();
+        app.build_draw_list(&mut text, &mut dl, None);
+        app.close_overlay();
+    }
+
+    #[test]
+    fn cross_host_drag_into_merged_group_emits_target_group_name_auto_create() {
+        let mut app = AppState::new(ThemeKind::Monolith, 1200, 800, 1.0, None);
+        app.connected = true;
+        app.status = make_multi_host_status();
+        app.rebuild_rail();
+        // Rail: [0]=backend hdr, [1]=s-loc (local), [2]=s-gpu (gpu), [3]=ml-only hdr (gpu only)
+        app.rail_viewport = [0.0, 70.0, 258.0, 600.0];
+        app.rail_scroll = 0.0;
+
+        let (sloc_y, sloc_h) = app.rail_item_bounds(1);
+        let sloc_click_y = app.rail_viewport[1] + sloc_y + sloc_h * 0.5;
+        let (ml_y, _) = app.rail_item_bounds(3);
+        let ml_drop_y = app.rail_viewport[1] + ml_y + 4.0;
+
+        app.hits.clear();
+        app.hits
+            .push([0.0, sloc_click_y - 10.0, 250.0, 20.0], HitTarget::SessionRow(0));
+        let _ = app.take_actions();
+
+        app.handle_event(WindowEvent::PointerButton {
+            button: BTN_LEFT,
+            pressed: true,
+            x: 80.0,
+            y: sloc_click_y,
+        });
+        app.handle_event(WindowEvent::PointerMove {
+            x: 80.0,
+            y: ml_drop_y,
+        });
+        app.handle_event(WindowEvent::PointerButton {
+            button: BTN_LEFT,
+            pressed: false,
+            x: 80.0,
+            y: ml_drop_y,
+        });
+        let actions = app.take_actions();
+        assert!(actions.iter().any(|a| matches!(
+            a,
+            UiAction::Rpc(Request::ReorderSession {
+                host_id,
+                session_id,
+                target_group_id,
+                target_group_name,
+                ..
+            }) if host_id.is_none()
+                && session_id == "s-loc"
+                && target_group_id.is_empty()
+                && target_group_name.as_deref() == Some("ml-only")
+        )));
+    }
+
+    #[test]
+    fn remote_auto_reattach_and_remote_dir_completion_flow() {
+        let mut app = AppState::new(ThemeKind::Monolith, 1200, 800, 1.0, None);
+        app.connected = true;
+        app.status = make_multi_host_status();
+        app.rebuild_rail();
+        app.select_session_by_idx(1); // gpu:s-gpu
+        let _ = app.take_actions();
+
+        // Simulate SSH drop -> host becomes Reconnecting & terminal detaches.
+        app.status.hosts[1].state = HostConnectionState::Reconnecting;
+        app.on_term_detached(Some("stream closed".into()));
+        assert_eq!(
+            app.pending_reattach,
+            Some(("gpu".to_owned(), "s-gpu".to_owned()))
+        );
+
+        // Host recovers to Connected -> Status triggers seamless AttachTerm reattach.
+        let mut recovered = make_multi_host_status();
+        recovered.revision = 2;
+        app.handle_response(Response::Status(Box::new(recovered)));
+        assert!(app.pending_reattach.is_none());
+        let actions = app.take_actions();
+        assert!(actions.iter().any(|a| matches!(
+            a,
+            UiAction::AttachTerm {
+                host_id: Some(h),
+                session_id: sid,
+            } if h == "gpu" && sid == "s-gpu"
+        )));
+
+        // Typing `:spawn @gpu claude ~/pr` dispatches Request::CompleteDir for parent `~/` to host "gpu".
+        app.open_command_bar(CmdMode::Ex, "spawn @gpu claude ~/pr");
+        let dir_actions = app.take_actions();
+        assert!(dir_actions.iter().any(|a| matches!(
+            a,
+            UiAction::Rpc(Request::CompleteDir {
+                host_id: Some(h),
+                prefix,
+                ..
+            }) if h == "gpu" && prefix == "~/"
+        )));
+
+        // Delivering DirCompletions populates cache cleanly.
+        app.handle_response(Response::DirCompletions {
+            host_id: "gpu".into(),
+            prefix: "~/".into(),
+            entries: vec!["~/projects/".into(), "~/proto/".into()],
+        });
+        assert!(
+            app.remote_dir_cache
+                .as_ref()
+                .is_some_and(|c| c.host_id == "gpu" && c.prefix == "~/" && c.entries.len() == 2)
         );
     }
 }

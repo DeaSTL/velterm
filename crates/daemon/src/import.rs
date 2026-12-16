@@ -259,6 +259,7 @@ fn discover_claude(limit: usize) -> Vec<ExternalSession> {
             directory,
             updated_at: mtime.max(hist.map(|h| h.updated_at).unwrap_or(0)),
             already_imported: false,
+            host_id: String::new(),
         });
         if results.len() >= limit {
             break;
@@ -495,6 +496,7 @@ fn discover_agy(limit: usize) -> Vec<ExternalSession> {
                 directory: dir,
                 updated_at: updated,
                 already_imported: false,
+                host_id: String::new(),
             });
         }
         return out;
@@ -521,6 +523,7 @@ fn discover_agy(limit: usize) -> Vec<ExternalSession> {
                 },
                 updated_at: h.updated_at,
                 already_imported: false,
+                host_id: String::new(),
             }
         })
         .collect();

@@ -8,11 +8,13 @@ mod ipc;
 mod mcp_wire;
 mod notify;
 mod pty;
+mod remote;
 
-use velterm_core::config::{UserConfig, config_path, load_config};
+use velterm_core::config::{HostConfig, UserConfig, config_path, derive_host_name, load_config};
 use velterm_core::model::{
-    DaemonStatus, Group, Session, SessionStatus, ToolInfo, basename, expand_path, generate_id,
-    home_dir, now_secs, short_id_prefix, sibling_binary,
+    DaemonStatus, Group, HostConnectionState, HostInfo, LOCAL_HOST_ID, Session, SessionStatus,
+    ToolInfo, basename, expand_path, generate_id, home_dir, home_dir_str, is_local_host,
+    normalize_host_id, now_secs, short_id_prefix, shorten_home, sibling_binary,
 };
 use velterm_core::protocol::{PROTOCOL_VERSION, Request, Response, socket_path};
 use velterm_core::status::{classify_pane_detailed, extract_summary, strip_ansi};
@@ -25,6 +27,7 @@ use anyhow::{Context, Result};
 use ipc::{Claim, Hub, Incoming};
 use mcp_wire::{McpWiring, prepare_mcp_wiring};
 use pty::{PtyExit, PtyManager};
+use remote::{RemoteEvent, RemoteManager, build_interactive_auth_command};
 use std::collections::{HashMap, HashSet};
 use std::process::{ExitCode, Stdio};
 use std::sync::{Arc, Condvar, Mutex as StdMutex};
@@ -224,6 +227,7 @@ struct DaemonState {
     tools: Vec<ToolInfo>,
     config: UserConfig,
     config_mtime: Option<SystemTime>,
+    dynamic_hosts: Vec<HostConfig>,
     default_tool: String,
     ui_child: Option<Child>,
     runtime: HashMap<String, RuntimeMeta>,
@@ -251,6 +255,7 @@ impl DaemonState {
             tools,
             config,
             config_mtime,
+            dynamic_hosts: persisted.hosts,
             default_tool,
             ui_child: None,
             runtime: HashMap::new(),
@@ -261,7 +266,31 @@ impl DaemonState {
         Ok(st)
     }
 
-    fn reload_config(&mut self) {
+    fn desired_hosts(&self) -> Vec<(HostConfig, bool)> {
+        let mut out: Vec<(HostConfig, bool)> = Vec::new();
+        for h in &self.config.hosts {
+            if !is_local_host(&h.name)
+                && !out
+                    .iter()
+                    .any(|(x, _)| x.name.eq_ignore_ascii_case(&h.name))
+            {
+                out.push((h.clone(), true));
+            }
+        }
+        for h in &self.dynamic_hosts {
+            if !is_local_host(&h.name)
+                && !out
+                    .iter()
+                    .any(|(x, _)| x.name.eq_ignore_ascii_case(&h.name))
+            {
+                out.push((h.clone(), false));
+            }
+        }
+        out
+    }
+
+    fn reload_config(&mut self) -> bool {
+        let prev_hosts = self.config.hosts.clone();
         self.config_mtime = config_file_mtime();
         self.config = load_config();
         if let Some(t) = self
@@ -273,13 +302,15 @@ impl DaemonState {
         {
             self.default_tool = t.to_owned();
         }
+        prev_hosts != self.config.hosts
     }
 
-    fn refresh_config_if_modified(&mut self) {
+    fn refresh_config_if_modified(&mut self) -> bool {
         let cur = config_file_mtime();
         if cur != self.config_mtime {
-            self.reload_config();
+            return self.reload_config();
         }
+        false
     }
 
     fn resolve_saved_prompt(&mut self, name: &str) -> std::result::Result<String, String> {
@@ -321,6 +352,7 @@ impl DaemonState {
             groups: self.groups.clone(),
             sessions: self.sessions.clone(),
             default_tool: Some(self.default_tool.clone()),
+            hosts: self.dynamic_hosts.clone(),
         }
     }
 
@@ -359,25 +391,48 @@ impl DaemonState {
         }
     }
 
-    fn snapshot(&self) -> DaemonStatus {
+    fn snapshot(&self, remote: &RemoteManager) -> DaemonStatus {
+        let mut hosts = Vec::new();
+        hosts.push(HostInfo {
+            id: LOCAL_HOST_ID.to_owned(),
+            ssh: String::new(),
+            state: HostConnectionState::Local,
+            error: None,
+            home_dir: home_dir_str().to_owned(),
+            tools: self.tools.clone(),
+            default_tool: self.default_tool.clone(),
+            color: None,
+            auto_connect: true,
+            config_managed: true,
+        });
+        hosts.extend(remote.host_infos());
+
+        let (remote_groups, remote_sessions) = remote.merged_remote_groups_and_sessions();
+        let mut groups = self.groups.clone();
+        groups.extend(remote_groups);
+        let mut sessions = self.sessions.clone();
+        sessions.extend(remote_sessions);
+
         DaemonStatus {
-            groups: self.groups.clone(),
-            sessions: self.sessions.clone(),
+            groups,
+            sessions,
             tools: self.tools.clone(),
             saved_prompts: self.config.prompts.clone(),
             default_tool: self.default_tool.clone(),
             window_open: self.ui_child.is_some(),
             revision: self.revision,
             protocol_version: PROTOCOL_VERSION,
+            home_dir: home_dir_str().to_owned(),
+            hosts,
         }
     }
 
-    fn publish(&mut self, hub: &Hub, persist_disk: bool) {
+    fn publish(&mut self, hub: &Hub, remote: &RemoteManager, persist_disk: bool) {
         self.revision = self.revision.wrapping_add(1);
         if persist_disk {
             self.persist();
         }
-        hub.publish_status(self.snapshot());
+        hub.publish_status(self.snapshot(remote));
     }
 
     fn find_session_idx(&self, key: &str) -> Option<usize> {
@@ -481,8 +536,11 @@ impl DaemonState {
         &mut self,
         pty: &PtyManager,
         dirty: &mut HashSet<String>,
+        remote: &RemoteManager,
     ) -> (bool, bool) {
-        self.refresh_config_if_modified();
+        if self.refresh_config_if_modified() {
+            remote.sync_hosts(self.desired_hosts());
+        }
         let mut changed_any = false;
         let mut status_changed = false;
         let now_epoch = now_secs();
@@ -627,7 +685,11 @@ enum InternalEvent {
 }
 
 async fn event_loop(hub: Arc<Hub>, mut state: DaemonState) {
-    hub.publish_status(state.snapshot());
+    let (remote_ev_tx, mut remote_ev_rx) = mpsc::unbounded_channel::<RemoteEvent>();
+    let remote = RemoteManager::new(remote_ev_tx);
+    remote.sync_hosts(state.desired_hosts());
+
+    hub.publish_status(state.snapshot(&remote));
 
     let (exited_tx, mut exited_rx) = mpsc::unbounded_channel::<PtyExit>();
     let pty = PtyManager::new(exited_tx);
@@ -635,7 +697,7 @@ async fn event_loop(hub: Arc<Hub>, mut state: DaemonState) {
     let (internal_tx, mut internal_rx) = mpsc::unbounded_channel::<InternalEvent>();
 
     let (tx, mut rx) = mpsc::channel::<Incoming>(128);
-    hub.spawn_socket(tx, Arc::clone(&pty));
+    hub.spawn_socket(tx, Arc::clone(&pty), Some(Arc::clone(&remote)));
 
     let mut dirty_sessions: HashSet<String> = HashSet::new();
     let mut classify_at: Option<tokio::time::Instant> = None;
@@ -657,6 +719,7 @@ async fn event_loop(hub: Arc<Hub>, mut state: DaemonState) {
         tokio::select! {
             _ = wait_signal(&mut sigterm) => {
                 sync_all_live_agy_ids(&mut state, &pty);
+                remote.shutdown_all().await;
                 pty.kill_all_and_wait().await;
                 state.mark_all_dead();
                 state.hide_ui().await;
@@ -664,6 +727,7 @@ async fn event_loop(hub: Arc<Hub>, mut state: DaemonState) {
             }
             _ = wait_signal(&mut sigint) => {
                 sync_all_live_agy_ids(&mut state, &pty);
+                remote.shutdown_all().await;
                 pty.kill_all_and_wait().await;
                 state.mark_all_dead();
                 state.hide_ui().await;
@@ -671,8 +735,24 @@ async fn event_loop(hub: Arc<Hub>, mut state: DaemonState) {
             }
             _ = wait_ui_exit(&mut state.ui_child) => {
                 state.ui_child = None;
-                state.publish(&hub, false);
+                state.publish(&hub, &remote, false);
                 trim_allocator();
+            }
+            Some(rev) = remote_ev_rx.recv() => {
+                match rev {
+                    RemoteEvent::StateChanged => {
+                        state.publish(&hub, &remote, false);
+                    }
+                    RemoteEvent::FocusSession { host_id, session_id } => {
+                        hub.broadcast(Response::FocusSession { host_id, session_id });
+                    }
+                    RemoteEvent::SessionAlert { host_id, session_name, status, summary } => {
+                        if state.config.notifications {
+                            let label = format!("[{host_id}] {session_name}");
+                            notify::notify_status(&label, status, &summary);
+                        }
+                    }
+                }
             }
             _ = pty.wait_activity() => {
                 if pty.take_dirty_into(&mut dirty_sessions) {
@@ -686,7 +766,7 @@ async fn event_loop(hub: Arc<Hub>, mut state: DaemonState) {
             Some(exit) = exited_rx.recv() => {
                 dirty_sessions.remove(&exit.session_id);
                 if state.on_pty_exited(&exit.session_id, &exit.final_plain, &pty) {
-                    state.publish(&hub, true);
+                    state.publish(&hub, &remote, true);
                 }
                 if pty.is_empty() {
                     trim_allocator();
@@ -705,7 +785,7 @@ async fn event_loop(hub: Arc<Hub>, mut state: DaemonState) {
                                         Some(Duration::from_millis(1800)),
                                         false,
                                     );
-                                    state.publish(&hub, true);
+                                    state.publish(&hub, &remote, true);
                                 }
                                 reply.send(Response::ok("prompt sent"));
                             }
@@ -718,6 +798,7 @@ async fn event_loop(hub: Arc<Hub>, mut state: DaemonState) {
                                 finish_create_session(
                                     &mut state,
                                     &hub,
+                                    &remote,
                                     &pty,
                                     *pending,
                                     Some(wt),
@@ -728,13 +809,14 @@ async fn event_loop(hub: Arc<Hub>, mut state: DaemonState) {
                         }
                     }
                     InternalEvent::RestartReady { session_id, reply } => {
-                        finish_restart_session(&mut state, &hub, &pty, &session_id, reply);
+                        finish_restart_session(&mut state, &hub, &remote, &pty, &session_id, reply);
                     }
                 }
             }
             Some((req, reply)) = rx.recv() => {
-                if handle_request(&mut state, &hub, &pty, &internal_tx, req, reply).await {
+                if handle_request(&mut state, &hub, &remote, &pty, &internal_tx, req, reply).await {
                     sync_all_live_agy_ids(&mut state, &pty);
+                    remote.shutdown_all().await;
                     pty.kill_all_and_wait().await;
                     state.mark_all_dead();
                     break;
@@ -743,9 +825,10 @@ async fn event_loop(hub: Arc<Hub>, mut state: DaemonState) {
             _ = sleep_until_or_pending(classify_at) => {
                 classify_at = None;
                 let _ = pty.take_dirty_into(&mut dirty_sessions);
-                let (changed, status_changed) = state.classify_sessions(&pty, &mut dirty_sessions);
+                let (changed, status_changed) =
+                    state.classify_sessions(&pty, &mut dirty_sessions, &remote);
                 if changed {
-                    state.publish(&hub, status_changed);
+                    state.publish(&hub, &remote, status_changed);
                 }
                 if !state.has_active_sessions() && pty.is_empty() {
                     trim_allocator();
@@ -807,6 +890,7 @@ fn spawn_session_pty(
 fn finish_create_session(
     state: &mut DaemonState,
     hub: &Hub,
+    remote: &RemoteManager,
     pty: &Arc<PtyManager>,
     mut pending: PendingSessionCreate,
     worktree: Option<git::WorktreeInfo>,
@@ -872,6 +956,7 @@ fn finish_create_session(
                 archived: false,
                 created_at: now,
                 updated_at: now,
+                host_id: String::new(),
             };
             state.reset_runtime(
                 &pending.id,
@@ -883,7 +968,7 @@ fn finish_create_session(
                 !has_prompt,
             );
             state.sessions.push(sess.clone());
-            state.publish(hub, true);
+            state.publish(hub, remote, true);
             reply.send(Response::Session(Box::new(sess)));
         }
         Err(e) => {
@@ -962,6 +1047,7 @@ fn choose_revive_command(
 fn finish_restart_session(
     state: &mut DaemonState,
     hub: &Hub,
+    remote: &RemoteManager,
     pty: &Arc<PtyManager>,
     session_id: &str,
     reply: ipc::Reply,
@@ -978,7 +1064,9 @@ fn finish_restart_session(
         )));
         return;
     }
-    state.refresh_config_if_modified();
+    if state.refresh_config_if_modified() {
+        remote.sync_hosts(state.desired_hosts());
+    }
     let wiring = state.mcp_wiring(&sess.tool);
     let plan = build_launch_plan_with_flags(&sess.tool, None, &wiring.extra_flags);
     let sock = socket_path().to_string_lossy().into_owned();
@@ -998,50 +1086,583 @@ fn finish_restart_session(
             state.sessions[idx].updated_at = now_secs();
             state.reset_runtime(&sess.id, None, true);
             let updated = state.sessions[idx].clone();
-            state.publish(hub, true);
+            state.publish(hub, remote, true);
             reply.send(Response::Session(Box::new(updated)));
         }
         Err(e) => {
             state.sessions[idx].status = SessionStatus::Dead;
             state.reset_runtime(&sess.id, None, false);
-            state.publish(hub, true);
+            state.publish(hub, remote, true);
             reply.send(Response::error(format!("{e:#}")));
         }
     }
+}
+
+enum RouteDecision {
+    Local(Request),
+    Remote { host_id: String, req: Request },
+    Error(String),
+}
+
+fn split_inline_host<'a>(remote: &RemoteManager, key: &'a str) -> (Option<&'a str>, &'a str) {
+    let trimmed = key.trim();
+    let cand = trimmed.strip_prefix('@').unwrap_or(trimmed);
+    if let Some((prefix, rest)) = cand.split_once('/')
+        && !prefix.is_empty()
+        && !rest.is_empty()
+        && (is_local_host(prefix) || remote.has_host(prefix))
+    {
+        return (Some(prefix), rest);
+    }
+    (None, trimmed)
+}
+
+fn route_request(state: &DaemonState, remote: &RemoteManager, req: Request) -> RouteDecision {
+    // 1. Explicit `host_id` on request takes highest precedence.
+    if let Some(h) = req.explicit_host_id().filter(|h| !h.trim().is_empty()) {
+        if !is_local_host(h) {
+            return RouteDecision::Remote {
+                host_id: normalize_host_id(h),
+                req,
+            };
+        }
+        return RouteDecision::Local(req);
+    }
+
+    // 2. For session-targeted requests without explicit host_id, check inline `host/session`
+    //    or fall back to remote session ownership if not found locally.
+    let session_target: Option<&str> = match &req {
+        Request::SendPrompt { session_id, .. }
+        | Request::SendKeys { session_id, .. }
+        | Request::ReadPane { session_id, .. }
+        | Request::KillSession { session_id, .. }
+        | Request::ReviveSession { session_id, .. }
+        | Request::RestartSession { session_id, .. }
+        | Request::RenameSession { session_id, .. }
+        | Request::MoveSession { session_id, .. }
+        | Request::ReorderSession { session_id, .. }
+        | Request::GetDiff { session_id, .. }
+        | Request::ArchiveSession { session_id, .. }
+        | Request::AcknowledgeSession { session_id, .. }
+        | Request::DeleteSession { session_id, .. } => Some(session_id.as_str()),
+        _ => None,
+    };
+    if let Some(raw_key) = session_target {
+        let (inline_host, stripped) = split_inline_host(remote, raw_key);
+        if let Some(h) = inline_host {
+            let h_owned = h.to_owned();
+            let stripped_owned = stripped.to_owned();
+            let rewritten = rewrite_session_id(req, stripped_owned);
+            if is_local_host(&h_owned) {
+                return RouteDecision::Local(rewritten);
+            }
+            return RouteDecision::Remote {
+                host_id: normalize_host_id(&h_owned),
+                req: rewritten,
+            };
+        }
+        let local_found = state.find_session_idx(raw_key).is_some();
+        match remote.find_remote_session_host(raw_key) {
+            Ok(Some((remote_host, canonical_id))) => {
+                if local_found {
+                    return RouteDecision::Error(format!(
+                        "ambiguous session `{raw_key}` exists on hosts [local, {remote_host}]; qualify as <host>/{raw_key}"
+                    ));
+                }
+                return RouteDecision::Remote {
+                    host_id: remote_host,
+                    req: rewrite_session_id(req, canonical_id),
+                };
+            }
+            Ok(None) => return RouteDecision::Local(req),
+            Err(msg) => return RouteDecision::Error(msg),
+        }
+    }
+
+    // 3. For group-targeted requests without explicit host_id, check remote group ownership
+    //    if not found locally.
+    let group_target: Option<&str> = match &req {
+        Request::RenameGroup { group_id, .. }
+        | Request::ToggleGroup { group_id, .. }
+        | Request::DeleteGroup { group_id, .. } => Some(group_id.as_str()),
+        _ => None,
+    };
+    if let Some(raw_gid) = group_target {
+        let local_found = state.find_group_idx(raw_gid).is_some();
+        match remote.find_remote_group_host(raw_gid) {
+            Ok(Some((remote_host, canonical_gid))) => {
+                if local_found {
+                    return RouteDecision::Error(format!(
+                        "ambiguous group `{raw_gid}` exists on hosts [local, {remote_host}]; specify --host"
+                    ));
+                }
+                return RouteDecision::Remote {
+                    host_id: remote_host,
+                    req: rewrite_group_id(req, canonical_gid),
+                };
+            }
+            Ok(None) => return RouteDecision::Local(req),
+            Err(msg) => return RouteDecision::Error(msg),
+        }
+    }
+
+    RouteDecision::Local(req)
+}
+
+fn rewrite_session_id(mut req: Request, new_id: String) -> Request {
+    match &mut req {
+        Request::SendPrompt { session_id, .. }
+        | Request::SendKeys { session_id, .. }
+        | Request::ReadPane { session_id, .. }
+        | Request::KillSession { session_id, .. }
+        | Request::ReviveSession { session_id, .. }
+        | Request::RestartSession { session_id, .. }
+        | Request::RenameSession { session_id, .. }
+        | Request::MoveSession { session_id, .. }
+        | Request::ReorderSession { session_id, .. }
+        | Request::GetDiff { session_id, .. }
+        | Request::ArchiveSession { session_id, .. }
+        | Request::AcknowledgeSession { session_id, .. }
+        | Request::DeleteSession { session_id, .. } => {
+            *session_id = new_id;
+        }
+        _ => {}
+    }
+    req
+}
+
+fn rewrite_group_id(mut req: Request, new_id: String) -> Request {
+    match &mut req {
+        Request::RenameGroup { group_id, .. }
+        | Request::ToggleGroup { group_id, .. }
+        | Request::DeleteGroup { group_id, .. } => {
+            *group_id = new_id;
+        }
+        _ => {}
+    }
+    req
+}
+
+fn complete_local_dirs(prefix: &str, base_dir: Option<&str>) -> Vec<String> {
+    let trimmed = prefix.trim();
+    let keep_tilde = trimmed == "~" || trimmed.starts_with("~/");
+    let base = base_dir
+        .filter(|s| !s.trim().is_empty())
+        .map(expand_path)
+        .unwrap_or_else(home_dir);
+
+    let (search_dir, name_prefix, display_prefix) = if trimmed.is_empty() {
+        (base, String::new(), String::new())
+    } else if trimmed == "~" {
+        (home_dir(), String::new(), "~/".to_owned())
+    } else {
+        let expanded = if keep_tilde || trimmed.starts_with('/') {
+            expand_path(trimmed)
+        } else {
+            base.join(trimmed)
+        };
+        if trimmed.ends_with('/') {
+            (expanded, String::new(), trimmed.to_owned())
+        } else {
+            let parent = expanded
+                .parent()
+                .map(std::path::Path::to_path_buf)
+                .unwrap_or_else(|| base.clone());
+            let stem = expanded
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let disp = match trimmed.rfind('/') {
+                Some(idx) => trimmed[..=idx].to_owned(),
+                None => String::new(),
+            };
+            (parent, stem, disp)
+        }
+    };
+
+    let show_hidden = name_prefix.starts_with('.');
+    let name_low = name_prefix.to_ascii_lowercase();
+    let Ok(rd) = std::fs::read_dir(&search_dir) else {
+        return Vec::new();
+    };
+    let mut out: Vec<String> = Vec::new();
+    for entry in rd.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        let is_dir = ft.is_dir() || (ft.is_symlink() && entry.path().is_dir());
+        if !is_dir {
+            continue;
+        }
+        let fname = entry.file_name().to_string_lossy().into_owned();
+        if !show_hidden && fname.starts_with('.') {
+            continue;
+        }
+        if !name_low.is_empty() && !fname.to_ascii_lowercase().starts_with(&name_low) {
+            continue;
+        }
+        let formatted = if display_prefix.is_empty() {
+            if keep_tilde {
+                format!("~/{fname}/")
+            } else {
+                let full = search_dir.join(&fname);
+                format!("{}/", shorten_home(&full.to_string_lossy()))
+            }
+        } else {
+            format!("{display_prefix}{fname}/")
+        };
+        out.push(formatted);
+    }
+    out.sort();
+    out.truncate(30);
+    out
 }
 
 /// Returns `true` if `veltermd` should shut down.
 async fn handle_request(
     state: &mut DaemonState,
     hub: &Hub,
+    remote: &Arc<RemoteManager>,
+    pty: &Arc<PtyManager>,
+    internal_tx: &mpsc::UnboundedSender<InternalEvent>,
+    req: Request,
+    reply: ipc::Reply,
+) -> bool {
+    // Handle host management requests locally before session/group routing.
+    match req {
+        Request::HostAdd {
+            name,
+            ssh,
+            auto_connect,
+            remote_bin,
+            color,
+            ssh_args,
+        } => {
+            let clean_ssh = ssh.trim();
+            let clean_name = if name.trim().is_empty() {
+                derive_host_name(clean_ssh)
+            } else {
+                name.trim().to_owned()
+            };
+            if clean_name.is_empty() || is_local_host(&clean_name) {
+                reply.send(Response::error("invalid host name"));
+                return false;
+            }
+            if clean_ssh.is_empty() {
+                reply.send(Response::error("ssh destination cannot be empty"));
+                return false;
+            }
+            if state
+                .config
+                .hosts
+                .iter()
+                .any(|h| h.name.eq_ignore_ascii_case(&clean_name))
+            {
+                reply.send(Response::error(format!(
+                    "host '{clean_name}' is managed by config.toml"
+                )));
+                return false;
+            }
+            let cfg = HostConfig {
+                name: clean_name.clone(),
+                ssh: clean_ssh.to_owned(),
+                auto_connect,
+                remote_bin: remote_bin.filter(|s| !s.trim().is_empty()),
+                color: color.filter(|s| !s.trim().is_empty()),
+                ssh_args,
+            };
+            if let Some(existing) = state
+                .dynamic_hosts
+                .iter_mut()
+                .find(|h| h.name.eq_ignore_ascii_case(&clean_name))
+            {
+                *existing = cfg;
+            } else {
+                state.dynamic_hosts.push(cfg);
+            }
+            remote.sync_hosts(state.desired_hosts());
+            state.publish(hub, remote, true);
+            reply.send(Response::ok(format!("added host {clean_name}")));
+            false
+        }
+        Request::HostRemove { host_id } => {
+            let norm = normalize_host_id(&host_id);
+            if is_local_host(&norm) {
+                reply.send(Response::error("cannot remove local host"));
+                return false;
+            }
+            if state
+                .config
+                .hosts
+                .iter()
+                .any(|h| h.name.eq_ignore_ascii_case(&norm))
+            {
+                reply.send(Response::error(format!(
+                    "host '{norm}' is defined in config.toml — remove it there"
+                )));
+                return false;
+            }
+            let prev_len = state.dynamic_hosts.len();
+            state
+                .dynamic_hosts
+                .retain(|h| !h.name.eq_ignore_ascii_case(&norm));
+            if state.dynamic_hosts.len() == prev_len {
+                reply.send(Response::error(format!("host not found: {host_id}")));
+                return false;
+            }
+            remote.sync_hosts(state.desired_hosts());
+            state.publish(hub, remote, true);
+            reply.send(Response::ok(format!("removed host {norm}")));
+            false
+        }
+        Request::HostConnect { host_id } => {
+            let trimmed = host_id.trim();
+            if trimmed.is_empty() || is_local_host(trimmed) {
+                reply.send(Response::ok("local host is always connected"));
+                return false;
+            }
+            if !remote.has_host(trimmed) {
+                // Zero-friction connect: treat unknown target as an ad-hoc SSH host alias.
+                let name = derive_host_name(trimmed);
+                if name.is_empty() || is_local_host(&name) {
+                    reply.send(Response::error(format!("invalid host target: {trimmed}")));
+                    return false;
+                }
+                state.dynamic_hosts.push(HostConfig {
+                    name: name.clone(),
+                    ssh: trimmed.to_owned(),
+                    auto_connect: true,
+                    remote_bin: None,
+                    color: None,
+                    ssh_args: Vec::new(),
+                });
+                remote.sync_hosts(state.desired_hosts());
+                state.publish(hub, remote, true);
+                reply.send(Response::ok(format!("connecting to {name}")));
+                return false;
+            }
+            match remote.connect_host(trimmed) {
+                Ok(()) => reply.send(Response::ok(format!("connecting to {trimmed}"))),
+                Err(e) => reply.send(Response::error(format!("{e:#}"))),
+            }
+            false
+        }
+        Request::HostDisconnect { host_id } => {
+            match remote.disconnect_host(&host_id) {
+                Ok(()) => reply.send(Response::ok(format!("disconnected {host_id}"))),
+                Err(e) => reply.send(Response::error(format!("{e:#}"))),
+            }
+            false
+        }
+        Request::HostQuit { host_id } => {
+            if is_local_host(&host_id) {
+                reply.send(Response::error("use :qa or `velterm quit` to stop local veltermd"));
+                return false;
+            }
+            let remote_c = Arc::clone(remote);
+            tokio::spawn(async move {
+                let resp = remote_c
+                    .forward_rpc(&host_id, Request::Quit, Some(Duration::from_secs(5)))
+                    .await;
+                let _ = remote_c.disconnect_host(&host_id);
+                reply.send(resp);
+            });
+            false
+        }
+        Request::HostAuthSession { host_id } => {
+            let Some((cfg, ctl_path)) = remote.host_config_and_ctl(&host_id) else {
+                reply.send(Response::error(format!("host not found: {host_id}")));
+                return false;
+            };
+            let auth_cmd = build_interactive_auth_command(&cfg, &ctl_path);
+            let id = state.unique_id();
+            let dir = home_dir_str().to_owned();
+            let sock = socket_path().to_string_lossy().into_owned();
+            match spawn_session_pty(pty, &id, &dir, &auth_cmd, &[], &sock) {
+                Ok(()) => {
+                    let now = now_secs();
+                    let sess = Session {
+                        id: id.clone(),
+                        name: format!("auth-{}", cfg.name),
+                        tool: "shell".to_owned(),
+                        group_id: String::new(),
+                        directory: dir,
+                        agent_session_id: None,
+                        worktree_branch: None,
+                        worktree_repo: None,
+                        status: SessionStatus::Waiting,
+                        summary: format!("Authenticate SSH to {}", cfg.ssh),
+                        archived: false,
+                        created_at: now,
+                        updated_at: now,
+                        host_id: String::new(),
+                    };
+                    state.reset_runtime(&id, None, false);
+                    state.sessions.push(sess.clone());
+                    state.publish(hub, remote, false);
+                    reply.send(Response::Session(Box::new(sess)));
+
+                    // Watch for the auth session to finish / warm the ControlMaster, then auto-connect!
+                    let remote_c = Arc::clone(remote);
+                    let pty_c = Arc::clone(pty);
+                    let host_name = cfg.name;
+                    let sid_watch = id;
+                    tokio::spawn(async move {
+                        let deadline = tokio::time::Instant::now() + Duration::from_secs(180);
+                        while tokio::time::Instant::now() < deadline {
+                            if ctl_path.exists() {
+                                tokio::time::sleep(Duration::from_millis(250)).await;
+                                remote_c.notify_auth_warmed(&host_name);
+                                return;
+                            }
+                            if !pty_c.is_live(&sid_watch) {
+                                if ctl_path.exists() {
+                                    remote_c.notify_auth_warmed(&host_name);
+                                }
+                                return;
+                            }
+                            tokio::time::sleep(Duration::from_millis(200)).await;
+                        }
+                    });
+                }
+                Err(e) => reply.send(Response::error(format!("failed to start auth terminal: {e:#}"))),
+            }
+            false
+        }
+        other => {
+            // Route to remote daemon if targeted there.
+            let local_req = match route_request(state, remote, other) {
+                RouteDecision::Local(r) => r,
+                RouteDecision::Error(msg) => {
+                    reply.send(Response::error(msg));
+                    return false;
+                }
+                RouteDecision::Remote { host_id, req } => {
+                    let remote_c = Arc::clone(remote);
+                    tokio::spawn(async move {
+                        let resp = match req {
+                            Request::ReorderSession {
+                                session_id,
+                                mut target_group_id,
+                                target_group_name,
+                                before_session_id,
+                                ..
+                            } => {
+                                // Merged-group drag: auto-create matching group on remote host if needed.
+                                if let Some(gname) = target_group_name
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    && target_group_id.is_empty()
+                                {
+                                    if let Some(existing_gid) =
+                                        remote_c.find_remote_group_id_by_name(&host_id, gname)
+                                    {
+                                        target_group_id = existing_gid;
+                                    } else {
+                                        match remote_c
+                                            .forward_rpc(
+                                                &host_id,
+                                                Request::CreateGroup {
+                                                    host_id: None,
+                                                    name: gname.to_owned(),
+                                                    directory: String::new(),
+                                                },
+                                                None,
+                                            )
+                                            .await
+                                        {
+                                            Response::Group(g) => target_group_id = g.id,
+                                            err => {
+                                                reply.send(err);
+                                                return;
+                                            }
+                                        }
+                                    }
+                                }
+                                remote_c
+                                    .forward_rpc(
+                                        &host_id,
+                                        Request::ReorderSession {
+                                            host_id: None,
+                                            session_id,
+                                            target_group_id,
+                                            target_group_name: None,
+                                            before_session_id,
+                                        },
+                                        None,
+                                    )
+                                    .await
+                            }
+                            normal => remote_c.forward_rpc(&host_id, normal, None).await,
+                        };
+                        reply.send(resp);
+                    });
+                    return false;
+                }
+            };
+            handle_local_request(state, hub, remote, pty, internal_tx, local_req, reply).await
+        }
+    }
+}
+
+async fn handle_local_request(
+    state: &mut DaemonState,
+    hub: &Hub,
+    remote: &Arc<RemoteManager>,
     pty: &Arc<PtyManager>,
     internal_tx: &mpsc::UnboundedSender<InternalEvent>,
     req: Request,
     reply: ipc::Reply,
 ) -> bool {
     match req {
-        Request::Show { session_id } => {
-            state.reload_config();
+        Request::Show {
+            host_id,
+            session_id,
+        } => {
+            if state.reload_config() {
+                remote.sync_hosts(state.desired_hosts());
+            }
             let was_open = state.ui_child.is_some();
             if let Err(e) = state.spawn_ui(session_id.as_deref()) {
                 reply.send(Response::error(format!("failed to launch veltermui: {e}")));
                 return false;
             }
-            state.publish(hub, false);
+            state.publish(hub, remote, false);
             if was_open && let Some(sid) = session_id {
-                hub.broadcast(Response::FocusSession { session_id: sid });
+                hub.broadcast(Response::FocusSession {
+                    host_id: host_id.unwrap_or_default(),
+                    session_id: sid,
+                });
             }
             reply.send(Response::ok("window shown"));
         }
         Request::Hide => {
             state.hide_ui().await;
-            state.publish(hub, false);
+            state.publish(hub, remote, false);
             reply.send(Response::ok("window hidden"));
         }
         Request::Quit => {
             state.hide_ui().await;
             reply.send_and_ack(Response::ok("veltermd shutting down")).await;
             return true;
+        }
+        Request::CompleteDir {
+            prefix, base_dir, ..
+        } => {
+            tokio::spawn(async move {
+                let prefix_c = prefix.clone();
+                let entries = tokio::task::spawn_blocking(move || {
+                    complete_local_dirs(&prefix_c, base_dir.as_deref())
+                })
+                .await
+                .unwrap_or_default();
+                reply.send(Response::DirCompletions {
+                    host_id: LOCAL_HOST_ID.to_owned(),
+                    prefix,
+                    entries,
+                });
+            });
         }
         Request::CreateSession {
             name,
@@ -1051,8 +1672,11 @@ async fn handle_request(
             prompt,
             saved_prompt,
             worktree,
+            ..
         } => {
-            state.reload_config();
+            if state.reload_config() {
+                remote.sync_hosts(state.desired_hosts());
+            }
             let group_id = match resolve_group_id_strict(&state.groups, group_id.as_deref()) {
                 Ok(g) => g,
                 Err(msg) => {
@@ -1145,10 +1769,12 @@ async fn handle_request(
                     });
                 });
             } else {
-                finish_create_session(state, hub, pty, pending, None, reply);
+                finish_create_session(state, hub, remote, pty, pending, None, reply);
             }
         }
-        Request::SendPrompt { session_id, prompt } => {
+        Request::SendPrompt {
+            session_id, prompt, ..
+        } => {
             if prompt.trim().is_empty() {
                 reply.send(Response::error("prompt cannot be empty"));
                 return false;
@@ -1173,7 +1799,9 @@ async fn handle_request(
                 });
             });
         }
-        Request::SendKeys { session_id, keys } => {
+        Request::SendKeys {
+            session_id, keys, ..
+        } => {
             let Some(idx) = state.find_session_idx(&session_id) else {
                 reply.send(Response::error(format!("session not found: {session_id}")));
                 return false;
@@ -1195,6 +1823,7 @@ async fn handle_request(
             session_id,
             lines,
             ansi,
+            ..
         } => {
             let Some(idx) = state.find_session_idx(&session_id) else {
                 reply.send(Response::error(format!("session not found: {session_id}")));
@@ -1204,6 +1833,7 @@ async fn handle_request(
             let status = state.sessions[idx].status;
             if !status.is_alive() {
                 reply.send(Response::Pane {
+                    host_id: String::new(),
                     session_id: sess_id,
                     status,
                     content: String::new(),
@@ -1212,6 +1842,7 @@ async fn handle_request(
             }
             match pty.capture_pane(&sess_id, lines, ansi) {
                 Ok(content) => reply.send(Response::Pane {
+                    host_id: String::new(),
                     session_id: sess_id,
                     status,
                     content,
@@ -1219,7 +1850,7 @@ async fn handle_request(
                 Err(e) => reply.send(Response::error(format!("{e:#}"))),
             }
         }
-        Request::GetDiff { session_id } => {
+        Request::GetDiff { session_id, .. } => {
             let Some(idx) = state.find_session_idx(&session_id) else {
                 reply.send(Response::error(format!("session not found: {session_id}")));
                 return false;
@@ -1237,7 +1868,7 @@ async fn handle_request(
                 }
             });
         }
-        Request::KillSession { session_id } => {
+        Request::KillSession { session_id, .. } => {
             let Some(idx) = state.find_session_idx(&session_id) else {
                 reply.send(Response::error(format!("session not found: {session_id}")));
                 return false;
@@ -1248,10 +1879,10 @@ async fn handle_request(
             state.sessions[idx].status = SessionStatus::Dead;
             state.sessions[idx].updated_at = now_secs();
             state.reset_runtime(&sid, None, false);
-            state.publish(hub, true);
+            state.publish(hub, remote, true);
             reply.send(Response::ok("session killed"));
         }
-        Request::ReviveSession { session_id } => {
+        Request::ReviveSession { session_id, .. } => {
             let Some(idx) = state.find_session_idx(&session_id) else {
                 reply.send(Response::error(format!("session not found: {session_id}")));
                 return false;
@@ -1281,7 +1912,9 @@ async fn handle_request(
                 )));
                 return false;
             }
-            state.refresh_config_if_modified();
+            if state.refresh_config_if_modified() {
+                remote.sync_hosts(state.desired_hosts());
+            }
             let wiring = state.mcp_wiring(&sess.tool);
             let revive_cmd = choose_revive_command(
                 &sess.tool,
@@ -1304,13 +1937,13 @@ async fn handle_request(
                     state.sessions[idx].updated_at = now_secs();
                     state.reset_runtime(&sess.id, None, true);
                     let updated = state.sessions[idx].clone();
-                    state.publish(hub, true);
+                    state.publish(hub, remote, true);
                     reply.send(Response::Session(Box::new(updated)));
                 }
                 Err(e) => reply.send(Response::error(format!("{e:#}"))),
             }
         }
-        Request::RestartSession { session_id } => {
+        Request::RestartSession { session_id, .. } => {
             let Some(idx) = state.find_session_idx(&session_id) else {
                 reply.send(Response::error(format!("session not found: {session_id}")));
                 return false;
@@ -1335,10 +1968,12 @@ async fn handle_request(
                     });
                 });
             } else {
-                finish_restart_session(state, hub, pty, &sess.id, reply);
+                finish_restart_session(state, hub, remote, pty, &sess.id, reply);
             }
         }
-        Request::RenameSession { session_id, name } => {
+        Request::RenameSession {
+            session_id, name, ..
+        } => {
             let clean = name.trim();
             if clean.is_empty() {
                 reply.send(Response::error("name cannot be empty"));
@@ -1350,12 +1985,13 @@ async fn handle_request(
             };
             state.sessions[idx].name = clean.to_owned();
             let updated = state.sessions[idx].clone();
-            state.publish(hub, true);
+            state.publish(hub, remote, true);
             reply.send(Response::Session(Box::new(updated)));
         }
         Request::MoveSession {
             session_id,
             group_id,
+            ..
         } => {
             let Some(idx) = state.find_session_idx(&session_id) else {
                 reply.send(Response::error(format!("session not found: {session_id}")));
@@ -1370,26 +2006,53 @@ async fn handle_request(
             };
             state.sessions[idx].group_id = resolved;
             let updated = state.sessions[idx].clone();
-            state.publish(hub, true);
+            state.publish(hub, remote, true);
             reply.send(Response::Session(Box::new(updated)));
         }
         Request::ReorderSession {
             session_id,
             target_group_id,
+            target_group_name,
             before_session_id,
+            ..
         } => {
             let Some(src_idx) = state.find_session_idx(&session_id) else {
                 reply.send(Response::error(format!("session not found: {session_id}")));
                 return false;
             };
-            let resolved_group =
+            let resolved_group = if let Some(gname) = target_group_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                && target_group_id.trim().is_empty()
+            {
+                if let Some(existing) = state
+                    .groups
+                    .iter()
+                    .find(|g| g.name.eq_ignore_ascii_case(gname))
+                {
+                    existing.id.clone()
+                } else {
+                    let new_g = Group {
+                        id: state.unique_id(),
+                        name: gname.to_owned(),
+                        directory: String::new(),
+                        collapsed: false,
+                        host_id: String::new(),
+                    };
+                    let gid = new_g.id.clone();
+                    state.groups.push(new_g);
+                    gid
+                }
+            } else {
                 match resolve_group_id_strict(&state.groups, Some(&target_group_id)) {
                     Ok(g) => g,
                     Err(msg) => {
                         reply.send(Response::error(msg));
                         return false;
                     }
-                };
+                }
+            };
             // Self-target reorder (`before_session_id` == self): update group in place without
             // removing and appending to the end of the session list.
             let is_self_target = before_session_id.as_deref().is_some_and(|bid| {
@@ -1408,12 +2071,13 @@ async fn handle_request(
                 state.sessions.insert(insert_at, item.clone());
                 item
             };
-            state.publish(hub, true);
+            state.publish(hub, remote, true);
             reply.send(Response::Session(Box::new(moved)));
         }
         Request::ArchiveSession {
             session_id,
             archived,
+            ..
         } => {
             let Some(idx) = state.find_session_idx(&session_id) else {
                 reply.send(Response::error(format!("session not found: {session_id}")));
@@ -1421,28 +2085,28 @@ async fn handle_request(
             };
             state.sessions[idx].archived = archived;
             let updated = state.sessions[idx].clone();
-            state.publish(hub, true);
+            state.publish(hub, remote, true);
             reply.send(Response::Session(Box::new(updated)));
         }
-        Request::AcknowledgeSession { session_id } => {
+        Request::AcknowledgeSession { session_id, .. } => {
             let Some(idx) = state.find_session_idx(&session_id) else {
                 reply.send(Response::ok("noop"));
                 return false;
             };
             if state.sessions[idx].status == SessionStatus::Finished {
                 state.sessions[idx].status = SessionStatus::Idle;
-                state.publish(hub, true);
+                state.publish(hub, remote, true);
             }
             reply.send(Response::ok("acknowledged"));
         }
-        Request::DeleteSession { session_id } => {
+        Request::DeleteSession { session_id, .. } => {
             let Some(idx) = state.find_session_idx(&session_id) else {
                 reply.send(Response::error(format!("session not found: {session_id}")));
                 return false;
             };
             let removed = state.sessions.remove(idx);
             state.runtime.remove(&removed.id);
-            state.publish(hub, true);
+            state.publish(hub, remote, true);
             let pty_c = Arc::clone(pty);
             tokio::spawn(async move {
                 pty_c.kill_and_wait(&removed.id).await;
@@ -1458,7 +2122,9 @@ async fn handle_request(
                 reply.send(Response::ok(format!("deleted {}", removed.name)));
             });
         }
-        Request::CreateGroup { name, directory } => {
+        Request::CreateGroup {
+            name, directory, ..
+        } => {
             let clean = name.trim();
             if clean.is_empty() {
                 reply.send(Response::error("group name cannot be empty"));
@@ -1478,12 +2144,13 @@ async fn handle_request(
                 name: clean.to_owned(),
                 directory: dir,
                 collapsed: false,
+                host_id: String::new(),
             };
             state.groups.push(group.clone());
-            state.publish(hub, true);
+            state.publish(hub, remote, true);
             reply.send(Response::Group(Box::new(group)));
         }
-        Request::RenameGroup { group_id, name } => {
+        Request::RenameGroup { group_id, name, .. } => {
             let clean = name.trim();
             if clean.is_empty() {
                 reply.send(Response::error("group name cannot be empty"));
@@ -1495,20 +2162,20 @@ async fn handle_request(
             };
             state.groups[idx].name = clean.to_owned();
             let updated = state.groups[idx].clone();
-            state.publish(hub, true);
+            state.publish(hub, remote, true);
             reply.send(Response::Group(Box::new(updated)));
         }
-        Request::ToggleGroup { group_id } => {
+        Request::ToggleGroup { group_id, .. } => {
             let Some(idx) = state.find_group_idx(&group_id) else {
                 reply.send(Response::error(format!("group not found: {group_id}")));
                 return false;
             };
             state.groups[idx].collapsed = !state.groups[idx].collapsed;
             let updated = state.groups[idx].clone();
-            state.publish(hub, true);
+            state.publish(hub, remote, true);
             reply.send(Response::Group(Box::new(updated)));
         }
-        Request::DeleteGroup { group_id } => {
+        Request::DeleteGroup { group_id, .. } => {
             let Some(idx) = state.find_group_idx(&group_id) else {
                 reply.send(Response::error(format!("group not found: {group_id}")));
                 return false;
@@ -1519,13 +2186,14 @@ async fn handle_request(
                     s.group_id.clear();
                 }
             }
-            state.publish(hub, true);
+            state.publish(hub, remote, true);
             reply.send(Response::ok(format!("deleted group {}", removed.name)));
         }
         Request::DiscoverExternal {
             tool,
             limit,
             exclude_imported,
+            ..
         } => {
             let existing = state.sessions.clone();
             tokio::spawn(async move {
@@ -1534,7 +2202,10 @@ async fn handle_request(
                 })
                 .await;
                 match res {
-                    Ok(sessions) => reply.send(Response::ExternalSessions { sessions }),
+                    Ok(sessions) => reply.send(Response::ExternalSessions {
+                        host_id: String::new(),
+                        sessions,
+                    }),
                     Err(e) => reply.send(Response::error(format!("discover failed: {e}"))),
                 }
             });
@@ -1543,6 +2214,7 @@ async fn handle_request(
             items,
             group_id,
             launch,
+            ..
         } => {
             let explicit_group = match resolve_group_id_strict(&state.groups, group_id.as_deref()) {
                 Ok(g) => g,
@@ -1551,7 +2223,9 @@ async fn handle_request(
                     return false;
                 }
             };
-            state.refresh_config_if_modified();
+            if state.refresh_config_if_modified() {
+                remote.sync_hosts(state.desired_hosts());
+            }
             let sock = socket_path().to_string_lossy().into_owned();
             let home_fallback = home_dir().to_string_lossy().into_owned();
             let mut created: Vec<Session> = Vec::new();
@@ -1651,15 +2325,17 @@ async fn handle_request(
                     archived: false,
                     created_at: ts,
                     updated_at: if launched { now_secs() } else { ts },
+                    host_id: String::new(),
                 };
                 state.sessions.push(sess.clone());
                 created.push(sess);
             }
 
             if !created.is_empty() {
-                state.publish(hub, true);
+                state.publish(hub, remote, true);
             }
             reply.send(Response::Imported {
+                host_id: String::new(),
                 sessions: created,
                 skipped,
             });
@@ -1667,7 +2343,13 @@ async fn handle_request(
         Request::Attach { .. }
         | Request::Status
         | Request::Watch
-        | Request::WaitSession { .. } => {
+        | Request::WaitSession { .. }
+        | Request::HostAdd { .. }
+        | Request::HostRemove { .. }
+        | Request::HostConnect { .. }
+        | Request::HostDisconnect { .. }
+        | Request::HostQuit { .. }
+        | Request::HostAuthSession { .. } => {
             reply.send(Response::error("handled on transport"));
         }
     }
@@ -1901,6 +2583,7 @@ mod tests {
             name: "Backend".into(),
             directory: String::new(),
             collapsed: false,
+            host_id: String::new(),
         }];
         assert_eq!(resolve_group_id_strict(&groups, None).unwrap(), "");
         assert_eq!(resolve_group_id_strict(&groups, Some("  ")).unwrap(), "");
@@ -1945,6 +2628,7 @@ mod tests {
             archived: false,
             created_at: 0,
             updated_at: 0,
+            host_id: String::new(),
         };
         let sessions = vec![
             mk("s1", "agy", Some("uuid-a"), SessionStatus::Idle),

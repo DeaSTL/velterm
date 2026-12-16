@@ -93,6 +93,104 @@ impl SessionStatus {
     }
 }
 
+pub const LOCAL_HOST_ID: &str = "local";
+
+pub fn is_local_host(host_id: &str) -> bool {
+    let t = host_id.trim();
+    t.is_empty() || t.eq_ignore_ascii_case(LOCAL_HOST_ID)
+}
+
+pub fn normalize_host_id(host_id: &str) -> String {
+    let t = host_id.trim();
+    if t.is_empty() || t.eq_ignore_ascii_case(LOCAL_HOST_ID) {
+        LOCAL_HOST_ID.to_owned()
+    } else {
+        t.to_owned()
+    }
+}
+
+/// Lifecycle state of a local or remote `veltermd` host in a federated workspace.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostConnectionState {
+    #[default]
+    Local,
+    Connecting,
+    Connected,
+    Reconnecting,
+    AuthRequired,
+    Offline,
+    VersionMismatch,
+}
+
+impl HostConnectionState {
+    pub const fn is_online(self) -> bool {
+        matches!(self, Self::Local | Self::Connected)
+    }
+
+    pub const fn is_connecting(self) -> bool {
+        matches!(self, Self::Connecting | Self::Reconnecting)
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Connecting => "connecting",
+            Self::Connected => "connected",
+            Self::Reconnecting => "reconnecting",
+            Self::AuthRequired => "auth_required",
+            Self::Offline => "offline",
+            Self::VersionMismatch => "version_mismatch",
+        }
+    }
+
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::Local => "LOCAL",
+            Self::Connecting => "CONN",
+            Self::Connected => "ONLINE",
+            Self::Reconnecting => "RETRY",
+            Self::AuthRequired => "AUTH",
+            Self::Offline => "OFFLINE",
+            Self::VersionMismatch => "VER!",
+        }
+    }
+}
+
+fn default_host_info_auto_connect() -> bool {
+    true
+}
+
+/// Metadata and live connection status for a host participating in the workspace.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostInfo {
+    pub id: String,
+    #[serde(default)]
+    pub ssh: String,
+    #[serde(default)]
+    pub state: HostConnectionState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub home_dir: String,
+    #[serde(default)]
+    pub tools: Vec<ToolInfo>,
+    #[serde(default)]
+    pub default_tool: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    #[serde(default = "default_host_info_auto_connect")]
+    pub auto_connect: bool,
+    #[serde(default)]
+    pub config_managed: bool,
+}
+
+impl HostInfo {
+    pub fn is_local(&self) -> bool {
+        self.state == HostConnectionState::Local || is_local_host(&self.id)
+    }
+}
+
 /// Project/workspace folder grouping sessions in the rail.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Group {
@@ -102,6 +200,19 @@ pub struct Group {
     pub directory: String,
     #[serde(default)]
     pub collapsed: bool,
+    /// Owning host ID (`""` or `"local"` = local daemon).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub host_id: String,
+}
+
+impl Group {
+    pub fn effective_host(&self) -> &str {
+        if self.host_id.is_empty() {
+            LOCAL_HOST_ID
+        } else {
+            &self.host_id
+        }
+    }
 }
 
 /// A managed agent or shell session backed by an in-daemon PTY inside `veltermd`.
@@ -140,6 +251,23 @@ pub struct Session {
     /// Unix epoch seconds of the most recent status or output activity.
     #[serde(default)]
     pub updated_at: u64,
+    /// Owning host ID (`""` or `"local"` = local daemon).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub host_id: String,
+}
+
+impl Session {
+    pub fn effective_host(&self) -> &str {
+        if self.host_id.is_empty() {
+            LOCAL_HOST_ID
+        } else {
+            &self.host_id
+        }
+    }
+
+    pub fn is_local(&self) -> bool {
+        is_local_host(&self.host_id)
+    }
 }
 
 /// Summary of an available agent CLI reported to the UI/CLI.
@@ -187,6 +315,8 @@ pub struct SessionDiff {
     pub files: Vec<DiffFile>,
     #[serde(default)]
     pub truncated: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub host_id: String,
 }
 
 /// An external CLI session discovered from local tool history (`claude`, `agy`).
@@ -201,6 +331,8 @@ pub struct ExternalSession {
     pub updated_at: u64,
     #[serde(default)]
     pub already_imported: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub host_id: String,
 }
 
 /// Payload for importing an external session into `velterm`.
@@ -227,15 +359,146 @@ pub struct DaemonStatus {
     pub revision: u64,
     #[serde(default)]
     pub protocol_version: u32,
+    #[serde(default)]
+    pub home_dir: String,
+    #[serde(default)]
+    pub hosts: Vec<HostInfo>,
 }
 
 impl DaemonStatus {
-    pub fn find_session(&self, key: &str) -> Option<&Session> {
+    pub fn is_multi_host(&self) -> bool {
+        self.hosts.len() > 1
+    }
+
+    pub fn find_host(&self, host_id: &str) -> Option<&HostInfo> {
+        let norm = normalize_host_id(host_id);
+        self.hosts
+            .iter()
+            .find(|h| normalize_host_id(&h.id).eq_ignore_ascii_case(&norm))
+    }
+
+    pub fn host_is_online(&self, host_id: &str) -> bool {
+        if is_local_host(host_id) {
+            return true;
+        }
+        self.find_host(host_id)
+            .is_some_and(|h| h.state.is_online())
+    }
+
+    pub fn host_home_dir(&self, host_id: &str) -> &str {
+        if let Some(h) = self.find_host(host_id)
+            && !h.home_dir.is_empty()
+        {
+            return &h.home_dir;
+        }
+        if is_local_host(host_id) {
+            if !self.home_dir.is_empty() {
+                return &self.home_dir;
+            }
+            return home_dir_str();
+        }
+        ""
+    }
+
+    pub fn shorten_path_for_host(&self, host_id: &str, path: &str) -> String {
+        let home = self.host_home_dir(host_id);
+        if home.is_empty() {
+            path.to_owned()
+        } else {
+            shorten_home_for(path, home)
+        }
+    }
+
+    /// Splits a `host/target` (or `@host/target`) reference only if `host` matches a known host.
+    pub fn split_host_prefix<'a>(&self, raw: &'a str) -> (Option<&'a str>, &'a str) {
+        let trimmed = raw.trim();
+        let candidate = trimmed.strip_prefix('@').unwrap_or(trimmed);
+        if let Some((prefix, rest)) = candidate.split_once('/')
+            && !prefix.is_empty()
+            && !rest.is_empty()
+            && (is_local_host(prefix) || self.find_host(prefix).is_some())
+        {
+            return (Some(prefix), rest);
+        }
+        (None, trimmed)
+    }
+
+    pub fn find_session_on(&self, host_id: Option<&str>, key: &str) -> Option<&Session> {
         let key = key.trim();
+        let (inline_host, target) = self.split_host_prefix(key);
+        let eff_host = host_id
+            .filter(|h| !h.trim().is_empty())
+            .or(inline_host)
+            .map(normalize_host_id);
+
+        if let Some(h) = eff_host {
+            return self
+                .sessions
+                .iter()
+                .find(|s| s.effective_host().eq_ignore_ascii_case(&h) && s.id == target)
+                .or_else(|| {
+                    self.sessions
+                        .iter()
+                        .find(|s| s.effective_host().eq_ignore_ascii_case(&h) && s.name == target)
+                });
+        }
+
+        // Prefer exact ID match (local first if duplicate), then exact name match (local first).
         self.sessions
             .iter()
-            .find(|s| s.id == key)
-            .or_else(|| self.sessions.iter().find(|s| s.name == key))
+            .find(|s| s.is_local() && s.id == target)
+            .or_else(|| self.sessions.iter().find(|s| s.id == target))
+            .or_else(|| {
+                self.sessions
+                    .iter()
+                    .find(|s| s.is_local() && s.name == target)
+            })
+            .or_else(|| self.sessions.iter().find(|s| s.name == target))
+    }
+
+    pub fn resolve_session_target(
+        &self,
+        host_hint: Option<&str>,
+        key: &str,
+    ) -> Result<&Session, String> {
+        let key = key.trim();
+        let (inline_host, target) = self.split_host_prefix(key);
+        let eff_host = host_hint
+            .filter(|h| !h.trim().is_empty())
+            .or(inline_host);
+        if let Some(h) = eff_host {
+            return self
+                .find_session_on(Some(h), target)
+                .ok_or_else(|| format!("session not found on {h}: {target}"));
+        }
+        let id_matches: Vec<&Session> = self.sessions.iter().filter(|s| s.id == target).collect();
+        if id_matches.len() == 1 {
+            return Ok(id_matches[0]);
+        }
+        if id_matches.len() > 1 {
+            let hosts: Vec<&str> = id_matches.iter().map(|s| s.effective_host()).collect();
+            return Err(format!(
+                "ambiguous session id `{target}` exists on hosts [{}]; qualify as <host>/{target}",
+                hosts.join(", ")
+            ));
+        }
+        let name_matches: Vec<&Session> =
+            self.sessions.iter().filter(|s| s.name == target).collect();
+        if name_matches.len() == 1 {
+            return Ok(name_matches[0]);
+        }
+        if name_matches.len() > 1 {
+            let hosts: Vec<&str> = name_matches.iter().map(|s| s.effective_host()).collect();
+            return Err(format!(
+                "ambiguous session `{target}` exists on hosts [{}]; qualify as <host>/{target}",
+                hosts.join(", ")
+            ));
+        }
+        Err(format!("session not found: {key}"))
+    }
+
+    pub fn find_session(&self, key: &str) -> Option<&Session> {
+        self.find_session_on(None, key)
     }
 
     pub fn counts(&self) -> StatusCounts {
@@ -302,8 +565,10 @@ pub fn expand_path(raw: &str) -> PathBuf {
     PathBuf::from(trimmed)
 }
 
-pub fn shorten_home(path: &str) -> String {
-    let home = home_dir_str();
+pub fn shorten_home_for(path: &str, home: &str) -> String {
+    if home.is_empty() || home == "/" {
+        return path.to_owned();
+    }
     if path == home {
         return "~".to_owned();
     }
@@ -313,6 +578,10 @@ pub fn shorten_home(path: &str) -> String {
         return format!("~{rest}");
     }
     path.to_owned()
+}
+
+pub fn shorten_home(path: &str) -> String {
+    shorten_home_for(path, home_dir_str())
 }
 
 pub fn basename(path: &str) -> String {
@@ -413,4 +682,79 @@ pub fn generate_uuid_v4() -> String {
         bytes[14],
         bytes[15],
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_session(id: &str, name: &str, host_id: &str) -> Session {
+        Session {
+            id: id.into(),
+            name: name.into(),
+            tool: "claude".into(),
+            group_id: String::new(),
+            directory: "/home/u/repo".into(),
+            agent_session_id: None,
+            worktree_branch: None,
+            worktree_repo: None,
+            status: SessionStatus::Idle,
+            summary: String::new(),
+            archived: false,
+            created_at: 0,
+            updated_at: 0,
+            host_id: host_id.into(),
+        }
+    }
+
+    #[test]
+    fn resolve_session_target_handles_host_prefix_and_ambiguity() {
+        let st = DaemonStatus {
+            hosts: vec![
+                HostInfo {
+                    id: "local".into(),
+                    state: HostConnectionState::Local,
+                    home_dir: "/home/deastl".into(),
+                    ..HostInfo::default()
+                },
+                HostInfo {
+                    id: "linux-box".into(),
+                    ssh: "ubuntu@linux-box".into(),
+                    state: HostConnectionState::Connected,
+                    home_dir: "/home/ubuntu".into(),
+                    ..HostInfo::default()
+                },
+            ],
+            sessions: vec![
+                mk_session("aaaa1111", "api", ""),
+                mk_session("bbbb2222", "api", "linux-box"),
+                mk_session("cccc3333", "train", "linux-box"),
+            ],
+            ..DaemonStatus::default()
+        };
+
+        // Unique name resolves without host prefix.
+        assert_eq!(st.resolve_session_target(None, "train").unwrap().id, "cccc3333");
+        // Ambiguous bare name returns an actionable error.
+        let err = st.resolve_session_target(None, "api").unwrap_err();
+        assert!(err.contains("ambiguous"), "{err}");
+        // Qualified host/name and explicit host_hint disambiguate cleanly.
+        assert_eq!(
+            st.resolve_session_target(None, "linux-box/api").unwrap().id,
+            "bbbb2222"
+        );
+        assert_eq!(
+            st.resolve_session_target(Some("local"), "api").unwrap().id,
+            "aaaa1111"
+        );
+        // Host-aware home shortening uses remote $HOME.
+        assert_eq!(
+            st.shorten_path_for_host("linux-box", "/home/ubuntu/work"),
+            "~/work"
+        );
+        assert_eq!(
+            st.shorten_path_for_host("linux-box", "/home/deastl/work"),
+            "/home/deastl/work"
+        );
+    }
 }

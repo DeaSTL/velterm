@@ -444,6 +444,7 @@ pub fn collect_session_diff(session_id: &str, dir: &str) -> Result<SessionDiff> 
         branch,
         files,
         truncated,
+        host_id: String::new(),
     })
 }
 

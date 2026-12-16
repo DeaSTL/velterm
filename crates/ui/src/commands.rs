@@ -6,8 +6,10 @@ use vellum::cmdbar::{Suggestion, complete_directories, fuzzy_match, split_shell_
 use vellum::opacity::{OpacityAction, complete_opacity_args, parse_opacity_args};
 use vellum::prim::rgba;
 use vellum::theme::{Palette, ThemeKind, complete_theme_args, is_monochrome_palette, to_u32};
+use velterm_core::config::discover_ssh_config_hosts;
 use velterm_core::model::{
-    DaemonStatus, SessionStatus, expand_path, format_age, home_dir, now_secs, shorten_home,
+    DaemonStatus, SessionStatus, expand_path, format_age, home_dir, is_local_host,
+    normalize_host_id, now_secs, shorten_home,
 };
 use velterm_core::tools::find_tool;
 
@@ -70,8 +72,15 @@ const EX_COMMANDS: &[ExSpec] = &[
     ExSpec {
         name: "spawn",
         aliases: &["sp", "new"],
-        arg_hint: "<tool> [dir] [--wt] [--saved <tpl>] [name]",
+        arg_hint: "[@host] <tool> [dir] [--wt] [--saved <tpl>] [name]",
         desc: "Spawn new agent session",
+        takes_args: true,
+    },
+    ExSpec {
+        name: "host",
+        aliases: &["ssh", "machine"],
+        arg_hint: "<connect|disconnect|add|rm|auth|solo|all|quit> [host]",
+        desc: "Manage & filter remote SSH hosts",
         takes_args: true,
     },
     ExSpec {
@@ -223,7 +232,100 @@ fn canonical_verb(raw: &str) -> Option<&'static ExSpec> {
     })
 }
 
+/// Cached remote directory entries returned by `Request::CompleteDir`.
+#[derive(Debug, Clone, Default)]
+pub struct RemoteDirCache {
+    pub host_id: String,
+    pub prefix: String,
+    pub entries: Vec<String>,
+}
+
+/// Detects whether the current command-bar input is completing a directory on a remote host,
+/// returning `(host_id, dir_prefix)` so the UI can dispatch `Request::CompleteDir`.
+pub fn detect_remote_dir_query(
+    mode: CmdMode,
+    input: &str,
+    default_host: &str,
+) -> Option<(String, String)> {
+    if mode != CmdMode::Ex {
+        return None;
+    }
+    let trimmed_start = input.trim_start();
+    let sp = trimmed_start.find(' ')?;
+    let raw_verb = &trimmed_start[..sp];
+    let rest = &trimmed_start[sp + 1..];
+    let spec = canonical_verb(raw_verb)?;
+    match spec.name {
+        "spawn" => {
+            let (_prefix, cur_token, prior_tokens) = split_active_arg(rest);
+            let (target_host, effective_prior) = extract_spawn_host(&prior_tokens, default_host);
+            if is_local_host(&target_host) || effective_prior.is_empty() {
+                return None;
+            }
+            if matches!(
+                prior_tokens.last().map(String::as_str),
+                Some("--saved" | "--host" | "-H")
+            ) {
+                return None;
+            }
+            if cur_token.starts_with('-') {
+                return None;
+            }
+            let after_dir_flag = matches!(
+                prior_tokens.last().map(String::as_str),
+                Some("--dir" | "-d")
+            );
+            let typing_path = after_dir_flag || is_explicit_path_syntax(cur_token);
+            let already_has_dir = effective_prior
+                .iter()
+                .skip(1)
+                .any(|t| !t.starts_with('-') && is_explicit_path_syntax(t));
+            if typing_path || !already_has_dir {
+                Some((target_host, cur_token.to_owned()))
+            } else {
+                None
+            }
+        }
+        "group" => {
+            let (_prefix, cur_token, prior_tokens) = split_active_arg(rest);
+            let (target_host, effective_prior) = extract_spawn_host(&prior_tokens, default_host);
+            if is_local_host(&target_host) || effective_prior.is_empty() {
+                return None;
+            }
+            if matches!(prior_tokens.last().map(String::as_str), Some("--host" | "-H")) {
+                return None;
+            }
+            Some((target_host, cur_token.to_owned()))
+        }
+        _ => None,
+    }
+}
+
+fn extract_spawn_host(prior_tokens: &[String], default_host: &str) -> (String, Vec<String>) {
+    let mut host = normalize_host_id(default_host);
+    let mut cleaned = Vec::with_capacity(prior_tokens.len());
+    let mut i = 0;
+    while i < prior_tokens.len() {
+        let tok = &prior_tokens[i];
+        if let Some(h) = tok.strip_prefix('@').filter(|s| !s.is_empty()) {
+            host = normalize_host_id(h);
+        } else if matches!(tok.as_str(), "--host" | "-H") {
+            if let Some(next) = prior_tokens.get(i + 1) {
+                host = normalize_host_id(next);
+                i += 1;
+            }
+        } else if let Some(h) = tok.strip_prefix("--host=").filter(|s| !s.is_empty()) {
+            host = normalize_host_id(h);
+        } else {
+            cleaned.push(tok.clone());
+        }
+        i += 1;
+    }
+    (host, cleaned)
+}
+
 /// Computes live fuzzy suggestions for the command bar based on mode, current input, and daemon state.
+#[cfg(test)]
 pub fn build_suggestions(
     mode: CmdMode,
     input: &str,
@@ -231,15 +333,49 @@ pub fn build_suggestions(
     base_dir: &Path,
     pal: &Palette,
 ) -> Vec<Suggestion> {
+    build_suggestions_with_context(
+        mode,
+        input,
+        status,
+        base_dir,
+        velterm_core::model::LOCAL_HOST_ID,
+        None,
+        pal,
+    )
+}
+
+/// Multi-host-aware command-bar suggestion builder supporting remote host tool catalogs
+/// and cached remote directory completions.
+pub fn build_suggestions_with_context(
+    mode: CmdMode,
+    input: &str,
+    status: &DaemonStatus,
+    base_dir: &Path,
+    default_host: &str,
+    remote_dirs: Option<&RemoteDirCache>,
+    pal: &Palette,
+) -> Vec<Suggestion> {
     match mode {
         CmdMode::Jump => build_jump_suggestions(input, status, pal),
         CmdMode::Prompt => build_prompt_suggestions(input, status),
-        CmdMode::Ex => build_ex_suggestions(input, status, base_dir, pal),
+        CmdMode::Ex => {
+            build_ex_suggestions(input, status, base_dir, default_host, remote_dirs, pal)
+        }
     }
 }
 
 fn build_jump_suggestions(input: &str, status: &DaemonStatus, pal: &Palette) -> Vec<Suggestion> {
-    let q = input.trim();
+    let raw_q = input.trim();
+    // Support `@host query` prefix filtering in `/` fuzzy jump!
+    let (host_filter, q) = if let Some(rest) = raw_q.strip_prefix('@') {
+        match rest.split_once(' ') {
+            Some((h, tail)) if !h.is_empty() => (Some(h.to_ascii_lowercase()), tail.trim()),
+            _ => (Some(rest.to_ascii_lowercase()), ""),
+        }
+    } else {
+        (None, raw_q)
+    };
+    let multi = status.is_multi_host();
     let now = now_secs();
     let mut out = Vec::new();
 
@@ -247,16 +383,20 @@ fn build_jump_suggestions(input: &str, status: &DaemonStatus, pal: &Palette) -> 
         if s.archived {
             continue;
         }
-        let haystack_hit = fuzzy_match(q, &s.name).or_else(|| {
-            let dir = shorten_home(&s.directory);
-            fuzzy_match(q, &dir).map(|(sc, _)| (sc - 15, Vec::new()))
-        }).or_else(|| {
-            fuzzy_match(q, &s.tool).map(|(sc, _)| (sc - 20, Vec::new()))
-        });
+        let shost = s.effective_host();
+        if let Some(hf) = host_filter.as_deref()
+            && !shost.to_ascii_lowercase().contains(hf)
+        {
+            continue;
+        }
+        let short_dir = status.shorten_path_for_host(shost, &s.directory);
+        let haystack_hit = fuzzy_match(q, &s.name)
+            .or_else(|| fuzzy_match(q, &short_dir).map(|(sc, _)| (sc - 15, Vec::new())))
+            .or_else(|| fuzzy_match(q, &s.tool).map(|(sc, _)| (sc - 20, Vec::new())))
+            .or_else(|| fuzzy_match(q, shost).map(|(sc, _)| (sc - 12, Vec::new())));
         let Some((mut score, indices)) = haystack_hit else {
             continue;
         };
-        // Prioritize waiting/finished/working sessions when query is empty
         if q.is_empty() {
             score += match s.status {
                 SessionStatus::Waiting => 40,
@@ -267,17 +407,28 @@ fn build_jump_suggestions(input: &str, status: &DaemonStatus, pal: &Palette) -> 
                 SessionStatus::Dead => 0,
             };
         }
-        let mut sug = Suggestion::new(
-            &s.name,
-            &s.name,
+        let detail = if multi {
+            format!(
+                "@{} · {} · {} · {}",
+                shost,
+                s.status.short_label(),
+                short_dir,
+                format_age(s.updated_at, now)
+            )
+        } else {
             format!(
                 "{} · {} · {}",
                 s.status.short_label(),
-                shorten_home(&s.directory),
+                short_dir,
                 format_age(s.updated_at, now)
-            ),
-        );
-        sug.submit_text = Some(format!("__session:{}", s.id));
+            )
+        };
+        let mut sug = Suggestion::new(&s.name, &s.name, detail);
+        sug.submit_text = Some(if s.is_local() {
+            format!("__session:{}", s.id)
+        } else {
+            format!("__session:{}/{}", shost, s.id)
+        });
         sug.badge = Some(tool_badge(&s.tool).to_owned());
         sug.badge_color = Some(status_color(s.status, pal));
         sug.match_indices = indices;
@@ -285,7 +436,18 @@ fn build_jump_suggestions(input: &str, status: &DaemonStatus, pal: &Palette) -> 
         out.push(sug);
     }
 
+    let mut seen_groups = std::collections::HashSet::new();
     for g in &status.groups {
+        let ghost = g.effective_host();
+        if let Some(hf) = host_filter.as_deref()
+            && !ghost.to_ascii_lowercase().contains(hf)
+        {
+            continue;
+        }
+        let key = g.name.trim().to_ascii_lowercase();
+        if !seen_groups.insert(key) {
+            continue;
+        }
         let Some((score, indices)) = fuzzy_match(q, &g.name) else {
             continue;
         };
@@ -295,7 +457,10 @@ fn build_jump_suggestions(input: &str, status: &DaemonStatus, pal: &Palette) -> 
             if g.directory.is_empty() {
                 "group".to_owned()
             } else {
-                format!("group · {}", shorten_home(&g.directory))
+                format!(
+                    "group · {}",
+                    status.shorten_path_for_host(ghost, &g.directory)
+                )
             },
         );
         sug.submit_text = Some(format!("__group:{}", g.id));
@@ -332,6 +497,8 @@ fn build_ex_suggestions(
     input: &str,
     status: &DaemonStatus,
     base_dir: &Path,
+    default_host: &str,
+    remote_dirs: Option<&RemoteDirCache>,
     pal: &Palette,
 ) -> Vec<Suggestion> {
     let trimmed_start = input.trim_start();
@@ -340,7 +507,16 @@ fn build_ex_suggestions(
         let raw_verb = &trimmed_start[..sp];
         let rest = &trimmed_start[sp + 1..];
         if let Some(spec) = canonical_verb(raw_verb) {
-            return build_arg_suggestions(spec, raw_verb, rest, status, base_dir, pal);
+            return build_arg_suggestions(
+                spec,
+                raw_verb,
+                rest,
+                status,
+                base_dir,
+                default_host,
+                remote_dirs,
+                pal,
+            );
         }
         return Vec::new();
     }
@@ -379,16 +555,109 @@ fn build_ex_suggestions(
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_arg_suggestions(
     spec: &ExSpec,
     typed_verb: &str,
     rest: &str,
     status: &DaemonStatus,
     base_dir: &Path,
+    default_host: &str,
+    remote_dirs: Option<&RemoteDirCache>,
     pal: &Palette,
 ) -> Vec<Suggestion> {
     let mut out = Vec::new();
     match spec.name {
+        "host" => {
+            let (prefix, cur_token, prior_tokens) = split_active_arg(rest);
+            if prior_tokens.is_empty() {
+                for (sub, desc, needs_arg) in [
+                    ("connect", "Connect to a configured or ~/.ssh/config host", true),
+                    ("disconnect", "Disconnect remote SSH tunnel (keeps remote alive)", true),
+                    ("add", "Add a remote SSH host: :host add <name> [ssh]", true),
+                    ("rm", "Remove a dynamic remote host", true),
+                    ("auth", "Open interactive SSH auth terminal for host", true),
+                    ("solo", "Solo one host in the rail filter", true),
+                    ("all", "Show all hosts in the rail filter", false),
+                    ("quit", "Stop a remote veltermd daemon", true),
+                ] {
+                    let Some((score, indices)) = fuzzy_match(cur_token, sub) else {
+                        continue;
+                    };
+                    let insert = if needs_arg {
+                        format!("{typed_verb} {sub} ")
+                    } else {
+                        format!("{typed_verb} {sub}")
+                    };
+                    let mut sug = Suggestion::new(sub, insert.clone(), desc);
+                    if !needs_arg {
+                        sug.submit_text = Some(insert);
+                    }
+                    sug.match_indices = indices;
+                    sug.score = score;
+                    out.push(sug);
+                }
+            } else if prior_tokens.len() == 1 {
+                let sub = prior_tokens[0].to_ascii_lowercase();
+                let mut seen = std::collections::HashSet::new();
+                for h in &status.hosts {
+                    if matches!(sub.as_str(), "disconnect" | "rm" | "auth" | "quit") && h.is_local()
+                    {
+                        continue;
+                    }
+                    let Some((score, indices)) = fuzzy_match(cur_token, &h.id) else {
+                        continue;
+                    };
+                    seen.insert(h.id.to_ascii_lowercase());
+                    let cmd = join_cmd(typed_verb, prefix, &h.id);
+                    let mut sug = Suggestion::new(
+                        &h.id,
+                        if sub == "add" {
+                            format!("{cmd} ")
+                        } else {
+                            cmd.clone()
+                        },
+                        if h.ssh.is_empty() {
+                            h.state.short_label().to_owned()
+                        } else {
+                            format!("{} · {}", h.state.short_label(), h.ssh)
+                        },
+                    );
+                    if sub != "add" {
+                        sug.submit_text = Some(cmd);
+                    }
+                    sug.badge = Some(h.state.short_label().to_owned());
+                    sug.badge_color = Some(to_u32(pal.mut_fg));
+                    sug.match_indices = indices;
+                    sug.score = score + 10;
+                    out.push(sug);
+                }
+                if matches!(sub.as_str(), "connect" | "add") {
+                    for alias in discover_ssh_config_hosts() {
+                        if !seen.insert(alias.to_ascii_lowercase()) {
+                            continue;
+                        }
+                        let Some((score, indices)) = fuzzy_match(cur_token, &alias) else {
+                            continue;
+                        };
+                        let cmd = join_cmd(typed_verb, prefix, &alias);
+                        let mut sug = Suggestion::new(
+                            &alias,
+                            cmd.clone(),
+                            "from ~/.ssh/config",
+                        );
+                        if sub == "connect" {
+                            sug.submit_text = Some(cmd);
+                        }
+                        sug.badge = Some("SSH".to_owned());
+                        sug.badge_color = Some(to_u32(pal.mut_fg));
+                        sug.match_indices = indices;
+                        sug.score = score;
+                        out.push(sug);
+                    }
+                }
+            }
+        }
         "go" | "kill" | "revive" | "restart" | "rm" | "send" => {
             // For `send`, only complete the first token (session name) before the message
             let (q, is_first_arg) = if spec.name == "send" && rest.contains(' ') {
@@ -432,26 +701,49 @@ fn build_arg_suggestions(
                     > 1;
                 let use_id_in_insert =
                     dup_name || (spec.name == "send" && s.name.contains(char::is_whitespace));
-                let target_tok = if use_id_in_insert { &s.id } else { &s.name };
+                let shost = s.effective_host();
+                let target_tok = if !s.is_local() {
+                    format!("{shost}/{}", if use_id_in_insert { &s.id } else { &s.name })
+                } else if use_id_in_insert {
+                    s.id.clone()
+                } else {
+                    s.name.clone()
+                };
                 let insert = if spec.name == "send" {
                     format!("{typed_verb} {target_tok} ")
                 } else {
                     format!("{typed_verb} {target_tok}")
                 };
+                let short_dir = status.shorten_path_for_host(shost, &s.directory);
                 let mut sug = Suggestion::new(
                     &s.name,
                     insert,
-                    format!(
-                        "{} · {} · {} · {}",
-                        s.id,
-                        s.status.short_label(),
-                        shorten_home(&s.directory),
-                        format_age(s.updated_at, now)
-                    ),
+                    if status.is_multi_host() {
+                        format!(
+                            "@{shost} · {} · {} · {} · {}",
+                            s.id,
+                            s.status.short_label(),
+                            short_dir,
+                            format_age(s.updated_at, now)
+                        )
+                    } else {
+                        format!(
+                            "{} · {} · {} · {}",
+                            s.id,
+                            s.status.short_label(),
+                            short_dir,
+                            format_age(s.updated_at, now)
+                        )
+                    },
                 );
                 let optional_target = matches!(spec.name, "kill" | "revive" | "restart" | "rm");
                 if spec.name != "send" && !(optional_target && q.is_empty()) {
-                    sug.submit_text = Some(format!("{typed_verb} {}", s.id));
+                    let submit_id = if s.is_local() {
+                        s.id.clone()
+                    } else {
+                        format!("{shost}/{}", s.id)
+                    };
+                    sug.submit_text = Some(format!("{typed_verb} {submit_id}"));
                 }
                 sug.badge = Some(tool_badge(&s.tool).to_owned());
                 sug.badge_color = Some(status_color(s.status, pal));
@@ -462,21 +754,51 @@ fn build_arg_suggestions(
         }
         "spawn" => {
             let (prefix, cur_token, prior_tokens) = split_active_arg(rest);
+            let (target_host, effective_prior) = extract_spawn_host(&prior_tokens, default_host);
+            let is_remote = !is_local_host(&target_host);
 
-            if prior_tokens.is_empty() {
-                // Completing arg 1: tool ID (`claude`, `agy`, ...) — even with multiple spaces.
-                for t in &status.tools {
+            if matches!(prior_tokens.last().map(String::as_str), Some("--host" | "-H"))
+                || (effective_prior.is_empty() && cur_token.starts_with('@'))
+            {
+                let hq = cur_token.strip_prefix('@').unwrap_or(cur_token);
+                let at_mode = cur_token.starts_with('@');
+                for h in &status.hosts {
+                    let Some((score, indices)) = fuzzy_match(hq, &h.id) else {
+                        continue;
+                    };
+                    let tok = if at_mode {
+                        format!("@{} ", h.id)
+                    } else {
+                        format!("{} ", h.id)
+                    };
+                    let insert = join_cmd(typed_verb, prefix, &tok);
+                    let mut sug = Suggestion::new(
+                        if at_mode { format!("@{}", h.id) } else { h.id.clone() },
+                        insert,
+                        h.state.short_label(),
+                    );
+                    sug.badge = Some("HOST".to_owned());
+                    sug.badge_color = Some(to_u32(pal.mut_fg));
+                    sug.match_indices = indices;
+                    sug.score = score;
+                    out.push(sug);
+                }
+            } else if effective_prior.is_empty() {
+                // Completing arg 1: tool ID (`claude`, `agy`, ...) on target host — even with multiple spaces.
+                let host_tools = status
+                    .find_host(&target_host)
+                    .filter(|h| !h.tools.is_empty())
+                    .map(|h| h.tools.as_slice())
+                    .unwrap_or(status.tools.as_slice());
+                for t in host_tools {
                     if !t.installed {
                         continue;
                     }
                     let Some((score, indices)) = fuzzy_match(cur_token, &t.id) else {
                         continue;
                     };
-                    let mut sug = Suggestion::new(
-                        &t.id,
-                        format!("{typed_verb} {} ", t.id),
-                        t.label.clone(),
-                    );
+                    let insert = join_cmd(typed_verb, prefix, &format!("{} ", t.id));
+                    let mut sug = Suggestion::new(&t.id, insert, t.label.clone());
                     sug.badge = Some(t.badge.clone());
                     sug.badge_color = Some(to_u32(pal.mut_fg));
                     sug.match_indices = indices;
@@ -495,10 +817,10 @@ fn build_arg_suggestions(
                     out.push(sug);
                 }
             } else {
-                let already_has_dir = prior_tokens
+                let already_has_dir = effective_prior
                     .iter()
                     .skip(1)
-                    .any(|t| !t.starts_with('-') && looks_like_dir_token(t, base_dir));
+                    .any(|t| !t.starts_with('-') && (is_remote && is_explicit_path_syntax(t) || !is_remote && looks_like_dir_token(t, base_dir)));
                 let after_dir_flag = matches!(
                     prior_tokens.last().map(String::as_str),
                     Some("--dir" | "-d")
@@ -510,24 +832,61 @@ fn build_arg_suggestions(
                     typing_flag || (!typing_path && (cur_token.is_empty() || already_has_dir));
                 let mixed_kinds = show_dirs && show_flags;
 
-                // Directory completions: whenever typing a path OR before a directory has been chosen
+                // Directory completions: local FS or cached remote `CompleteDir` results!
                 if show_dirs {
-                    let home = home_dir();
-                    let dirs = complete_directories(cur_token, base_dir, &home, 14);
-                    for cand in dirs {
-                        let insert = join_cmd(typed_verb, prefix, &cand.token);
-                        let detail = shorten_home(&cand.full_path.to_string_lossy());
-                        let mut sug = Suggestion::new(cand.display, insert.clone(), detail);
-                        if !cur_token.is_empty() && typing_path {
-                            sug.submit_text = Some(insert);
+                    if is_remote {
+                        if let Some(cache) = remote_dirs
+                            && cache.host_id.eq_ignore_ascii_case(&target_host)
+                        {
+                            for entry in &cache.entries {
+                                let (score, indices) = if cur_token.is_empty() {
+                                    (30, Vec::new())
+                                } else if let Some(hit) = fuzzy_match(cur_token, entry) {
+                                    hit
+                                } else {
+                                    continue;
+                                };
+                                let tok = if entry.contains(char::is_whitespace) {
+                                    format!("\"{entry}\"")
+                                } else {
+                                    entry.clone()
+                                };
+                                let insert = join_cmd(typed_verb, prefix, &tok);
+                                let mut sug = Suggestion::new(
+                                    entry,
+                                    insert.clone(),
+                                    format!("@{target_host}"),
+                                );
+                                if !cur_token.is_empty() && typing_path {
+                                    sug.submit_text = Some(insert);
+                                }
+                                if mixed_kinds {
+                                    sug.badge = Some("DIR".to_owned());
+                                    sug.badge_color = Some(to_u32(pal.mut_fg));
+                                }
+                                sug.match_indices = indices;
+                                sug.score = score + 20;
+                                out.push(sug);
+                            }
                         }
-                        if mixed_kinds {
-                            sug.badge = Some("DIR".to_owned());
-                            sug.badge_color = Some(to_u32(pal.mut_fg));
+                    } else {
+                        let home = home_dir();
+                        let dirs = complete_directories(cur_token, base_dir, &home, 14);
+                        for cand in dirs {
+                            let insert = join_cmd(typed_verb, prefix, &cand.token);
+                            let detail = shorten_home(&cand.full_path.to_string_lossy());
+                            let mut sug = Suggestion::new(cand.display, insert.clone(), detail);
+                            if !cur_token.is_empty() && typing_path {
+                                sug.submit_text = Some(insert);
+                            }
+                            if mixed_kinds {
+                                sug.badge = Some("DIR".to_owned());
+                                sug.badge_color = Some(to_u32(pal.mut_fg));
+                            }
+                            sug.match_indices = cand.match_indices;
+                            sug.score = cand.score + 20;
+                            out.push(sug);
                         }
-                        sug.match_indices = cand.match_indices;
-                        sug.score = cand.score + 20;
-                        out.push(sug);
                     }
                     // When empty right after `<tool> `, also surface quick path roots & group dirs
                     if cur_token.is_empty() {
@@ -545,10 +904,12 @@ fn build_arg_suggestions(
                             out.push(sug);
                         }
                         for g in &status.groups {
-                            if g.directory.is_empty() {
+                            if g.directory.is_empty()
+                                || !g.effective_host().eq_ignore_ascii_case(&target_host)
+                            {
                                 continue;
                             }
-                            let short = shorten_home(&g.directory);
+                            let short = status.shorten_path_for_host(&target_host, &g.directory);
                             let tok = if short.contains(char::is_whitespace) {
                                 format!("\"{short}\"")
                             } else {
@@ -570,11 +931,12 @@ fn build_arg_suggestions(
                     }
                 }
 
-                // Flags (`--wt`, `--saved`) when typing `-` or when space-ready
+                // Flags (`--wt`, `--saved`, `--host`) when typing `-` or when space-ready
                 if show_flags {
                     for (flag, desc) in [
                         ("--wt", "Isolate in git worktree"),
                         ("--saved", "Attach saved prompt"),
+                        ("--host", "Target specific host"),
                     ] {
                         if prior_tokens.iter().any(|t| t == flag) {
                             continue;
@@ -597,19 +959,49 @@ fn build_arg_suggestions(
         }
         "group" => {
             let (prefix, cur_token, prior_tokens) = split_active_arg(rest);
+            let (target_host, effective_prior) = extract_spawn_host(&prior_tokens, default_host);
+            let is_remote = !is_local_host(&target_host);
             // Arg 2+ of `:group <name> [dir]` completes directories
-            if !prior_tokens.is_empty() {
-                let home = home_dir();
-                for cand in complete_directories(cur_token, base_dir, &home, 14) {
-                    let insert = join_cmd(typed_verb, prefix, &cand.token);
-                    let detail = shorten_home(&cand.full_path.to_string_lossy());
-                    let mut sug = Suggestion::new(cand.display, insert.clone(), detail);
-                    if !cur_token.is_empty() {
-                        sug.submit_text = Some(insert);
+            if !effective_prior.is_empty() {
+                if is_remote {
+                    if let Some(cache) = remote_dirs
+                        && cache.host_id.eq_ignore_ascii_case(&target_host)
+                    {
+                        for entry in &cache.entries {
+                            let (score, indices) = if cur_token.is_empty() {
+                                (20, Vec::new())
+                            } else if let Some(hit) = fuzzy_match(cur_token, entry) {
+                                hit
+                            } else {
+                                continue;
+                            };
+                            let insert = join_cmd(typed_verb, prefix, entry);
+                            let mut sug = Suggestion::new(
+                                entry,
+                                insert.clone(),
+                                format!("@{target_host}"),
+                            );
+                            if !cur_token.is_empty() {
+                                sug.submit_text = Some(insert);
+                            }
+                            sug.match_indices = indices;
+                            sug.score = score;
+                            out.push(sug);
+                        }
                     }
-                    sug.match_indices = cand.match_indices;
-                    sug.score = cand.score;
-                    out.push(sug);
+                } else {
+                    let home = home_dir();
+                    for cand in complete_directories(cur_token, base_dir, &home, 14) {
+                        let insert = join_cmd(typed_verb, prefix, &cand.token);
+                        let detail = shorten_home(&cand.full_path.to_string_lossy());
+                        let mut sug = Suggestion::new(cand.display, insert.clone(), detail);
+                        if !cur_token.is_empty() {
+                            sug.submit_text = Some(insert);
+                        }
+                        sug.match_indices = cand.match_indices;
+                        sug.score = cand.score;
+                        out.push(sug);
+                    }
                 }
             }
         }
@@ -687,11 +1079,26 @@ fn build_arg_suggestions(
     out
 }
 
+/// Parsed subcommand for `:host`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostExAction {
+    Connect(String),
+    Disconnect(String),
+    Add { name: String, ssh: String },
+    Remove(String),
+    Auth(String),
+    Quit(String),
+    Solo(String),
+    ShowAll,
+}
+
 /// Parsed result of executing a `:` Ex command.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ExAction {
     OpenNewSessionModal,
+    Host(HostExAction),
     Spawn {
+        host_id: Option<String>,
         tool: String,
         directory: Option<String>,
         name: Option<String>,
@@ -712,6 +1119,7 @@ pub enum ExAction {
     Rename(String),
     MoveToGroup(String),
     CreateGroup {
+        host_id: Option<String>,
         name: String,
         directory: String,
     },
@@ -741,6 +1149,53 @@ pub fn parse_ex_command(raw: &str, base_dir: &Path) -> ExAction {
     };
 
     match spec.name {
+        "host" => {
+            let parts = split_shell_tokens(rest);
+            if parts.is_empty() {
+                return ExAction::Error(
+                    "usage: :host <connect|disconnect|add|rm|auth|solo|all|quit> [host]".into(),
+                );
+            }
+            let sub = parts[0].to_ascii_lowercase();
+            match sub.as_str() {
+                "connect" | "conn" | "c" => match parts.get(1) {
+                    Some(h) => ExAction::Host(HostExAction::Connect(h.clone())),
+                    None => ExAction::Error("usage: :host connect <host>".into()),
+                },
+                "disconnect" | "disc" | "dc" => match parts.get(1) {
+                    Some(h) => ExAction::Host(HostExAction::Disconnect(h.clone())),
+                    None => ExAction::Error("usage: :host disconnect <host>".into()),
+                },
+                "add" => match parts.get(1) {
+                    Some(name) => {
+                        let ssh = parts.get(2).cloned().unwrap_or_else(|| name.clone());
+                        ExAction::Host(HostExAction::Add {
+                            name: name.clone(),
+                            ssh,
+                        })
+                    }
+                    None => ExAction::Error("usage: :host add <name> [ssh-target]".into()),
+                },
+                "rm" | "remove" | "del" => match parts.get(1) {
+                    Some(h) => ExAction::Host(HostExAction::Remove(h.clone())),
+                    None => ExAction::Error("usage: :host rm <host>".into()),
+                },
+                "auth" => match parts.get(1) {
+                    Some(h) => ExAction::Host(HostExAction::Auth(h.clone())),
+                    None => ExAction::Error("usage: :host auth <host>".into()),
+                },
+                "quit" => match parts.get(1) {
+                    Some(h) => ExAction::Host(HostExAction::Quit(h.clone())),
+                    None => ExAction::Error("usage: :host quit <host>".into()),
+                },
+                "solo" => match parts.get(1) {
+                    Some(h) => ExAction::Host(HostExAction::Solo(h.clone())),
+                    None => ExAction::Error("usage: :host solo <host>".into()),
+                },
+                "all" => ExAction::Host(HostExAction::ShowAll),
+                _ => ExAction::Host(HostExAction::Connect(parts[0].clone())),
+            }
+        }
         "spawn" => {
             if rest.is_empty() {
                 return ExAction::OpenNewSessionModal;
@@ -749,30 +1204,66 @@ pub fn parse_ex_command(raw: &str, base_dir: &Path) -> ExAction {
             if parts.is_empty() {
                 return ExAction::OpenNewSessionModal;
             }
-            let tool = parts[0].clone();
+            let mut host_id: Option<String> = None;
+            let mut filtered: Vec<String> = Vec::with_capacity(parts.len());
+            let mut idx = 0;
+            while idx < parts.len() {
+                let p = &parts[idx];
+                if let Some(h) = p.strip_prefix('@').filter(|s| !s.is_empty()) {
+                    host_id = Some(normalize_host_id(h));
+                } else if matches!(p.as_str(), "--host" | "-H") {
+                    if let Some(next) = parts.get(idx + 1) {
+                        host_id = Some(normalize_host_id(next));
+                        idx += 1;
+                    }
+                } else if let Some(h) = p.strip_prefix("--host=").filter(|s| !s.is_empty()) {
+                    host_id = Some(normalize_host_id(h));
+                } else {
+                    filtered.push(p.clone());
+                }
+                idx += 1;
+            }
+            if filtered.is_empty() {
+                return ExAction::OpenNewSessionModal;
+            }
+            let is_remote = host_id.as_deref().is_some_and(|h| !is_local_host(h));
+            let tool = filtered[0].clone();
             let mut directory: Option<String> = None;
             let mut worktree = false;
             let mut saved_prompt = None;
             let mut name_parts = Vec::new();
             let mut i = 1usize;
-            while i < parts.len() {
-                match parts[i].as_str() {
+            while i < filtered.len() {
+                match filtered[i].as_str() {
                     "--wt" | "--worktree" | "-w" => worktree = true,
                     "--saved" => {
-                        if let Some(next) = parts.get(i + 1) {
+                        if let Some(next) = filtered.get(i + 1) {
                             saved_prompt = Some(next.clone());
                             i += 1;
                         }
                     }
                     "--dir" | "-d" => {
-                        if let Some(next) = parts.get(i + 1) {
-                            directory = Some(resolve_user_dir(next, base_dir));
+                        if let Some(next) = filtered.get(i + 1) {
+                            directory = Some(if is_remote {
+                                next.clone()
+                            } else {
+                                resolve_user_dir(next, base_dir)
+                            });
                             i += 1;
                         }
                     }
                     other => {
-                        if directory.is_none() && looks_like_dir_token(other, base_dir) {
-                            directory = Some(resolve_user_dir(other, base_dir));
+                        let is_dir = if is_remote {
+                            is_explicit_path_syntax(other)
+                        } else {
+                            looks_like_dir_token(other, base_dir)
+                        };
+                        if directory.is_none() && is_dir {
+                            directory = Some(if is_remote {
+                                other.to_owned()
+                            } else {
+                                resolve_user_dir(other, base_dir)
+                            });
                         } else {
                             name_parts.push(other.to_owned());
                         }
@@ -786,6 +1277,7 @@ pub fn parse_ex_command(raw: &str, base_dir: &Path) -> ExAction {
                 Some(name_parts.join("-"))
             };
             ExAction::Spawn {
+                host_id,
                 tool,
                 directory,
                 name,
@@ -851,16 +1343,41 @@ pub fn parse_ex_command(raw: &str, base_dir: &Path) -> ExAction {
         }
         "group" => {
             let parts = split_shell_tokens(rest);
-            if parts.is_empty() {
-                ExAction::Error("usage: :group <name> [dir]".into())
+            let mut host_id: Option<String> = None;
+            let mut filtered: Vec<String> = Vec::with_capacity(parts.len());
+            let mut idx = 0;
+            while idx < parts.len() {
+                let p = &parts[idx];
+                if let Some(h) = p.strip_prefix('@').filter(|s| !s.is_empty()) {
+                    host_id = Some(normalize_host_id(h));
+                } else if matches!(p.as_str(), "--host" | "-H") {
+                    if let Some(next) = parts.get(idx + 1) {
+                        host_id = Some(normalize_host_id(next));
+                        idx += 1;
+                    }
+                } else if let Some(h) = p.strip_prefix("--host=").filter(|s| !s.is_empty()) {
+                    host_id = Some(normalize_host_id(h));
+                } else {
+                    filtered.push(p.clone());
+                }
+                idx += 1;
+            }
+            if filtered.is_empty() {
+                ExAction::Error("usage: :group [@host] <name> [dir]".into())
             } else {
-                let directory = if parts.len() >= 2 {
-                    resolve_user_dir(&parts[1], base_dir)
+                let is_remote = host_id.as_deref().is_some_and(|h| !is_local_host(h));
+                let directory = if filtered.len() >= 2 {
+                    if is_remote {
+                        filtered[1].clone()
+                    } else {
+                        resolve_user_dir(&filtered[1], base_dir)
+                    }
                 } else {
                     String::new()
                 };
                 ExAction::CreateGroup {
-                    name: parts[0].clone(),
+                    host_id,
+                    name: filtered[0].clone(),
                     directory,
                 }
             }
@@ -1024,6 +1541,7 @@ mod tests {
         assert_eq!(
             parse_ex_command("sp claude --wt --saved review fix bug", &base),
             ExAction::Spawn {
+                host_id: None,
                 tool: "claude".into(),
                 directory: None,
                 name: Some("fix-bug".into()),
@@ -1032,8 +1550,24 @@ mod tests {
             }
         );
         assert_eq!(
+            parse_ex_command("spawn @linux-box claude ~/work/app", &base),
+            ExAction::Spawn {
+                host_id: Some("linux-box".into()),
+                tool: "claude".into(),
+                directory: Some("~/work/app".into()),
+                name: None,
+                worktree: false,
+                saved_prompt: None,
+            }
+        );
+        assert_eq!(
+            parse_ex_command("host connect linux-box", &base),
+            ExAction::Host(HostExAction::Connect("linux-box".into()))
+        );
+        assert_eq!(
             parse_ex_command("spawn agy ./such-and-such", &base),
             ExAction::Spawn {
+                host_id: None,
                 tool: "agy".into(),
                 directory: Some(canon_sub.clone()),
                 name: None,
@@ -1044,6 +1578,7 @@ mod tests {
         assert_eq!(
             parse_ex_command("spawn agy ./such-and-such --wt my-task", &base),
             ExAction::Spawn {
+                host_id: None,
                 tool: "agy".into(),
                 directory: Some(canon_sub),
                 name: Some("my-task".into()),
@@ -1179,6 +1714,7 @@ mod tests {
             archived: false,
             created_at: 0,
             updated_at: 0,
+            host_id: String::new(),
         };
         let status = DaemonStatus {
             sessions: vec![

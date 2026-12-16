@@ -6,7 +6,7 @@ use crate::model::{
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 pub const IPC_MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
 
 /// Binary PTY attach stream framing (used after `Request::Attach` upgrades a Unix socket).
@@ -178,6 +178,8 @@ pub enum Request {
     Watch,
     /// Upgrade this socket into a bidirectional binary PTY attach stream for `session_id`.
     Attach {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host_id: Option<String>,
         session_id: String,
         cols: u16,
         rows: u16,
@@ -189,15 +191,19 @@ pub enum Request {
     /// Open or focus `veltermui` (optionally focusing a specific session).
     Show {
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        host_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         session_id: Option<String>,
     },
     /// Close `veltermui` while keeping `veltermd` and all live PTY sessions alive.
     Hide,
-    /// Shut down `veltermd` and terminate live PTY sessions.
+    /// Shut down local `veltermd` and disconnect remote SSH tunnels (leaving remote daemons running).
     Quit,
 
     /// Spawn a new managed agent or shell session.
     CreateSession {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         name: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -215,16 +221,22 @@ pub enum Request {
     },
     /// Send a prompt string into a session's pane and submit with Enter.
     SendPrompt {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host_id: Option<String>,
         session_id: String,
         prompt: String,
     },
     /// Send named key events (e.g. `C-c`, `Enter`, `Up`) to a session's PTY.
     SendKeys {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host_id: Option<String>,
         session_id: String,
         keys: Vec<String>,
     },
     /// Capture recent text from a session's terminal buffer.
     ReadPane {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host_id: Option<String>,
         session_id: String,
         #[serde(default = "default_read_lines")]
         lines: usize,
@@ -233,6 +245,8 @@ pub enum Request {
     },
     /// Wait until `session_id` enters one of `until` states (defaults to resting states) or times out.
     WaitSession {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host_id: Option<String>,
         session_id: String,
         #[serde(default)]
         until: Vec<SessionStatus>,
@@ -240,46 +254,108 @@ pub enum Request {
         timeout_secs: u64,
     },
     /// Kill a session's PTY process to free RAM while retaining metadata for revive.
-    KillSession { session_id: String },
+    KillSession {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host_id: Option<String>,
+        session_id: String,
+    },
     /// Revive a dead session onto its conversation.
-    ReviveSession { session_id: String },
+    ReviveSession {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host_id: Option<String>,
+        session_id: String,
+    },
     /// Kill and relaunch a session on a clean conversation.
-    RestartSession { session_id: String },
+    RestartSession {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host_id: Option<String>,
+        session_id: String,
+    },
     /// Rename a session.
-    RenameSession { session_id: String, name: String },
+    RenameSession {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host_id: Option<String>,
+        session_id: String,
+        name: String,
+    },
     /// Move a session into another group (`""` = root).
-    MoveSession { session_id: String, group_id: String },
+    MoveSession {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host_id: Option<String>,
+        session_id: String,
+        group_id: String,
+    },
     /// Reorder a session into `target_group_id` before `before_session_id` (or at end of group).
+    /// When `target_group_name` is set and `target_group_id` does not exist on the session's host,
+    /// the host auto-creates a group with that name and moves the session into it.
     ReorderSession {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host_id: Option<String>,
         session_id: String,
         target_group_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_group_name: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         before_session_id: Option<String>,
     },
     /// Inspect git diff for a session's working directory.
-    GetDiff { session_id: String },
+    GetDiff {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host_id: Option<String>,
+        session_id: String,
+    },
     /// Archive or unarchive a session.
-    ArchiveSession { session_id: String, archived: bool },
+    ArchiveSession {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host_id: Option<String>,
+        session_id: String,
+        archived: bool,
+    },
     /// Mark a `Finished` session as `Idle` (acknowledged by operator).
-    AcknowledgeSession { session_id: String },
+    AcknowledgeSession {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host_id: Option<String>,
+        session_id: String,
+    },
     /// Permanently delete a session (kills PTY process if still running).
-    DeleteSession { session_id: String },
+    DeleteSession {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host_id: Option<String>,
+        session_id: String,
+    },
 
     /// Create a project group.
     CreateGroup {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host_id: Option<String>,
         name: String,
         #[serde(default)]
         directory: String,
     },
     /// Rename a project group.
-    RenameGroup { group_id: String, name: String },
+    RenameGroup {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host_id: Option<String>,
+        group_id: String,
+        name: String,
+    },
     /// Toggle a group's collapsed state in the rail.
-    ToggleGroup { group_id: String },
+    ToggleGroup {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host_id: Option<String>,
+        group_id: String,
+    },
     /// Delete a group (moves its sessions to root).
-    DeleteGroup { group_id: String },
+    DeleteGroup {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host_id: Option<String>,
+        group_id: String,
+    },
 
-    /// Scan local Claude Code / Antigravity (`agy`) session histories for importable sessions.
+    /// Scan local or remote Claude Code / Antigravity (`agy`) session histories for importable sessions.
     DiscoverExternal {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tool: Option<String>,
         #[serde(default = "default_discover_limit")]
@@ -289,12 +365,126 @@ pub enum Request {
     },
     /// Import discovered external sessions into `velterm` (dormant by default, or resumed live if `launch: true`).
     ImportSessions {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host_id: Option<String>,
         items: Vec<ImportSessionItem>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         group_id: Option<String>,
         #[serde(default)]
         launch: bool,
     },
+
+    /// Add (and persist in state.json) a dynamic remote SSH host.
+    HostAdd {
+        name: String,
+        ssh: String,
+        #[serde(default = "default_true_flag")]
+        auto_connect: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        remote_bin: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        color: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        ssh_args: Vec<String>,
+    },
+    /// Remove a dynamic remote host (disconnects tunnel first).
+    HostRemove { host_id: String },
+    /// Connect (or reconnect) to a configured/dynamic remote SSH host.
+    HostConnect { host_id: String },
+    /// Disconnect a remote SSH host's tunnel while keeping its remote `veltermd` running.
+    HostDisconnect { host_id: String },
+    /// Explicitly stop a remote host's `veltermd` daemon and disconnect.
+    HostQuit { host_id: String },
+    /// Spawn an ephemeral interactive SSH session locally to warm the host's ControlMaster (passphrase/2FA/host key).
+    HostAuthSession { host_id: String },
+    /// Autocomplete filesystem directories on a local or remote host.
+    CompleteDir {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host_id: Option<String>,
+        prefix: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base_dir: Option<String>,
+    },
+}
+
+fn default_true_flag() -> bool {
+    true
+}
+
+impl Request {
+    /// Returns the explicitly targeted `host_id` on this request, if any.
+    pub fn explicit_host_id(&self) -> Option<&str> {
+        match self {
+            Self::Attach { host_id, .. }
+            | Self::Show { host_id, .. }
+            | Self::CreateSession { host_id, .. }
+            | Self::SendPrompt { host_id, .. }
+            | Self::SendKeys { host_id, .. }
+            | Self::ReadPane { host_id, .. }
+            | Self::WaitSession { host_id, .. }
+            | Self::KillSession { host_id, .. }
+            | Self::ReviveSession { host_id, .. }
+            | Self::RestartSession { host_id, .. }
+            | Self::RenameSession { host_id, .. }
+            | Self::MoveSession { host_id, .. }
+            | Self::ReorderSession { host_id, .. }
+            | Self::GetDiff { host_id, .. }
+            | Self::ArchiveSession { host_id, .. }
+            | Self::AcknowledgeSession { host_id, .. }
+            | Self::DeleteSession { host_id, .. }
+            | Self::CreateGroup { host_id, .. }
+            | Self::RenameGroup { host_id, .. }
+            | Self::ToggleGroup { host_id, .. }
+            | Self::DeleteGroup { host_id, .. }
+            | Self::DiscoverExternal { host_id, .. }
+            | Self::ImportSessions { host_id, .. }
+            | Self::CompleteDir { host_id, .. } => host_id.as_deref(),
+            Self::Status
+            | Self::Watch
+            | Self::Hide
+            | Self::Quit
+            | Self::HostAdd { .. }
+            | Self::HostRemove { .. }
+            | Self::HostConnect { .. }
+            | Self::HostDisconnect { .. }
+            | Self::HostQuit { .. }
+            | Self::HostAuthSession { .. } => None,
+        }
+    }
+
+    /// Returns a copy of this request with `host_id` cleared (for forwarding to a remote daemon).
+    pub fn without_host_id(mut self) -> Self {
+        match &mut self {
+            Self::Attach { host_id, .. }
+            | Self::Show { host_id, .. }
+            | Self::CreateSession { host_id, .. }
+            | Self::SendPrompt { host_id, .. }
+            | Self::SendKeys { host_id, .. }
+            | Self::ReadPane { host_id, .. }
+            | Self::WaitSession { host_id, .. }
+            | Self::KillSession { host_id, .. }
+            | Self::ReviveSession { host_id, .. }
+            | Self::RestartSession { host_id, .. }
+            | Self::RenameSession { host_id, .. }
+            | Self::MoveSession { host_id, .. }
+            | Self::ReorderSession { host_id, .. }
+            | Self::GetDiff { host_id, .. }
+            | Self::ArchiveSession { host_id, .. }
+            | Self::AcknowledgeSession { host_id, .. }
+            | Self::DeleteSession { host_id, .. }
+            | Self::CreateGroup { host_id, .. }
+            | Self::RenameGroup { host_id, .. }
+            | Self::ToggleGroup { host_id, .. }
+            | Self::DeleteGroup { host_id, .. }
+            | Self::DiscoverExternal { host_id, .. }
+            | Self::ImportSessions { host_id, .. }
+            | Self::CompleteDir { host_id, .. } => {
+                *host_id = None;
+            }
+            _ => {}
+        }
+        self
+    }
 }
 
 fn default_discover_limit() -> usize {
@@ -318,26 +508,42 @@ pub enum Response {
     Session(Box<Session>),
     Group(Box<Group>),
     Pane {
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        host_id: String,
         session_id: String,
         status: SessionStatus,
         content: String,
     },
     WaitResult {
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        host_id: String,
         session_id: String,
         status: SessionStatus,
         timed_out: bool,
         summary: String,
     },
     FocusSession {
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        host_id: String,
         session_id: String,
     },
     Diff(Box<SessionDiff>),
     ExternalSessions {
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        host_id: String,
         sessions: Vec<ExternalSession>,
     },
     Imported {
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        host_id: String,
         sessions: Vec<Session>,
         skipped: usize,
+    },
+    DirCompletions {
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        host_id: String,
+        prefix: String,
+        entries: Vec<String>,
     },
 }
 

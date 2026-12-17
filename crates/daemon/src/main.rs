@@ -2,6 +2,7 @@
 //! event-driven status classification, git worktrees, diff review, auto-MCP wiring,
 //! desktop notifications, saved prompts, atomic JSON persistence, and Unix IPC.
 
+mod gateway;
 mod git;
 mod import;
 mod ipc;
@@ -697,6 +698,12 @@ async fn event_loop(hub: Arc<Hub>, mut state: DaemonState) {
     let (internal_tx, mut internal_rx) = mpsc::unbounded_channel::<InternalEvent>();
 
     let (tx, mut rx) = mpsc::channel::<Incoming>(128);
+    if state.config.gateway.enabled {
+        gateway::spawn(
+            hub.conn_deps(tx.clone(), Arc::clone(&pty), Some(Arc::clone(&remote))),
+            state.config.gateway.port,
+        );
+    }
     hub.spawn_socket(tx, Arc::clone(&pty), Some(Arc::clone(&remote)));
 
     let mut dirty_sessions: HashSet<String> = HashSet::new();

@@ -351,7 +351,7 @@ impl RemoteManager {
     /// Streams a remote `Request::Attach` bidirectionally between the local UI/CLI socket
     /// and a multiplexed `velterm proxy` channel on `host_id`.
     #[allow(clippy::too_many_arguments)]
-    pub async fn proxy_attach(
+    pub async fn proxy_attach<R, W>(
         &self,
         host_id: &str,
         session_id: &str,
@@ -359,10 +359,14 @@ impl RemoteManager {
         rows: u16,
         xpixel: u16,
         ypixel: u16,
-        mut local_read: tokio::net::unix::OwnedReadHalf,
-        mut local_write: tokio::net::unix::OwnedWriteHalf,
+        mut local_read: R,
+        mut local_write: W,
         pre_buf: Vec<u8>,
-    ) -> std::io::Result<()> {
+    ) -> std::io::Result<()>
+    where
+        R: AsyncRead + Unpin + Send,
+        W: AsyncWrite + Unpin + Send,
+    {
         let Some(entry) = self.get_entry(host_id) else {
             send_pty_error(&mut local_write, &format!("host not found: {host_id}")).await;
             return Ok(());
@@ -481,7 +485,7 @@ impl RemoteManager {
     }
 }
 
-async fn send_pty_error(write: &mut tokio::net::unix::OwnedWriteHalf, msg: &str) {
+async fn send_pty_error<W: AsyncWrite + Unpin>(write: &mut W, msg: &str) {
     let mut frame = Vec::new();
     encode_pty_frame(&mut frame, PTY_FRAME_ERROR, msg.as_bytes());
     let _ = write.write_all(&frame).await;

@@ -1,5 +1,8 @@
 //! Headless Unix socket transport for `veltermd`: `flock`-protected single-instance claiming,
 //! live status & event broadcast, async `wait_session`, and newline-delimited JSON RPC.
+//!
+//! The per-connection protocol handler is transport-generic so the tailnet gateway
+//! (`gateway.rs`) can serve the same protocol over TCP.
 
 use crate::pty::{ClientBatch, PTY_REPLAY_CHUNK_SIZE, PtyManager};
 use crate::remote::RemoteManager;
@@ -18,7 +21,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{Semaphore, broadcast, mpsc, oneshot, watch};
 
 const MAX_IPC_CONNECTIONS: usize = 64;
@@ -52,6 +55,32 @@ impl Reply {
                 let _ = tokio::time::timeout(Duration::from_millis(200), rx).await;
             }
         }
+    }
+}
+
+/// Decides whether a parsed request may be served on a connection. `Err` carries the message
+/// returned to the client; the connection stays open.
+pub type RequestFilter = fn(&Request) -> std::result::Result<(), &'static str>;
+
+/// The local Unix socket serves every request.
+fn allow_all(_: &Request) -> std::result::Result<(), &'static str> {
+    Ok(())
+}
+
+/// Daemon handles a client connection needs, independent of the transport it arrived on.
+#[derive(Clone)]
+pub struct ConnDeps {
+    sink: Sink,
+    pty: Arc<PtyManager>,
+    remote: Option<Arc<RemoteManager>>,
+    status: watch::Receiver<DaemonStatus>,
+    events: broadcast::Sender<Response>,
+}
+
+impl ConnDeps {
+    /// Subscribes to daemon events; done per connection so each client gets its own queue.
+    pub fn subscribe_events(&self) -> broadcast::Receiver<Response> {
+        self.events.subscribe()
     }
 }
 
@@ -134,6 +163,21 @@ impl Hub {
         let _ = self.events.send(event);
     }
 
+    pub fn conn_deps(
+        &self,
+        sink: Sink,
+        pty: Arc<PtyManager>,
+        remote: Option<Arc<RemoteManager>>,
+    ) -> ConnDeps {
+        ConnDeps {
+            sink,
+            pty,
+            remote,
+            status: self.status.subscribe(),
+            events: self.events.clone(),
+        }
+    }
+
     pub fn spawn_socket(
         &self,
         sink: Sink,
@@ -146,14 +190,7 @@ impl Hub {
         };
         match tokio::net::UnixListener::from_std(listener) {
             Ok(listener) => {
-                tokio::spawn(accept(
-                    listener,
-                    sink,
-                    pty,
-                    remote,
-                    self.status.subscribe(),
-                    self.events.clone(),
-                ));
+                tokio::spawn(accept(listener, self.conn_deps(sink, pty, remote)));
             }
             Err(e) => eprintln!("veltermd: control socket unavailable: {e}"),
         }
@@ -172,14 +209,7 @@ impl Drop for Hub {
     }
 }
 
-async fn accept(
-    listener: tokio::net::UnixListener,
-    sink: Sink,
-    pty: Arc<PtyManager>,
-    remote: Option<Arc<RemoteManager>>,
-    status: watch::Receiver<DaemonStatus>,
-    events: broadcast::Sender<Response>,
-) {
+async fn accept(listener: tokio::net::UnixListener, deps: ConnDeps) {
     let gate = Arc::new(Semaphore::new(MAX_IPC_CONNECTIONS));
     loop {
         let Ok(permit) = Arc::clone(&gate).acquire_owned().await else {
@@ -187,14 +217,13 @@ async fn accept(
         };
         match listener.accept().await {
             Ok((stream, _)) => {
-                let sink = sink.clone();
-                let pty = Arc::clone(&pty);
-                let remote = remote.clone();
-                let status = status.clone();
-                let event_rx = events.subscribe();
+                let deps = deps.clone();
+                let event_rx = deps.subscribe_events();
                 tokio::spawn(async move {
                     let _permit = permit;
-                    let _ = Box::pin(connection(stream, sink, pty, remote, status, event_rx)).await;
+                    let (read, write) = stream.into_split();
+                    let _ =
+                        Box::pin(connection(read, write, deps, event_rx, allow_all)).await;
                 });
             }
             Err(_) => {
@@ -211,8 +240,8 @@ enum ReadLineOutcome {
     TooLarge,
 }
 
-async fn read_bounded_line(
-    reader: &mut tokio::io::BufReader<tokio::net::unix::OwnedReadHalf>,
+async fn read_bounded_line<R: AsyncRead + Unpin>(
+    reader: &mut tokio::io::BufReader<R>,
     out: &mut Vec<u8>,
     max_bytes: usize,
 ) -> std::io::Result<ReadLineOutcome> {
@@ -247,15 +276,26 @@ async fn read_bounded_line(
     }
 }
 
-async fn connection(
-    stream: tokio::net::UnixStream,
-    sink: Sink,
-    pty: Arc<PtyManager>,
-    remote: Option<Arc<RemoteManager>>,
-    mut status: watch::Receiver<DaemonStatus>,
+/// Serves one client: JSON-lines requests until EOF, or until an `Attach` upgrades the
+/// stream to framed PTY I/O. `filter` runs on every parsed request before it is served.
+pub async fn connection<R, W>(
+    read: R,
+    mut write: W,
+    deps: ConnDeps,
     mut events: broadcast::Receiver<Response>,
-) -> std::io::Result<()> {
-    let (read, mut write) = stream.into_split();
+    filter: RequestFilter,
+) -> std::io::Result<()>
+where
+    R: AsyncRead + Unpin + Send,
+    W: AsyncWrite + Unpin + Send,
+{
+    let ConnDeps {
+        sink,
+        pty,
+        remote,
+        mut status,
+        ..
+    } = deps;
     let mut reader = tokio::io::BufReader::new(read);
     let mut line_buf: Vec<u8> = Vec::with_capacity(1024);
     loop {
@@ -298,6 +338,10 @@ async fn connection(
                 continue;
             }
         };
+        if let Err(msg) = filter(&req) {
+            write_line(&mut write, &Response::error(msg)).await?;
+            continue;
+        }
 
         match req {
             Request::Attach {
@@ -467,8 +511,8 @@ async fn wait_for_session(
     }
 }
 
-async fn write_line(
-    write: &mut tokio::net::unix::OwnedWriteHalf,
+async fn write_line<W: AsyncWrite + Unpin>(
+    write: &mut W,
     response: &Response,
 ) -> std::io::Result<()> {
     let mut line = serde_json::to_vec(response)?;
@@ -476,8 +520,8 @@ async fn write_line(
     write.write_all(&line).await
 }
 
-async fn write_chunked_pty_data(
-    write: &mut tokio::net::unix::OwnedWriteHalf,
+async fn write_chunked_pty_data<W: AsyncWrite + Unpin>(
+    write: &mut W,
     data: &[u8],
     out_frame: &mut Vec<u8>,
 ) -> std::io::Result<()> {
@@ -498,9 +542,9 @@ struct PtySize {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn run_attach_stream(
-    mut read: tokio::net::unix::OwnedReadHalf,
-    mut write: tokio::net::unix::OwnedWriteHalf,
+async fn run_attach_stream<R, W>(
+    mut read: R,
+    mut write: W,
     mut in_buf: Vec<u8>,
     pty: Arc<PtyManager>,
     remote: Option<Arc<RemoteManager>>,
@@ -508,7 +552,11 @@ async fn run_attach_stream(
     host_hint: Option<&str>,
     target: &str,
     size: PtySize,
-) -> std::io::Result<()> {
+) -> std::io::Result<()>
+where
+    R: AsyncRead + Unpin + Send,
+    W: AsyncWrite + Unpin + Send,
+{
     let resolved = {
         let snap = status.borrow();
         snap.resolve_session_target(host_hint, target)
@@ -720,6 +768,7 @@ mod tests {
         sock_path: PathBuf,
         hub: Arc<Hub>,
         pty: Arc<PtyManager>,
+        deps: ConnDeps,
         handler: tokio::task::JoinHandle<()>,
     }
 
@@ -733,6 +782,7 @@ mod tests {
             let (exited_tx, _exited_rx) = mpsc::unbounded_channel();
             let pty = PtyManager::new(exited_tx);
             let (tx, mut rx) = mpsc::channel::<Incoming>(128);
+            let deps = hub.conn_deps(tx.clone(), Arc::clone(&pty), None);
             hub.spawn_socket(tx, Arc::clone(&pty), None);
 
             let hub_task = Arc::clone(&hub);
@@ -955,6 +1005,7 @@ mod tests {
                 sock_path,
                 hub,
                 pty,
+                deps,
                 handler,
             }
         }
@@ -967,22 +1018,37 @@ mod tests {
     }
 
     struct TestClient {
-        reader: tokio::io::BufReader<tokio::net::unix::OwnedReadHalf>,
-        write: tokio::net::unix::OwnedWriteHalf,
+        reader: tokio::io::BufReader<Box<dyn AsyncRead + Unpin + Send>>,
+        write: Box<dyn AsyncWrite + Unpin + Send>,
         buf: Vec<u8>,
     }
 
     impl TestClient {
+        fn from_halves(
+            read: impl AsyncRead + Unpin + Send + 'static,
+            write: impl AsyncWrite + Unpin + Send + 'static,
+        ) -> Self {
+            Self {
+                reader: tokio::io::BufReader::new(Box::new(read)),
+                write: Box::new(write),
+                buf: Vec::with_capacity(1024),
+            }
+        }
+
         async fn connect(sock_path: &Path) -> Self {
             let stream = tokio::net::UnixStream::connect(sock_path)
                 .await
                 .expect("connect to test unix socket");
             let (read, write) = stream.into_split();
-            Self {
-                reader: tokio::io::BufReader::new(read),
-                write,
-                buf: Vec::with_capacity(1024),
-            }
+            Self::from_halves(read, write)
+        }
+
+        async fn connect_tcp(addr: std::net::SocketAddr) -> Self {
+            let stream = tokio::net::TcpStream::connect(addr)
+                .await
+                .expect("connect to test tcp listener");
+            let (read, write) = stream.into_split();
+            Self::from_halves(read, write)
         }
 
         async fn send(&mut self, req: &Request) -> Response {
@@ -1792,5 +1858,96 @@ mod tests {
 
         local_hub.close();
         remote_server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn gateway_tcp_serves_status_refuses_quit_and_drops_unauthorized_peers() {
+        let server = TestServer::start("gateway");
+        let gate = Arc::new(Semaphore::new(4));
+
+        // The authorize step is injected so the test never runs the `tailscale` binary.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let seen = Arc::new(Mutex::new(Vec::<std::net::IpAddr>::new()));
+        let seen_by_authorize = Arc::clone(&seen);
+        let allow_task = tokio::spawn(crate::gateway::serve(
+            listener,
+            server.deps.clone(),
+            Arc::clone(&gate),
+            Arc::new(move |ip| {
+                seen_by_authorize.lock().expect("seen lock").push(ip);
+                async { Ok(()) }
+            }),
+        ));
+
+        let mut client = TestClient::connect_tcp(addr).await;
+        let Response::Status(_) = client.send(&Request::Status).await else {
+            panic!("expected Status over the gateway");
+        };
+        for denied in [Request::Quit, Request::Hide] {
+            let Response::Error { message } = client.send(&denied).await else {
+                panic!("expected {denied:?} to be refused over the gateway");
+            };
+            assert_eq!(message, crate::gateway::DENIED_OVER_GATEWAY);
+        }
+        // The test handler exits on Quit, so a forwarded request still being answered proves
+        // the refused Quit never reached the daemon.
+        let Response::Group(group) = client
+            .send(&Request::CreateGroup {
+                host_id: None,
+                name: "remote".to_owned(),
+                directory: String::new(),
+            })
+            .await
+        else {
+            panic!("expected CreateGroup to be forwarded over the gateway");
+        };
+        assert_eq!(group.name, "remote");
+        assert_eq!(
+            *seen.lock().expect("seen lock"),
+            vec![std::net::IpAddr::from([127, 0, 0, 1])]
+        );
+
+        // The Unix socket stays unfiltered.
+        let mut local = TestClient::connect(&server.sock_path).await;
+        let Response::Ok { .. } = local
+            .send(&Request::Show {
+                host_id: None,
+                session_id: None,
+            })
+            .await
+        else {
+            panic!("expected Show to be served on the Unix socket");
+        };
+
+        // A refused peer is closed before anything it sends is read or answered.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let deny_addr = listener.local_addr().expect("local addr");
+        let deny_task = tokio::spawn(crate::gateway::serve(
+            listener,
+            server.deps.clone(),
+            Arc::clone(&gate),
+            Arc::new(|_ip| async { Err("not the owner".to_owned()) }),
+        ));
+        let mut stream = tokio::net::TcpStream::connect(deny_addr)
+            .await
+            .expect("connect to refusing listener");
+        let _ = stream.write_all(b"{\"cmd\":\"status\"}\n").await;
+        let mut buf = [0u8; 64];
+        let read = tokio::time::timeout(Duration::from_secs(3), stream.read(&mut buf))
+            .await
+            .expect("refused connection should close promptly");
+        assert!(
+            matches!(read, Ok(0) | Err(_)),
+            "refused peer got a reply: {read:?}"
+        );
+
+        allow_task.abort();
+        deny_task.abort();
+        server.shutdown().await;
     }
 }

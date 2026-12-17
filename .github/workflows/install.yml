@@ -1,0 +1,86 @@
+name: install
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  install:
+    name: build & install (linux x86_64)
+    runs-on: ubuntu-24.04
+    steps:
+      # The workspace references vellum as ../vellum, so both repos are checked
+      # out side by side under $GITHUB_WORKSPACE.
+      - uses: actions/checkout@v4
+        with:
+          path: velterm
+
+      - uses: actions/checkout@v4
+        with:
+          repository: DeaSTL/vellum
+          path: vellum
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config glslc libxkbcommon-dev libwayland-dev libvulkan-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: velterm
+
+      - name: Build release binaries
+        working-directory: velterm
+        run: cargo build --release --locked
+
+      - name: Install
+        working-directory: velterm
+        run: |
+          prefix="$RUNNER_TEMP/velterm-install"
+          for bin in velterm veltermd veltermui; do
+            install -Dm755 "target/release/$bin" "$prefix/bin/$bin"
+          done
+          echo "$prefix/bin" >> "$GITHUB_PATH"
+          echo "PREFIX=$prefix" >> "$GITHUB_ENV"
+
+      - name: Smoke test installed binaries
+        run: |
+          for bin in velterm veltermd veltermui; do
+            command -v "$bin"
+          done
+          velterm --help
+
+      - name: Package
+        run: |
+          name="velterm-${GITHUB_REF_NAME//\//-}-x86_64-linux"
+          mkdir -p "dist/$name"
+          cp -r "$PREFIX/bin" velterm/README.md velterm/LICENSE "dist/$name/"
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+          echo "ARCHIVE=dist/$name.tar.gz" >> "$GITHUB_ENV"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: velterm-x86_64-linux
+          path: ${{ env.ARCHIVE }}
+
+      - name: Attach to release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ${{ env.ARCHIVE }}

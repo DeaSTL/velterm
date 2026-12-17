@@ -281,6 +281,7 @@ impl EmbeddedTerm {
             rows,
             xpixel,
             ypixel,
+            mirror: false,
         };
         let mut line = serde_json::to_vec(&req)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;

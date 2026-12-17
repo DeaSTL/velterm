@@ -4,12 +4,13 @@
 //! The per-connection protocol handler is transport-generic so the tailnet gateway
 //! (`gateway.rs`) can serve the same protocol over TCP.
 
-use crate::pty::{ClientBatch, PTY_REPLAY_CHUNK_SIZE, PtyManager};
+use crate::pty::{ClientBatch, PTY_REPLAY_CHUNK_SIZE, PtyManager, PtySize};
 use crate::remote::RemoteManager;
 use velterm_core::model::{DaemonStatus, SessionStatus, is_local_host};
 use velterm_core::protocol::{
     IPC_MAX_LINE_BYTES, PTY_FRAME_DATA, PTY_FRAME_ERROR, PTY_FRAME_EXITED, PTY_FRAME_RESIZE,
-    Request, Response, decode_pty_resize, drain_pty_frames, encode_pty_frame, socket_path,
+    Request, Response, decode_pty_resize, drain_pty_frames, encode_pty_frame, encode_pty_resize,
+    socket_path,
 };
 use anyhow::{Context, Result};
 use std::fs::{DirBuilder, File, OpenOptions};
@@ -351,6 +352,7 @@ where
                 rows,
                 xpixel,
                 ypixel,
+                mirror,
             } => {
                 let pre_buf = reader.buffer().to_vec();
                 let raw_read = reader.into_inner();
@@ -369,6 +371,7 @@ where
                         xpixel,
                         ypixel,
                     },
+                    mirror,
                 ))
                 .await;
             }
@@ -533,12 +536,8 @@ async fn write_chunked_pty_data<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
-#[derive(Clone, Copy)]
-struct PtySize {
-    cols: u16,
-    rows: u16,
-    xpixel: u16,
-    ypixel: u16,
+fn encode_size_frame(out: &mut Vec<u8>, size: PtySize) {
+    encode_pty_resize(out, size.cols, size.rows, size.xpixel, size.ypixel);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -552,6 +551,7 @@ async fn run_attach_stream<R, W>(
     host_hint: Option<&str>,
     target: &str,
     size: PtySize,
+    mirror: bool,
 ) -> std::io::Result<()>
 where
     R: AsyncRead + Unpin + Send,
@@ -581,6 +581,7 @@ where
                 size.rows,
                 size.xpixel,
                 size.ypixel,
+                mirror,
                 read,
                 write,
                 in_buf,
@@ -603,6 +604,7 @@ where
         size.rows,
         size.xpixel,
         size.ypixel,
+        mirror,
     ) {
         Ok(h) => h,
         Err(e) => {
@@ -614,6 +616,12 @@ where
     };
 
     let mut out_frame = Vec::with_capacity(8192);
+    if let Some(current) = handle.mirror_size {
+        // Mirror clients learn the session's size before the replay rendered at it.
+        encode_size_frame(&mut out_frame, current);
+        write.write_all(&out_frame).await?;
+        out_frame.clear();
+    }
     if !handle.initial_replay.is_empty() {
         write_chunked_pty_data(&mut write, &handle.initial_replay, &mut out_frame).await?;
         out_frame.clear();
@@ -636,7 +644,7 @@ where
     }
 
     // Drain any client frames pipelined immediately after the Attach JSON line.
-    if !process_client_frames(&mut in_buf, &handle.session, &write_tx).await {
+    if !process_client_frames(&mut in_buf, &handle.session, mirror, &write_tx).await {
         writer_task.abort();
         return Ok(());
     }
@@ -646,7 +654,26 @@ where
         tokio::select! {
             batch = handle.next_batch(128 * 1024) => {
                 match batch {
-                    ClientBatch::Data(chunk) | ClientBatch::Resync(chunk) => {
+                    ClientBatch::Data(chunk) => {
+                        if write_chunked_pty_data(&mut write, &chunk, &mut out_frame).await.is_err() {
+                            break;
+                        }
+                    }
+                    ClientBatch::Size(current) => {
+                        out_frame.clear();
+                        encode_size_frame(&mut out_frame, current);
+                        if write.write_all(&out_frame).await.is_err() {
+                            break;
+                        }
+                    }
+                    ClientBatch::Resync(current, chunk) => {
+                        if mirror {
+                            out_frame.clear();
+                            encode_size_frame(&mut out_frame, current);
+                            if write.write_all(&out_frame).await.is_err() {
+                                break;
+                            }
+                        }
                         if write_chunked_pty_data(&mut write, &chunk, &mut out_frame).await.is_err() {
                             break;
                         }
@@ -668,7 +695,7 @@ where
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
                         in_buf.extend_from_slice(&tmp[..n]);
-                        if !process_client_frames(&mut in_buf, &handle.session, &write_tx).await {
+                        if !process_client_frames(&mut in_buf, &handle.session, mirror, &write_tx).await {
                             break;
                         }
                     }
@@ -681,9 +708,12 @@ where
     Ok(())
 }
 
+/// Applies buffered client frames: DATA is written to the PTY; RESIZE resizes the session
+/// unless this is a `mirror` client (mirror clients never change the session size).
 async fn process_client_frames(
     in_buf: &mut Vec<u8>,
     session: &crate::pty::PtySession,
+    mirror: bool,
     write_tx: &mpsc::Sender<Vec<u8>>,
 ) -> bool {
     let mut coalesced_input = Vec::new();
@@ -694,7 +724,7 @@ async fn process_client_frames(
                     coalesced_input.extend_from_slice(payload);
                 }
             }
-            PTY_FRAME_RESIZE => {
+            PTY_FRAME_RESIZE if !mirror => {
                 if let Some((cols, rows, xpixel, ypixel)) = decode_pty_resize(payload)
                     && let Some(seq) = session.resize(cols, rows, xpixel, ypixel)
                 {
@@ -729,7 +759,6 @@ async fn process_client_frames(
 mod tests {
     use super::*;
     use velterm_core::model::{Group, Session};
-    use velterm_core::protocol::encode_pty_resize;
     use std::collections::HashMap;
     use std::path::Path;
     use std::process::{Command as StdCommand, Stdio};
@@ -1438,6 +1467,7 @@ mod tests {
                 rows: 24,
                 xpixel: 640,
                 ypixel: 384,
+                mirror: false,
             })
             .unwrap();
             req_line.push(b'\n');
@@ -1484,6 +1514,7 @@ mod tests {
                 rows: 24,
                 xpixel: 640,
                 ypixel: 384,
+                mirror: false,
             })
             .unwrap();
             req_line.push(b'\n');
@@ -1607,6 +1638,203 @@ mod tests {
             st_after_kill.find_session(&sess.id).map(|s| s.status),
             Some(SessionStatus::Dead)
         );
+
+        server.shutdown().await;
+    }
+
+    type FrameReader = tokio::net::unix::OwnedReadHalf;
+
+    /// Opens an attach stream by writing `attach_json` verbatim as the request line.
+    async fn open_attach(
+        sock_path: &Path,
+        attach_json: &[u8],
+    ) -> (FrameReader, tokio::net::unix::OwnedWriteHalf) {
+        let stream = tokio::net::UnixStream::connect(sock_path)
+            .await
+            .expect("connect attach");
+        let (read, mut write) = stream.into_split();
+        let mut line = attach_json.to_vec();
+        line.push(b'\n');
+        write.write_all(&line).await.unwrap();
+        (read, write)
+    }
+
+    /// Reads frames into `frames` until `done(frames)` holds (3 s deadline).
+    async fn read_frames_until(
+        read: &mut FrameReader,
+        buf: &mut Vec<u8>,
+        frames: &mut Vec<(u8, Vec<u8>)>,
+        what: &str,
+        done: impl Fn(&[(u8, Vec<u8>)]) -> bool,
+    ) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        let mut tmp = [0u8; 4096];
+        while !done(frames) {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            assert!(!left.is_zero(), "timed out waiting for {what}; frames: {frames:?}");
+            let Ok(res) = tokio::time::timeout(left, read.read(&mut tmp)).await else {
+                continue;
+            };
+            let n = res.expect("attach read");
+            assert!(n > 0, "attach stream closed while waiting for {what}");
+            buf.extend_from_slice(&tmp[..n]);
+            drain_pty_frames(buf, |tag, payload| {
+                frames.push((tag, payload.to_vec()));
+                true
+            })
+            .unwrap();
+        }
+    }
+
+    fn data_text(frames: &[(u8, Vec<u8>)]) -> String {
+        frames
+            .iter()
+            .filter(|(tag, _)| *tag == PTY_FRAME_DATA)
+            .map(|(_, p)| String::from_utf8_lossy(p).into_owned())
+            .collect()
+    }
+
+    fn size_frames(frames: &[(u8, Vec<u8>)]) -> Vec<(u16, u16)> {
+        frames
+            .iter()
+            .filter(|(tag, _)| *tag == PTY_FRAME_RESIZE)
+            .map(|(_, p)| {
+                let (c, r, _, _) = decode_pty_resize(p).expect("8-byte size payload");
+                (c, r)
+            })
+            .collect()
+    }
+
+    fn attach_json(session_id: &str, cols: u16, rows: u16, mirror: bool) -> Vec<u8> {
+        serde_json::to_vec(&Request::Attach {
+            host_id: None,
+            session_id: session_id.to_owned(),
+            cols,
+            rows,
+            xpixel: 0,
+            ypixel: 0,
+            mirror,
+        })
+        .unwrap()
+    }
+
+    async fn wait_session_size(session: &crate::pty::PtySession, cols: u16, rows: u16) {
+        let want = ((cols as usize, rows as usize), (cols, rows));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while session.term_and_winsize() != want && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(session.term_and_winsize(), want, "Term / TIOCGWINSZ size");
+    }
+
+    #[tokio::test]
+    async fn ipc_mirror_attach_keeps_session_size_and_streams_size_frames() {
+        let server = TestServer::start("pty-mirror");
+        let mut client = TestClient::connect(&server.sock_path).await;
+        let Response::Session(sess) = client
+            .send(&Request::CreateSession {
+                host_id: None,
+                name: Some("mirror-sh".to_owned()),
+                tool: Some("shell".to_owned()),
+                directory: Some("/tmp".to_owned()),
+                group_id: None,
+                prompt: Some("printf 'mirror_ready\\n'; exec cat".to_owned()),
+                saved_prompt: None,
+                worktree: false,
+            })
+            .await
+        else {
+            panic!("expected Session on CreateSession");
+        };
+        let session = server.pty.get(&sess.id).expect("live PTY session");
+
+        // 1) A normal (desktop) client sets the session to a known size.
+        let (mut desk_read, mut desk_write) =
+            open_attach(&server.sock_path, &attach_json(&sess.id, 100, 30, false)).await;
+        let (mut desk_buf, mut desk_frames) = (Vec::new(), Vec::new());
+        read_frames_until(&mut desk_read, &mut desk_buf, &mut desk_frames, "desk replay", |f| {
+            data_text(f).contains("mirror_ready")
+        })
+        .await;
+        wait_session_size(&session, 100, 30).await;
+
+        // 2) A mirror client asking for 50x10 leaves the session at 100x30 and is told so
+        //    in its very first frame, ahead of the replay.
+        let (mut mir_read, mut mir_write) =
+            open_attach(&server.sock_path, &attach_json(&sess.id, 50, 10, true)).await;
+        let (mut mir_buf, mut mir_frames) = (Vec::new(), Vec::new());
+        read_frames_until(&mut mir_read, &mut mir_buf, &mut mir_frames, "mirror replay", |f| {
+            data_text(f).contains("mirror_ready")
+        })
+        .await;
+        assert_eq!(mir_frames[0].0, PTY_FRAME_RESIZE, "first mirror frame: {mir_frames:?}");
+        assert_eq!(size_frames(&mir_frames), vec![(100, 30)]);
+        wait_session_size(&session, 100, 30).await;
+
+        // 3) Mirror resize frames are ignored; mirror input reaches the PTY like any client's.
+        let mut out = Vec::new();
+        encode_pty_resize(&mut out, 40, 12, 0, 0);
+        encode_pty_frame(&mut out, PTY_FRAME_DATA, b"typed_on_phone\n");
+        mir_write.write_all(&out).await.unwrap();
+        read_frames_until(&mut desk_read, &mut desk_buf, &mut desk_frames, "mirror input", |f| {
+            data_text(f).contains("typed_on_phone")
+        })
+        .await;
+        read_frames_until(&mut mir_read, &mut mir_buf, &mut mir_frames, "mirror echo", |f| {
+            data_text(f).contains("typed_on_phone")
+        })
+        .await;
+        wait_session_size(&session, 100, 30).await;
+        assert_eq!(size_frames(&mir_frames), vec![(100, 30)]);
+
+        // 4) Another normal client attaches with old-style JSON (no `mirror` field): it still
+        //    resizes the session as before, and the mirror client is told the new size.
+        let (mut old_read, _old_write) = open_attach(
+            &server.sock_path,
+            format!(r#"{{"cmd":"attach","session_id":"{}","cols":90,"rows":20}}"#, sess.id)
+                .as_bytes(),
+        )
+        .await;
+        let (mut old_buf, mut old_frames) = (Vec::new(), Vec::new());
+        read_frames_until(&mut old_read, &mut old_buf, &mut old_frames, "old replay", |f| {
+            data_text(f).contains("typed_on_phone")
+        })
+        .await;
+        wait_session_size(&session, 90, 20).await;
+        read_frames_until(&mut mir_read, &mut mir_buf, &mut mir_frames, "size 90x20", |f| {
+            size_frames(f).contains(&(90, 20))
+        })
+        .await;
+
+        // 5) The desktop resizes and then types: the mirror sees the new size before the
+        //    output that follows it.
+        let mut out = Vec::new();
+        encode_pty_resize(&mut out, 110, 32, 0, 0);
+        encode_pty_frame(&mut out, PTY_FRAME_DATA, b"after_resize\n");
+        desk_write.write_all(&out).await.unwrap();
+        read_frames_until(&mut mir_read, &mut mir_buf, &mut mir_frames, "after_resize", |f| {
+            data_text(f).contains("after_resize")
+        })
+        .await;
+        wait_session_size(&session, 110, 32).await;
+        assert_eq!(size_frames(&mir_frames), vec![(100, 30), (90, 20), (110, 32)]);
+        let resize_at = mir_frames
+            .iter()
+            .position(|(t, p)| *t == PTY_FRAME_RESIZE && decode_pty_resize(p).unwrap().0 == 110)
+            .unwrap();
+        let output_at = mir_frames
+            .iter()
+            .position(|(t, p)| *t == PTY_FRAME_DATA && p.windows(12).any(|w| w == b"after_resize"))
+            .unwrap();
+        assert!(resize_at < output_at, "size frame must precede later output: {mir_frames:?}");
+
+        // Normal clients never receive size frames.
+        read_frames_until(&mut desk_read, &mut desk_buf, &mut desk_frames, "desk echo", |f| {
+            data_text(f).contains("after_resize")
+        })
+        .await;
+        assert!(size_frames(&desk_frames).is_empty());
+        assert!(size_frames(&old_frames).is_empty());
 
         server.shutdown().await;
     }
@@ -1789,6 +2017,7 @@ mod tests {
             rows: 24,
             xpixel: 640,
             ypixel: 384,
+            mirror: false,
         })
         .unwrap();
         req_line.push(b'\n');

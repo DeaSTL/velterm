@@ -1772,6 +1772,7 @@ fn attach_native_pty(host_id: Option<String>, session_id: &str) -> Result<()> {
         rows,
         xpixel,
         ypixel,
+        mirror: false,
     };
     let mut line = serde_json::to_vec(&req)?;
     line.push(b'\n');

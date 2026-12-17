@@ -350,6 +350,12 @@ impl RemoteManager {
 
     /// Streams a remote `Request::Attach` bidirectionally between the local UI/CLI socket
     /// and a multiplexed `velterm proxy` channel on `host_id`.
+    ///
+    /// `mirror` is forwarded as-is, and the remote daemon's frames (including mirror
+    /// `PTY_FRAME_RESIZE` size frames) are spliced through byte-for-byte. A remote daemon that
+    /// would ignore `mirror` can't be reached here: hosts whose protocol version differs from
+    /// `PROTOCOL_VERSION` (v4 added mirror) are held in `VersionMismatch` and never go online,
+    /// so the attach is refused below with "host ... is offline (remote veltermd protocol ...)".
     #[allow(clippy::too_many_arguments)]
     pub async fn proxy_attach<R, W>(
         &self,
@@ -359,6 +365,7 @@ impl RemoteManager {
         rows: u16,
         xpixel: u16,
         ypixel: u16,
+        mirror: bool,
         mut local_read: R,
         mut local_write: W,
         pre_buf: Vec<u8>,
@@ -417,6 +424,7 @@ impl RemoteManager {
             rows,
             xpixel,
             ypixel,
+            mirror,
         };
         let Ok(mut line) = serde_json::to_vec(&attach_req) else {
             send_pty_error(&mut local_write, "failed to serialize attach request").await;

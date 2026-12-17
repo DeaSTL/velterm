@@ -6,7 +6,8 @@
 //! - In-memory `alacritty_terminal::Term` (2000-line scrollback) per live session for instant `read_pane`,
 //!   zero-fork status classification, and seamless client attach/detach state replay
 //! - Authoritative single-responder VT100/xterm queries (`DA1`/`DA2`/`DSR`/`DECRQM`/`XTVERSION`/`XTGETTCAP`/`CSI 18 t`/`?2048`),
-//!   plus headless `OSC 10/11` and `CSI 14 t` fallback when no UI client is attached
+//!   plus headless `OSC 10/11` and `CSI 14 t` / `CSI 16 t` fallback when no UI client is attached
+//!   (mirror clients don't answer terminal queries, so they don't count as UI clients here)
 //! - Zero-fork foreground process lookup via `tcgetpgrp` + `/proc/<pgid>/comm`
 
 use velterm_core::vt_shim::{VtShimEvent, VtStreamShim};
@@ -462,7 +463,8 @@ impl PtyInner {
     }
 
     fn drain_replies(&self, dst: &mut Vec<u8>) {
-        let has_clients = !self.clients.is_empty();
+        // Mirror clients never answer terminal queries, so only non-mirror clients count.
+        let has_ui_clients = self.clients.iter().any(|(_, ch)| !ch.mirror);
         // Authoritative daemon replies (DA1/DA2/DSR/DECRQM/XTVERSION/XTGETTCAP/CSI 18t/?2048)
         // are ALWAYS emitted once by the daemon regardless of attached client count.
         if let Ok(mut rep) = self.vt_replies.lock()
@@ -471,12 +473,13 @@ impl PtyInner {
             dst.extend_from_slice(&rep);
             rep.clear();
         }
-        // Headless-only fallback replies (OSC 10/11 default dark theme, CSI 14 t pixel size)
-        // are only emitted when no UI client is attached (attached UI clients answer live).
+        // Headless-only fallback replies (OSC 10/11 default dark theme, CSI 14 t / CSI 16 t
+        // pixel sizes) are only emitted when no non-mirror UI client is attached (attached UI
+        // clients answer live; mirror clients don't answer at all).
         if let Ok(mut rep) = self.headless_replies.lock()
             && !rep.is_empty()
         {
-            if !has_clients {
+            if !has_ui_clients {
                 dst.extend_from_slice(&rep);
             }
             rep.clear();
@@ -2497,6 +2500,36 @@ mod tests {
         assert!(headless_str.contains("\x1b]10;rgb:e6e6/eded/f3f3"));
         assert!(headless_str.contains("\x1b]11;rgb:0d0d/1111/1717"));
         assert!(headless_str.contains("\x1b[4;384;640t"));
+    }
+
+    #[test]
+    fn headless_fallbacks_ignore_mirror_clients() {
+        let query = b"\x1b]10;?\x07\x1b]11;?\x07\x1b[14t\x1b[16t\x1b[c";
+        let mut inner = make_test_inner(80, 24);
+
+        // Only a mirror client attached: the daemon answers as if headless.
+        inner.clients.push((1, ClientChannel::new(true)));
+        inner.feed_pty_bytes(query);
+        let mut out = Vec::new();
+        inner.drain_replies(&mut out);
+        let mirror_only = String::from_utf8(out).unwrap();
+        assert!(mirror_only.contains("\x1b]10;rgb:e6e6/eded/f3f3"), "{mirror_only:?}");
+        assert!(mirror_only.contains("\x1b]11;rgb:0d0d/1111/1717"), "{mirror_only:?}");
+        assert!(mirror_only.contains("\x1b[4;384;640t"), "{mirror_only:?}");
+        assert!(mirror_only.contains("\x1b[6;16;8t"), "{mirror_only:?}");
+        assert!(mirror_only.contains("\x1b[?6c"), "{mirror_only:?}");
+
+        // A normal client attached too: it answers, so the fallbacks stay silent.
+        inner.clients.push((2, ClientChannel::new(false)));
+        inner.feed_pty_bytes(query);
+        let mut out = Vec::new();
+        inner.drain_replies(&mut out);
+        let with_ui = String::from_utf8(out).unwrap();
+        assert!(!with_ui.contains("\x1b]1"), "{with_ui:?}");
+        assert!(!with_ui.contains("\x1b[4;"), "{with_ui:?}");
+        assert!(!with_ui.contains("\x1b[6;"), "{with_ui:?}");
+        // Always-on replies are unaffected.
+        assert!(with_ui.contains("\x1b[?6c"), "{with_ui:?}");
     }
 
     #[test]

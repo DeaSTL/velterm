@@ -1840,6 +1840,84 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ipc_mirror_client_does_not_suppress_headless_query_replies() {
+        // `cat` echoes the OSC 11 query typed into it back out as real output; any reply the
+        // daemon writes to the PTY is then echoed by the tty and shows up in the stream.
+        const REPLY: &str = "0d0d/1111/1717";
+        let server = TestServer::start("pty-mirror-query");
+        let mut client = TestClient::connect(&server.sock_path).await;
+        let Response::Session(sess) = client
+            .send(&Request::CreateSession {
+                host_id: None,
+                name: Some("mirror-query".to_owned()),
+                tool: Some("shell".to_owned()),
+                directory: Some("/tmp".to_owned()),
+                group_id: None,
+                prompt: Some("printf 'query_ready\\n'; exec cat".to_owned()),
+                saved_prompt: None,
+                worktree: false,
+            })
+            .await
+        else {
+            panic!("expected Session on CreateSession");
+        };
+
+        // 1) Only a mirror client attached: the daemon answers OSC 11 itself.
+        let (mut mir_read, mut mir_write) =
+            open_attach(&server.sock_path, &attach_json(&sess.id, 80, 24, true)).await;
+        let (mut mir_buf, mut mir_frames) = (Vec::new(), Vec::new());
+        read_frames_until(&mut mir_read, &mut mir_buf, &mut mir_frames, "ready", |f| {
+            data_text(f).contains("query_ready")
+        })
+        .await;
+        let mut out = Vec::new();
+        encode_pty_frame(&mut out, PTY_FRAME_DATA, b"\x1b]11;?\x07\n");
+        mir_write.write_all(&out).await.unwrap();
+        read_frames_until(&mut mir_read, &mut mir_buf, &mut mir_frames, "OSC 11 reply", |f| {
+            data_text(f).contains(REPLY)
+        })
+        .await;
+        // The reply sits in `cat`'s line buffer; flush it out so it can't leak into step 2.
+        let mut out = Vec::new();
+        encode_pty_frame(&mut out, PTY_FRAME_DATA, b"\n");
+        mir_write.write_all(&out).await.unwrap();
+        read_frames_until(&mut mir_read, &mut mir_buf, &mut mir_frames, "flushed reply", |f| {
+            data_text(f).matches(REPLY).count() >= 2
+        })
+        .await;
+
+        // 2) A normal client attached as well: it is the responder, so the daemon stays silent.
+        let (mut desk_read, _desk_write) =
+            open_attach(&server.sock_path, &attach_json(&sess.id, 80, 24, false)).await;
+        let (mut desk_buf, mut desk_frames) = (Vec::new(), Vec::new());
+        read_frames_until(&mut desk_read, &mut desk_buf, &mut desk_frames, "desk replay", |f| {
+            data_text(f).contains("query_ready")
+        })
+        .await;
+        mir_frames.clear();
+        let mut out = Vec::new();
+        encode_pty_frame(&mut out, PTY_FRAME_DATA, b"second_query\x1b]11;?\x07\n");
+        mir_write.write_all(&out).await.unwrap();
+        read_frames_until(&mut mir_read, &mut mir_buf, &mut mir_frames, "second query", |f| {
+            data_text(f).matches("second_query").count() >= 2
+        })
+        .await;
+        // Give a (wrongly) written reply time to come back through the tty before the marker.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let mut out = Vec::new();
+        encode_pty_frame(&mut out, PTY_FRAME_DATA, b"query_marker\n");
+        mir_write.write_all(&out).await.unwrap();
+        read_frames_until(&mut mir_read, &mut mir_buf, &mut mir_frames, "marker", |f| {
+            data_text(f).matches("query_marker").count() >= 2
+        })
+        .await;
+        let text = data_text(&mir_frames);
+        assert!(!text.contains(REPLY), "daemon answered with a UI client attached: {text:?}");
+
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn ipc_get_diff_on_temporary_git_repo() {
         let server = TestServer::start("git-diff");
         let repo_dir = server.dir.path().join("repo");

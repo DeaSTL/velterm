@@ -203,6 +203,9 @@ pub enum Request {
     /// `cols`/`rows`/pixels are ignored, as are its `PTY_FRAME_RESIZE` frames) and sends it
     /// daemon -> client `PTY_FRAME_RESIZE` frames with the session's size, first before the
     /// replay and then on every size change. Input `PTY_FRAME_DATA` frames work as usual.
+    /// Mirror clients must not answer terminal queries; the daemon answers as if they were not
+    /// attached (its headless OSC 10/11 and CSI 14 t / 16 t fallbacks stay on while only
+    /// mirror clients are attached, and stay off while any normal client is attached).
     /// `mirror` is omitted from the JSON when false, so older peers see identical requests.
     Attach {
         #[serde(default, skip_serializing_if = "Option::is_none")]

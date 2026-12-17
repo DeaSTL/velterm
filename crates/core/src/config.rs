@@ -8,6 +8,10 @@
 //! [[prompts]]
 //! name = "audit"
 //! body = "Audit the current diff for bugs, edge cases, and missing tests."
+//!
+//! [gateway]
+//! enabled = false
+//! port = 7681
 //! ```
 
 use crate::store::uid_tmp_dir;
@@ -39,6 +43,24 @@ pub struct HostConfig {
     pub ssh_args: Vec<String>,
 }
 
+pub const DEFAULT_GATEWAY_PORT: u16 = 7681;
+
+/// `[gateway]`: TCP listener on this machine's Tailscale addresses for remote clients.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GatewayConfig {
+    pub enabled: bool,
+    pub port: u16,
+}
+
+impl Default for GatewayConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            port: DEFAULT_GATEWAY_PORT,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserConfig {
     pub notifications: bool,
@@ -47,6 +69,8 @@ pub struct UserConfig {
     pub prompts: Vec<SavedPrompt>,
     #[serde(default)]
     pub hosts: Vec<HostConfig>,
+    #[serde(default)]
+    pub gateway: GatewayConfig,
 }
 
 impl Default for UserConfig {
@@ -57,6 +81,7 @@ impl Default for UserConfig {
             default_tool: None,
             prompts: Vec::new(),
             hosts: Vec::new(),
+            gateway: GatewayConfig::default(),
         }
     }
 }
@@ -88,6 +113,7 @@ pub fn parse_config(text: &str) -> UserConfig {
         PromptItem,
         HostItem,
         Opacity,
+        Gateway,
         Other,
     }
     let mut sec = Section::Root;
@@ -169,6 +195,7 @@ pub fn parse_config(text: &str) -> UserConfig {
                 "[prompts]" => Section::PromptsTable,
                 "[[hosts]]" | "[[machines]]" => Section::HostItem,
                 "[opacity]" => Section::Opacity,
+                "[gateway]" => Section::Gateway,
                 _ => Section::Other,
             };
             continue;
@@ -260,6 +287,26 @@ pub fn parse_config(text: &str) -> UserConfig {
                 }
                 _ => {
                     eprintln!("velterm: config.toml: unknown [[hosts]] key `{key}`");
+                }
+            },
+            Section::Gateway => match key {
+                "enabled" => {
+                    if let Some(b) = parse_bool(&value) {
+                        cfg.gateway.enabled = b;
+                    } else {
+                        eprintln!(
+                            "velterm: config.toml: invalid boolean for `gateway.enabled`: {value:?}"
+                        );
+                    }
+                }
+                "port" => match value.trim().parse::<u16>() {
+                    Ok(port) if port != 0 => cfg.gateway.port = port,
+                    _ => {
+                        eprintln!("velterm: config.toml: invalid `gateway.port`: {value:?}");
+                    }
+                },
+                _ => {
+                    eprintln!("velterm: config.toml: unknown [gateway] key `{key}`");
                 }
             },
             // `[opacity]` is managed directly by `vellum::opacity::load_opacity` / `save_opacity`.
@@ -764,5 +811,50 @@ Host pi-home
 "#;
         let aliases = parse_ssh_config_hosts(ssh_cfg);
         assert_eq!(aliases, vec!["gpu-box", "dev-linux", "pi-home"]);
+    }
+
+    #[test]
+    fn gateway_defaults_to_disabled_on_7681() {
+        let cfg = parse_config("notifications = true\n");
+        assert_eq!(cfg.gateway, GatewayConfig::default());
+        assert!(!cfg.gateway.enabled);
+        assert_eq!(cfg.gateway.port, 7681);
+    }
+
+    #[test]
+    fn parses_gateway_section() {
+        let src = r#"
+notifications = false
+
+[gateway]
+enabled = true # opt in
+port = 9000
+
+[[prompts]]
+name = "after"
+body = "still parsed"
+"#;
+        let cfg = parse_config(src);
+        assert!(!cfg.notifications);
+        assert!(cfg.gateway.enabled);
+        assert_eq!(cfg.gateway.port, 9000);
+        assert_eq!(cfg.prompts.len(), 1);
+        assert_eq!(cfg.prompts[0].name, "after");
+    }
+
+    #[test]
+    fn gateway_bad_values_keep_defaults() {
+        for bad in [
+            "[gateway]\nenabled = maybe\nport = 0\n",
+            "[gateway]\nenabled = \"sure\"\nport = 70000\n",
+            "[gateway]\nport = -1\n",
+            "[gateway]\nport = \"http\"\n",
+        ] {
+            let cfg = parse_config(bad);
+            assert_eq!(cfg.gateway, GatewayConfig::default(), "input: {bad:?}");
+        }
+        // A quoted port is accepted like other quoted scalars in this parser.
+        let cfg = parse_config("[gateway]\nport = \"8123\"\n");
+        assert_eq!(cfg.gateway.port, 8123);
     }
 }

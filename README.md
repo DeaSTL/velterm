@@ -14,6 +14,7 @@ A minimalist, bare-metal AI coding agent manager & terminal built on **`vellum`*
 
 - `crates/core` (`velterm-core`): domain model, built-in CLI catalog (`claude`, `agy`, `opencode`, `codex`, `gemini`, `grok`, `shell`), fast zero-regex status classifier, zero-dep `~/.config/velterm/config.toml` parser, atomic JSON store (`~/.local/state/velterm/state.json`), and Unix JSON-lines + framed binary PTY attach protocol.
 - `crates/daemon` (`velterm-daemon` -> **`veltermd`**): single-instance Unix socket (`$XDG_RUNTIME_DIR/velterm.sock`), native in-daemon PTY multiplexer (`AsyncFd` + `alacritty_terminal` screen/scrollback replay + zero-fork `/proc` foreground process tracking), event-driven status classifier, git worktree spawning (`<repo>-worktrees/<name>`, branch `ag/<name>`) & clean removal, auto-wiring `velterm mcp` into spawned sessions, `notify-send` desktop alerts on `Waiting`/`Finished`/`Errored`, unified git diff collection, fast Claude/Agy session history importer, and async `wait_session`.
+  - Optional tailnet gateway (`[gateway]`, off by default): serves the same protocol over TCP on this machine's Tailscale addresses only (never `0.0.0.0`/`::`). Each connection is checked with `tailscale whois`; only untagged devices owned by the same Tailscale user are served, and they can't quit the daemon, show/hide the window, or add/remove/quit/auth hosts.
 - `crates/ui` (`velterm-ui` -> **`veltermui`**): bare Vulkan 1.3 + Wayland frontend built on **`vellum`** (`../vellum`), featuring a resizable project/session rail with drag-to-reorder & cross-group drop, live embedded VT100/TrueColor terminal over `veltermd`'s binary attach stream, dedicated Vim bottom statusline + command/echo dock, selective per-zone transparency (`:op`), inline full-file git diff review modal (`Ctrl+Shift+D`) with line-anchored comments, and `Monolith` / `Atelier` / `Espresso` / `Paper` themes.
 - `crates/ctl` (`velterm-ctl` -> **`velterm`**): instant CLI launcher & controller, native raw-mode `velterm attach <session>` (`Ctrl+]` to detach), and `velterm mcp` JSON-RPC 2.0 stdio MCP server.
 
@@ -54,6 +55,10 @@ body = "Review git diff for bugs, edge cases, and missing tests."
 [[prompts]]
 name = "tests"
 body = "Run the full test suite and fix any failures."
+
+[gateway]
+enabled = false   # serve veltermd to your own devices over Tailscale
+port = 7681
 ```
 
 ## Quick Usage

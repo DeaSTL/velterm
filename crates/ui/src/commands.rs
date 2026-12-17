@@ -119,6 +119,13 @@ const EX_COMMANDS: &[ExSpec] = &[
         takes_args: false,
     },
     ExSpec {
+        name: "images",
+        aliases: &["img", "media", "gallery"],
+        arg_hint: "",
+        desc: "Browse session images",
+        takes_args: false,
+    },
+    ExSpec {
         name: "kill",
         aliases: &["x"],
         arg_hint: "[session]",
@@ -1113,6 +1120,7 @@ pub enum ExAction {
     PromptActive(String),
     OpenImport(Option<String>),
     OpenDiff,
+    OpenImages,
     Kill(Option<String>),
     Revive(Option<String>),
     Restart(Option<String>),
@@ -1324,6 +1332,7 @@ pub fn parse_ex_command(raw: &str, base_dir: &Path) -> ExAction {
             ExAction::OpenImport(filter)
         }
         "diff" => ExAction::OpenDiff,
+        "images" => ExAction::OpenImages,
         "kill" => ExAction::Kill((!rest.is_empty()).then(|| rest.to_owned())),
         "revive" => ExAction::Revive((!rest.is_empty()).then(|| rest.to_owned())),
         "restart" => ExAction::Restart((!rest.is_empty()).then(|| rest.to_owned())),
@@ -1521,6 +1530,15 @@ fn truncate_detail(s: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_images_command_and_aliases() {
+        let base = Path::new("/tmp");
+        for verb in ["images", ":img", "media", "gallery"] {
+            assert_eq!(parse_ex_command(verb, base), ExAction::OpenImages, "{verb}");
+        }
+        assert_eq!(parse_ex_command("diff", base), ExAction::OpenDiff);
+    }
 
     #[test]
     fn parses_spawn_flags_directories_and_aliases() {

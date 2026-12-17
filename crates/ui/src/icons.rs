@@ -26,6 +26,7 @@ pub enum AgIcon {
     Help = 14,
     Diff = 15,
     Import = 16,
+    Image = 17,
 }
 
 pub fn draw_icon_centered(
@@ -127,6 +128,20 @@ fn build_icon(icon: AgIcon, b: &mut IconBuilder) {
                 false,
             );
         }
+        AgIcon::Image => {
+            // Picture frame with a mountain ridge, as in the images-view mockup.
+            b.rounded_rect(3.0, 4.0, 18.0, 16.0, 2.0, false);
+            b.polyline(
+                &[
+                    (3.0, 16.0),
+                    (8.0, 11.0),
+                    (12.0, 15.0),
+                    (15.0, 12.0),
+                    (21.0, 18.0),
+                ],
+                false,
+            );
+        }
     }
 }
 
@@ -134,7 +149,7 @@ fn build_icon(icon: AgIcon, b: &mut IconBuilder) {
 mod tests {
     use super::*;
 
-    const ALL_ICONS: [AgIcon; 16] = [
+    const ALL_ICONS: [AgIcon; 17] = [
         AgIcon::BrandMark,
         AgIcon::Plus,
         AgIcon::Folder,
@@ -151,6 +166,7 @@ mod tests {
         AgIcon::Help,
         AgIcon::Diff,
         AgIcon::Import,
+        AgIcon::Image,
     ];
 
     #[test]

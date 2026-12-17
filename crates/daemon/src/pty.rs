@@ -6,7 +6,8 @@
 //! - In-memory `alacritty_terminal::Term` (2000-line scrollback) per live session for instant `read_pane`,
 //!   zero-fork status classification, and seamless client attach/detach state replay
 //! - Authoritative single-responder VT100/xterm queries (`DA1`/`DA2`/`DSR`/`DECRQM`/`XTVERSION`/`XTGETTCAP`/`CSI 18 t`/`?2048`),
-//!   plus headless `OSC 10/11` and `CSI 14 t` fallback when no UI client is attached
+//!   plus headless `OSC 10/11` and `CSI 14 t` / `CSI 16 t` fallback when no UI client is attached
+//!   (mirror clients don't answer terminal queries, so they don't count as UI clients here)
 //! - Zero-fork foreground process lookup via `tcgetpgrp` + `/proc/<pgid>/comm`
 
 use velterm_core::vt_shim::{VtShimEvent, VtStreamShim};
@@ -55,6 +56,15 @@ pub struct PtySnapshot {
     pub output_seq: u64,
     pub current_command: Option<String>,
     pub visible_plain: String,
+}
+
+/// A session's terminal size in cells plus (optional, 0 = unknown) pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PtySize {
+    pub cols: u16,
+    pub rows: u16,
+    pub xpixel: u16,
+    pub ypixel: u16,
 }
 
 #[derive(Clone, Copy)]
@@ -214,8 +224,16 @@ fn write_xtgettcap_replies(payload: &[u8], out: &mut Vec<u8>) {
     }
 }
 
+/// One entry in an attached client's queue, kept in PTY output order.
+enum QueueItem {
+    /// Raw PTY output bytes.
+    Bytes(Vec<u8>),
+    /// The session's cols/rows changed (queued for mirror clients only).
+    Size(PtySize),
+}
+
 struct ClientQueueState {
-    chunks: VecDeque<Vec<u8>>,
+    chunks: VecDeque<QueueItem>,
     queued_bytes: usize,
     needs_resync: bool,
     closed: bool,
@@ -224,11 +242,14 @@ struct ClientQueueState {
 struct ClientChannel {
     state: Mutex<ClientQueueState>,
     notify: Notify,
+    /// Mirror clients watch at the session's size and are told about every size change.
+    mirror: bool,
 }
 
 impl ClientChannel {
-    fn new() -> Arc<Self> {
+    fn new(mirror: bool) -> Arc<Self> {
         Arc::new(Self {
+            mirror,
             state: Mutex::new(ClientQueueState {
                 chunks: VecDeque::with_capacity(16),
                 queued_bytes: 0,
@@ -263,9 +284,28 @@ impl ClientChannel {
             return true;
         }
         st.queued_bytes += chunk.len();
-        st.chunks.push_back(chunk.to_vec());
+        st.chunks.push_back(QueueItem::Bytes(chunk.to_vec()));
         self.notify.notify_one();
         true
+    }
+
+    /// Queues a size-change marker behind any output already queued. A client already
+    /// waiting for a resync gets the current size with the resync instead.
+    fn push_size(&self, size: PtySize) {
+        let Ok(mut st) = self.state.lock() else {
+            return;
+        };
+        if st.closed || st.needs_resync {
+            return;
+        }
+        if st.chunks.len() >= CLIENT_MAX_CHUNKS {
+            st.chunks.clear();
+            st.queued_bytes = 0;
+            st.needs_resync = true;
+        } else {
+            st.chunks.push_back(QueueItem::Size(size));
+        }
+        self.notify.notify_one();
     }
 
     fn close(&self) {
@@ -279,8 +319,12 @@ impl ClientChannel {
 pub enum ClientBatch {
     /// Normal coalesced live PTY output bytes.
     Data(Vec<u8>),
-    /// Slow-client overflow resync: full RIS + fresh attach replay snapshot.
-    Resync(Vec<u8>),
+    /// The session's cols/rows changed to this size (mirror clients only). Output after
+    /// this batch is produced at the new size.
+    Size(PtySize),
+    /// Slow-client overflow resync: the session's current size, then full RIS + fresh attach
+    /// replay snapshot rendered at that size.
+    Resync(PtySize, Vec<u8>),
     /// The child PTY process actually exited.
     Exited,
 }
@@ -380,7 +424,8 @@ impl PtyInner {
             || self.rows != rows
             || self.xpixel != xpixel
             || self.ypixel != ypixel;
-        if self.cols != cols || self.rows != rows {
+        let cells_changed = self.cols != cols || self.rows != rows;
+        if cells_changed {
             self.cols = cols;
             self.rows = rows;
             self.term.resize(TermDimensions {
@@ -390,6 +435,14 @@ impl PtyInner {
         }
         self.xpixel = xpixel;
         self.ypixel = ypixel;
+        if cells_changed {
+            // Under the session lock, so mirror clients see the marker before any output
+            // produced at the new size (including the child's SIGWINCH redraw).
+            let size = self.size();
+            for (_, ch) in self.clients.iter().filter(|(_, ch)| ch.mirror) {
+                ch.push_size(size);
+            }
+        }
         if changed && let Ok(mut ws) = self.window_size.lock() {
             *ws = compute_window_size(cols, rows, xpixel, ypixel);
         }
@@ -400,8 +453,18 @@ impl PtyInner {
         }
     }
 
+    fn size(&self) -> PtySize {
+        PtySize {
+            cols: self.cols,
+            rows: self.rows,
+            xpixel: self.xpixel,
+            ypixel: self.ypixel,
+        }
+    }
+
     fn drain_replies(&self, dst: &mut Vec<u8>) {
-        let has_clients = !self.clients.is_empty();
+        // Mirror clients never answer terminal queries, so only non-mirror clients count.
+        let has_ui_clients = self.clients.iter().any(|(_, ch)| !ch.mirror);
         // Authoritative daemon replies (DA1/DA2/DSR/DECRQM/XTVERSION/XTGETTCAP/CSI 18t/?2048)
         // are ALWAYS emitted once by the daemon regardless of attached client count.
         if let Ok(mut rep) = self.vt_replies.lock()
@@ -410,12 +473,13 @@ impl PtyInner {
             dst.extend_from_slice(&rep);
             rep.clear();
         }
-        // Headless-only fallback replies (OSC 10/11 default dark theme, CSI 14 t pixel size)
-        // are only emitted when no UI client is attached (attached UI clients answer live).
+        // Headless-only fallback replies (OSC 10/11 default dark theme, CSI 14 t / CSI 16 t
+        // pixel sizes) are only emitted when no non-mirror UI client is attached (attached UI
+        // clients answer live; mirror clients don't answer at all).
         if let Ok(mut rep) = self.headless_replies.lock()
             && !rep.is_empty()
         {
-            if !has_clients {
+            if !has_ui_clients {
                 dst.extend_from_slice(&rep);
             }
             rep.clear();
@@ -436,6 +500,9 @@ pub struct PtySession {
 pub struct AttachHandle {
     pub initial_replay: Vec<u8>,
     pub in_band_resize_notify: Option<Vec<u8>>,
+    /// For a mirror attach: the session's size the `initial_replay` was rendered at.
+    /// `None` for a normal attach.
+    pub mirror_size: Option<PtySize>,
     channel: Arc<ClientChannel>,
     pub session: Arc<PtySession>,
     client_id: u64,
@@ -458,16 +525,20 @@ impl AttachHandle {
                 if st.needs_resync {
                     do_resync = true;
                 } else if let Some(first) = st.chunks.pop_front() {
-                    st.queued_bytes = st.queued_bytes.saturating_sub(first.len());
-                    let mut batch = first;
+                    let mut batch = match first {
+                        QueueItem::Size(size) => return ClientBatch::Size(size),
+                        QueueItem::Bytes(bytes) => bytes,
+                    };
+                    st.queued_bytes = st.queued_bytes.saturating_sub(batch.len());
+                    // Coalesce following output, stopping at a size marker so it stays ordered.
                     while batch.len() < max_bytes {
-                        let Some(front) = st.chunks.front() else {
+                        let Some(QueueItem::Bytes(front)) = st.chunks.front() else {
                             break;
                         };
                         if !batch.is_empty() && batch.len() + front.len() > max_bytes {
                             break;
                         }
-                        let Some(next) = st.chunks.pop_front() else {
+                        let Some(QueueItem::Bytes(next)) = st.chunks.pop_front() else {
                             break;
                         };
                         st.queued_bytes = st.queued_bytes.saturating_sub(next.len());
@@ -480,8 +551,8 @@ impl AttachHandle {
             }
 
             if do_resync {
-                if let Some(replay) = self.session.build_resync_replay(&self.channel) {
-                    return ClientBatch::Resync(replay);
+                if let Some((size, replay)) = self.session.build_resync_replay(&self.channel) {
+                    return ClientBatch::Resync(size, replay);
                 }
                 return ClientBatch::Exited;
             }
@@ -515,7 +586,7 @@ impl PtySession {
         }
     }
 
-    fn build_resync_replay(&self, channel: &ClientChannel) -> Option<Vec<u8>> {
+    fn build_resync_replay(&self, channel: &ClientChannel) -> Option<(PtySize, Vec<u8>)> {
         let mut g = self.inner.lock().ok()?;
         if g.exited {
             return None;
@@ -533,7 +604,7 @@ impl PtySession {
             out.extend_from_slice(b"\x1b[?1004l");
         }
         out.extend_from_slice(&build_attach_replay(&mut g.term));
-        Some(out)
+        Some((g.size(), out))
     }
 
     pub fn resize(&self, cols: u16, rows: u16, xpixel: u16, ypixel: u16) -> Option<Vec<u8>> {
@@ -661,6 +732,24 @@ impl PtySession {
 
     pub fn has_clients(&self) -> bool {
         self.inner.lock().is_ok_and(|g| !g.clients.is_empty())
+    }
+
+    /// Test probe: `((term cols, term rows), (TIOCGWINSZ cols, rows))`.
+    #[cfg(test)]
+    pub fn term_and_winsize(&self) -> ((usize, usize), (u16, u16)) {
+        let term = self.inner.lock().map_or((0, 0), |g| {
+            (g.term.grid().columns(), g.term.grid().screen_lines())
+        });
+        let mut ws = libc::winsize {
+            ws_row: 0,
+            ws_col: 0,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        unsafe {
+            libc::ioctl(self.master.as_raw_fd(), libc::TIOCGWINSZ, &mut ws);
+        }
+        (term, (ws.ws_col, ws.ws_row))
     }
 
     pub fn request_kill(&self) {
@@ -905,6 +994,10 @@ impl PtyManager {
 
     /// Attaches a client atomically: resizes the PTY, registers the subscriber channel before
     /// releasing the lock (zero missed bytes), and returns the initial screen/scrollback replay.
+    ///
+    /// A `mirror` attach leaves the PTY and screen at their current size (`cols`/`rows`/pixels
+    /// are ignored), renders the replay at that size and returns it in `mirror_size`; the
+    /// client's queue then also carries every later size change.
     pub fn attach(
         &self,
         session_id: &str,
@@ -912,6 +1005,7 @@ impl PtyManager {
         rows: u16,
         xpixel: u16,
         ypixel: u16,
+        mirror: bool,
     ) -> Result<AttachHandle> {
         let session = self
             .get(session_id)
@@ -919,9 +1013,9 @@ impl PtyManager {
         let cols = cols.max(20);
         let rows = rows.max(5);
         let client_id = NEXT_CLIENT_ID.fetch_add(1, Ordering::Relaxed);
-        let channel = ClientChannel::new();
+        let channel = ClientChannel::new(mirror);
 
-        let (initial_replay, in_band_resize_notify) = {
+        let (initial_replay, in_band_resize_notify, mirror_size) = {
             let mut g = session
                 .inner
                 .lock()
@@ -929,11 +1023,26 @@ impl PtyManager {
             if g.exited {
                 bail!("session PTY has exited");
             }
-            let notify = g.resize_inner(cols, rows, xpixel, ypixel);
+            let (notify, mirror_size) = if mirror {
+                (None, Some(g.size()))
+            } else {
+                (g.resize_inner(cols, rows, xpixel, ypixel), None)
+            };
             let replay = build_attach_replay(&mut g.term);
             g.clients.push((client_id, Arc::clone(&channel)));
-            (replay, notify)
+            (replay, notify, mirror_size)
         };
+
+        if mirror {
+            return Ok(AttachHandle {
+                initial_replay,
+                in_band_resize_notify,
+                mirror_size,
+                channel,
+                session,
+                client_id,
+            });
+        }
 
         // Issue TIOCSWINSZ after registering so any SIGWINCH redraw goes directly to the new client.
         let ws = libc::winsize {
@@ -949,6 +1058,7 @@ impl PtyManager {
         Ok(AttachHandle {
             initial_replay,
             in_band_resize_notify,
+            mirror_size,
             channel,
             session,
             client_id,
@@ -2354,7 +2464,7 @@ mod tests {
     fn single_responder_always_answers_da1_dsr_xtversion_and_gates_osc11_to_headless() {
         let mut inner = make_test_inner(80, 24);
         // Simulate an attached UI client.
-        inner.clients.push((1, ClientChannel::new()));
+        inner.clients.push((1, ClientChannel::new(false)));
         inner.feed_pty_bytes(
             b"\x1b[c\x1b[>c\x1b[5n\x1b[6n\x1b[>q\x1b[>0q\x1b[18t\x1b[14t\x1b]11;?\x07",
         );
@@ -2390,6 +2500,36 @@ mod tests {
         assert!(headless_str.contains("\x1b]10;rgb:e6e6/eded/f3f3"));
         assert!(headless_str.contains("\x1b]11;rgb:0d0d/1111/1717"));
         assert!(headless_str.contains("\x1b[4;384;640t"));
+    }
+
+    #[test]
+    fn headless_fallbacks_ignore_mirror_clients() {
+        let query = b"\x1b]10;?\x07\x1b]11;?\x07\x1b[14t\x1b[16t\x1b[c";
+        let mut inner = make_test_inner(80, 24);
+
+        // Only a mirror client attached: the daemon answers as if headless.
+        inner.clients.push((1, ClientChannel::new(true)));
+        inner.feed_pty_bytes(query);
+        let mut out = Vec::new();
+        inner.drain_replies(&mut out);
+        let mirror_only = String::from_utf8(out).unwrap();
+        assert!(mirror_only.contains("\x1b]10;rgb:e6e6/eded/f3f3"), "{mirror_only:?}");
+        assert!(mirror_only.contains("\x1b]11;rgb:0d0d/1111/1717"), "{mirror_only:?}");
+        assert!(mirror_only.contains("\x1b[4;384;640t"), "{mirror_only:?}");
+        assert!(mirror_only.contains("\x1b[6;16;8t"), "{mirror_only:?}");
+        assert!(mirror_only.contains("\x1b[?6c"), "{mirror_only:?}");
+
+        // A normal client attached too: it answers, so the fallbacks stay silent.
+        inner.clients.push((2, ClientChannel::new(false)));
+        inner.feed_pty_bytes(query);
+        let mut out = Vec::new();
+        inner.drain_replies(&mut out);
+        let with_ui = String::from_utf8(out).unwrap();
+        assert!(!with_ui.contains("\x1b]1"), "{with_ui:?}");
+        assert!(!with_ui.contains("\x1b[4;"), "{with_ui:?}");
+        assert!(!with_ui.contains("\x1b[6;"), "{with_ui:?}");
+        // Always-on replies are unaffected.
+        assert!(with_ui.contains("\x1b[?6c"), "{with_ui:?}");
     }
 
     #[test]
@@ -2468,7 +2608,7 @@ mod tests {
 
     #[test]
     fn client_channel_overflow_flags_resync_without_closing() {
-        let ch = ClientChannel::new();
+        let ch = ClientChannel::new(false);
         for _ in 0..(CLIENT_MAX_CHUNKS + 10) {
             assert!(ch.push_chunk(b"hello"));
         }
@@ -2480,10 +2620,45 @@ mod tests {
     }
 
     #[test]
+    fn resize_queues_size_marker_in_order_for_mirror_clients_only() {
+        let mut inner = make_test_inner(80, 24);
+        let mirror = ClientChannel::new(true);
+        let normal = ClientChannel::new(false);
+        inner.clients.push((1, Arc::clone(&mirror)));
+        inner.clients.push((2, Arc::clone(&normal)));
+        for ch in [&mirror, &normal] {
+            assert!(ch.push_chunk(b"before"));
+        }
+        let _ = inner.resize_inner(100, 30, 800, 480);
+        // Pixel-only and same-size resizes don't notify.
+        let _ = inner.resize_inner(100, 30, 1000, 600);
+        let _ = inner.resize_inner(100, 30, 1000, 600);
+        for ch in [&mirror, &normal] {
+            assert!(ch.push_chunk(b"after"));
+        }
+
+        let describe = |ch: &ClientChannel| -> Vec<String> {
+            let st = ch.state.lock().unwrap();
+            st.chunks
+                .iter()
+                .map(|item| match item {
+                    QueueItem::Bytes(b) => String::from_utf8_lossy(b).into_owned(),
+                    QueueItem::Size(s) => {
+                        format!("size {}x{} {}x{}", s.cols, s.rows, s.xpixel, s.ypixel)
+                    }
+                })
+                .collect()
+        };
+        assert_eq!(describe(&mirror), ["before", "size 100x30 800x480", "after"]);
+        assert_eq!(describe(&normal), ["before", "after"]);
+        assert_eq!(mirror.state.lock().unwrap().queued_bytes, 11);
+    }
+
+    #[test]
     fn kitty_keyboard_protocol_negotiation_and_attach_replay() {
         let mut inner = make_test_inner(80, 24);
         // Kitty keyboard queries are authoritative daemon replies even when a UI client is attached.
-        inner.clients.push((1, ClientChannel::new()));
+        inner.clients.push((1, ClientChannel::new(false)));
 
         inner.feed_pty_bytes(b"\x1b[?u");
         let mut out = Vec::new();
@@ -2720,7 +2895,7 @@ mod tests {
     fn csi_16_t_cell_size_query_is_gated_to_headless() {
         let mut inner = make_test_inner(80, 24);
         // Attached client -> CSI 16 t headless fallback must be suppressed.
-        inner.clients.push((1, ClientChannel::new()));
+        inner.clients.push((1, ClientChannel::new(false)));
         inner.feed_pty_bytes(b"\x1b[16t");
         let mut attached_out = Vec::new();
         inner.drain_replies(&mut attached_out);

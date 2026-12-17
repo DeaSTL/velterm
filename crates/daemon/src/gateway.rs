@@ -530,6 +530,7 @@ mod tests {
                 rows: 24,
                 xpixel: 0,
                 ypixel: 0,
+                mirror: true,
             },
             Request::SendKeys {
                 host_id: None,

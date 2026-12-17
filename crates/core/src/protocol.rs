@@ -6,15 +6,31 @@ use crate::model::{
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-pub const PROTOCOL_VERSION: u32 = 3;
+/// Bumped to 4 for mirror attach (`Request::Attach { mirror: true }`): a v3 daemon accepts
+/// the unknown `mirror` field silently and resizes the session, so clients must check
+/// `DaemonStatus::protocol_version >= 4` before sending a mirror attach.
+pub const PROTOCOL_VERSION: u32 = 4;
 pub const IPC_MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
 
 /// Binary PTY attach stream framing (used after `Request::Attach` upgrades a Unix socket).
 /// Wire format: `[tag: u8][len: u32 LE][payload: len bytes]`.
 pub const PTY_FRAME_HEADER_LEN: usize = 5;
+/// Both directions: raw terminal bytes (client -> daemon: PTY input; daemon -> client: output).
 pub const PTY_FRAME_DATA: u8 = 1;
+/// Daemon -> client: the child exited. Payload: exit code as `i32` LE, or empty if unknown.
 pub const PTY_FRAME_EXITED: u8 = 2;
+/// Daemon -> client: attach failed or the stream broke. Payload: UTF-8 message.
 pub const PTY_FRAME_ERROR: u8 = 3;
+/// Session size. Payload: 8 bytes, `[cols: u16 LE][rows: u16 LE][xpixel: u16 LE][ypixel: u16 LE]`
+/// (see [`encode_pty_resize`] / [`decode_pty_resize`]).
+///
+/// - Client -> daemon (normal attach): resize the PTY and the daemon's screen to this size.
+///   Mirror clients' resize frames are ignored.
+/// - Daemon -> client (mirror attach only): the session's current size. Sent once before the
+///   attach replay (which is rendered at that size), again whenever the session's cols/rows
+///   change (always before any output produced at the new size), and before a slow-client
+///   resync replay. `xpixel`/`ypixel` are the session's current pixel size (0 if unknown) and
+///   are informational. Normal (non-mirror) clients never receive this frame.
 pub const PTY_FRAME_RESIZE: u8 = 4;
 pub const PTY_FRAME_MAX_LEN: usize = 4 * 1024 * 1024;
 
@@ -26,6 +42,7 @@ pub fn encode_pty_frame(out: &mut Vec<u8>, tag: u8, payload: &[u8]) {
     out.extend_from_slice(&payload[..len as usize]);
 }
 
+/// Appends a complete `PTY_FRAME_RESIZE` frame (header + 8-byte payload) to `out`.
 pub fn encode_pty_resize(out: &mut Vec<u8>, cols: u16, rows: u16, xpixel: u16, ypixel: u16) {
     let mut payload = [0u8; 8];
     payload[0..2].copy_from_slice(&cols.to_le_bytes());
@@ -35,6 +52,8 @@ pub fn encode_pty_resize(out: &mut Vec<u8>, cols: u16, rows: u16, xpixel: u16, y
     encode_pty_frame(out, PTY_FRAME_RESIZE, &payload);
 }
 
+/// Decodes a `PTY_FRAME_RESIZE` payload into `(cols, rows, xpixel, ypixel)`; `None` unless
+/// the payload is exactly 8 bytes.
 pub fn decode_pty_resize(payload: &[u8]) -> Option<(u16, u16, u16, u16)> {
     if payload.len() != 8 {
         return None;
@@ -177,6 +196,17 @@ pub enum Request {
     /// Subscribe to live `Status` snapshots and `FocusSession` events.
     Watch,
     /// Upgrade this socket into a bidirectional binary PTY attach stream for `session_id`.
+    ///
+    /// A normal attach resizes the session to `cols`x`rows` (last attacher wins).
+    /// With `mirror: true` (protocol v4+), the client watches and types into the session at
+    /// its current size instead: the daemon never resizes the session for it (the requested
+    /// `cols`/`rows`/pixels are ignored, as are its `PTY_FRAME_RESIZE` frames) and sends it
+    /// daemon -> client `PTY_FRAME_RESIZE` frames with the session's size, first before the
+    /// replay and then on every size change. Input `PTY_FRAME_DATA` frames work as usual.
+    /// Mirror clients must not answer terminal queries; the daemon answers as if they were not
+    /// attached (its headless OSC 10/11 and CSI 14 t / 16 t fallbacks stay on while only
+    /// mirror clients are attached, and stay off while any normal client is attached).
+    /// `mirror` is omitted from the JSON when false, so older peers see identical requests.
     Attach {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         host_id: Option<String>,
@@ -187,6 +217,8 @@ pub enum Request {
         xpixel: u16,
         #[serde(default)]
         ypixel: u16,
+        #[serde(default, skip_serializing_if = "is_false")]
+        mirror: bool,
     },
     /// Open or focus `veltermui` (optionally focusing a specific session).
     Show {
@@ -411,6 +443,10 @@ fn default_true_flag() -> bool {
     true
 }
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 impl Request {
     /// Returns the explicitly targeted `host_id` on this request, if any.
     pub fn explicit_host_id(&self) -> Option<&str> {
@@ -589,6 +625,76 @@ mod tests {
         assert_eq!(seen[2], (PTY_FRAME_EXITED, 0i32.to_le_bytes().to_vec()));
         // Trailing partial frame stays intact in buffer.
         assert_eq!(batch_buf, vec![PTY_FRAME_DATA, 10, 0, 0, 0, b'a', b'b']);
+    }
+
+    #[test]
+    fn pty_resize_frame_wire_format_is_exact() {
+        let mut wire = Vec::new();
+        encode_pty_resize(&mut wire, 0x0102, 0x0304, 0x0506, 0x0708);
+        assert_eq!(
+            wire,
+            vec![
+                PTY_FRAME_RESIZE,
+                8,
+                0,
+                0,
+                0,
+                0x02,
+                0x01,
+                0x04,
+                0x03,
+                0x06,
+                0x05,
+                0x08,
+                0x07
+            ]
+        );
+        assert_eq!(
+            decode_pty_resize(&wire[PTY_FRAME_HEADER_LEN..]),
+            Some((0x0102, 0x0304, 0x0506, 0x0708))
+        );
+        assert_eq!(decode_pty_resize(&wire[PTY_FRAME_HEADER_LEN..12]), None);
+        assert_eq!(decode_pty_resize(&[0u8; 9]), None);
+        assert_eq!(decode_pty_resize(&[]), None);
+    }
+
+    #[test]
+    fn attach_mirror_flag_is_optional_and_omitted_when_false() {
+        // Old-style JSON (no `mirror`) still parses, as a normal attach.
+        let old = r#"{"cmd":"attach","session_id":"s1","cols":80,"rows":24}"#;
+        let Request::Attach { mirror, cols, .. } = serde_json::from_str(old).unwrap() else {
+            panic!("expected Attach");
+        };
+        assert!(!mirror);
+        assert_eq!(cols, 80);
+
+        let normal = Request::Attach {
+            host_id: None,
+            session_id: "s1".into(),
+            cols: 80,
+            rows: 24,
+            xpixel: 0,
+            ypixel: 0,
+            mirror: false,
+        };
+        let json = serde_json::to_string(&normal).unwrap();
+        assert!(!json.contains("mirror"), "{json}");
+
+        let mirrored = Request::Attach {
+            host_id: None,
+            session_id: "s1".into(),
+            cols: 80,
+            rows: 24,
+            xpixel: 0,
+            ypixel: 0,
+            mirror: true,
+        };
+        let json = serde_json::to_string(&mirrored).unwrap();
+        assert!(json.contains(r#""mirror":true"#), "{json}");
+        let Request::Attach { mirror, .. } = serde_json::from_str(&json).unwrap() else {
+            panic!("expected Attach");
+        };
+        assert!(mirror);
     }
 
     #[test]

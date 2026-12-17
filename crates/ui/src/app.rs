@@ -1366,7 +1366,10 @@ impl AppState {
                     self.dirty = true;
                 }
             }
-            Response::Pane { .. } | Response::WaitResult { .. } => {}
+            Response::Pane { .. }
+            | Response::WaitResult { .. }
+            | Response::Media { .. }
+            | Response::MediaData { .. } => {}
         }
     }
 
@@ -5607,6 +5610,8 @@ impl AppState {
                     created_at: now_secs().saturating_sub(120),
                     updated_at: now_secs(),
                     host_id: String::new(),
+                    media_count: 0,
+                    media_revision: 0,
                 },
                 Session {
                     id: "s2".into(),
@@ -5623,6 +5628,8 @@ impl AppState {
                     created_at: now_secs().saturating_sub(420),
                     updated_at: now_secs().saturating_sub(15),
                     host_id: String::new(),
+                    media_count: 0,
+                    media_revision: 0,
                 },
                 Session {
                     id: "s3".into(),
@@ -5639,6 +5646,8 @@ impl AppState {
                     created_at: now_secs().saturating_sub(900),
                     updated_at: now_secs().saturating_sub(90),
                     host_id: String::new(),
+                    media_count: 0,
+                    media_revision: 0,
                 },
             ],
             tools: vec![ToolInfo {
@@ -10745,6 +10754,8 @@ mod tests {
             created_at: 0,
             updated_at: 0,
             host_id: String::new(),
+            media_count: 0,
+            media_revision: 0,
         };
         app.status = DaemonStatus {
             sessions: vec![
@@ -10882,6 +10893,8 @@ mod tests {
             created_at: 0,
             updated_at: 0,
             host_id: String::new(),
+            media_count: 0,
+            media_revision: 0,
         };
         app.status = DaemonStatus {
             groups: vec![
@@ -11479,6 +11492,8 @@ mod tests {
                     created_at: 10,
                     updated_at: 20,
                     host_id: LOCAL_HOST_ID.into(),
+                    media_count: 0,
+                    media_revision: 0,
                 },
                 Session {
                     id: "s-gpu".into(),
@@ -11495,6 +11510,8 @@ mod tests {
                     created_at: 11,
                     updated_at: 21,
                     host_id: "gpu".into(),
+                    media_count: 0,
+                    media_revision: 0,
                 },
             ],
             hosts: vec![
@@ -11734,6 +11751,8 @@ mod tests {
             created_at: 1,
             updated_at: 2,
             host_id: String::new(),
+            media_count: 0,
+            media_revision: 0,
         };
         st.sessions.push(mk_sess("s1", "root-live", "", SessionStatus::Idle));
         st.sessions

@@ -156,6 +156,8 @@ enum Command {
     },
     /// Inspect uncommitted git diff for a session's working directory.
     Diff { session: String },
+    /// List images a session referenced (cached by veltermd), newest first.
+    Media { session: String },
     /// Archive or unarchive a session.
     Archive {
         session: String,
@@ -837,6 +839,13 @@ fn build_rpc_request(
             },
             None,
         ),
+        Command::Media { session } => (
+            Request::ListMedia {
+                host_id,
+                session_id: session,
+            },
+            None,
+        ),
         Command::Archive { session, unarchive } => (
             Request::ArchiveSession {
                 host_id,
@@ -1324,6 +1333,39 @@ fn print_response(resp: &Response, as_json: bool, quiet: bool) {
             for e in entries {
                 println!("{e}");
             }
+        }
+        Response::Media { items, .. } => {
+            if quiet {
+                for m in items {
+                    println!("{}", m.id);
+                }
+                return;
+            }
+            if items.is_empty() {
+                println!("(no media)");
+            }
+            let now = now_secs();
+            for m in items {
+                let origin = match (m.path.is_empty(), m.tool.as_deref()) {
+                    (false, _) => shorten_home(&m.path),
+                    (true, Some(tool)) => format!("<{tool} result>"),
+                    (true, None) => "<inline image>".to_owned(),
+                };
+                println!(
+                    "#{:<4} {} {:>5}x{:<5} {:>9}  {:<10} {}  {}",
+                    m.seq,
+                    &m.id[..m.id.len().min(12)],
+                    m.width,
+                    m.height,
+                    m.bytes,
+                    m.mime.trim_start_matches("image/"),
+                    format_age(m.first_seen, now),
+                    origin
+                );
+            }
+        }
+        Response::MediaData { id, bytes, .. } => {
+            println!("{id}: {bytes} bytes");
         }
     }
 }
@@ -2080,6 +2122,8 @@ mod tests {
                 created_at: 0,
                 updated_at: 0,
                 host_id: String::new(),
+                media_count: 0,
+                media_revision: 0,
             },
             Session {
                 id: "s2".into(),
@@ -2096,6 +2140,8 @@ mod tests {
                 created_at: 0,
                 updated_at: 0,
                 host_id: "linux-box".into(),
+                media_count: 0,
+                media_revision: 0,
             },
         ];
 

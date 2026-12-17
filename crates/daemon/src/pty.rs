@@ -39,6 +39,10 @@ const DEFAULT_COLS: u16 = 120;
 const DEFAULT_ROWS: u16 = 36;
 const SCROLLBACK_LINES: usize = 2000;
 const REPLAY_MAX_SCROLLBACK: usize = 1000;
+/// Most scrollback rows a media scan looks back over (beyond the visible screen).
+const MEDIA_MAX_SCROLLBACK: usize = 1000;
+/// Most extra rows walked upwards to find the start of a soft-wrapped line.
+const MEDIA_MAX_WRAP_BACKTRACK: i32 = 64;
 const CLIENT_MAX_CHUNKS: usize = 256;
 const CLIENT_MAX_QUEUED_BYTES: usize = 2 * 1024 * 1024;
 const READER_MAX_READS_PER_TICK: usize = 8;
@@ -343,6 +347,9 @@ struct PtyInner {
     xpixel: u16,
     ypixel: u16,
     output_seq: u64,
+    /// Upper bound on rows scrolled into scrollback since the last media scan
+    /// (newlines plus long-line wraps fed since then).
+    media_rows_hint: u64,
     exited: bool,
     exit_code: Option<i32>,
     clients: Vec<(u64, Arc<ClientChannel>)>,
@@ -350,6 +357,9 @@ struct PtyInner {
 
 impl PtyInner {
     fn feed_pty_bytes(&mut self, chunk: &[u8]) {
+        let newlines = chunk.iter().filter(|&&b| b == b'\n').count() as u64;
+        let wraps = chunk.len() as u64 / u64::from(self.cols.max(1));
+        self.media_rows_hint = self.media_rows_hint.saturating_add(newlines + wraps);
         let term = &mut self.term;
         let processor = &mut self.processor;
         let sync_active = &mut self.sync_active;
@@ -451,6 +461,19 @@ impl PtyInner {
         } else {
             None
         }
+    }
+
+    fn take_media_lines(&mut self, keep: fn(&str) -> bool) -> Vec<String> {
+        let back = std::mem::take(&mut self.media_rows_hint);
+        let history = if self.term.mode().contains(TermMode::ALT_SCREEN) {
+            0
+        } else {
+            self.term.grid().history_size()
+        };
+        let back = usize::try_from(back)
+            .unwrap_or(usize::MAX)
+            .min(MEDIA_MAX_SCROLLBACK);
+        grid_logical_lines(self.term.grid(), history, back, keep)
     }
 
     fn size(&self) -> PtySize {
@@ -718,6 +741,30 @@ impl PtySession {
         capture_screen_lines(&g.term, lines.clamp(1, 2000), ansi)
     }
 
+    /// Logical lines (soft-wrapped rows joined, OSC 8 link targets appended) that `keep`
+    /// accepts, from the visible screen plus the scrollback rows that may have scrolled in
+    /// since the previous call (bounded by `MEDIA_MAX_SCROLLBACK`).
+    pub fn media_lines(&self, keep: fn(&str) -> bool) -> Vec<String> {
+        self.inner
+            .lock()
+            .map(|mut g| g.take_media_lines(keep))
+            .unwrap_or_default()
+    }
+
+    /// Processes whose cwd relative paths resolve against: the foreground process group
+    /// leader, then the session's own child.
+    pub fn cwd_pids(&self) -> Vec<i32> {
+        let pgid = unsafe { libc::tcgetpgrp(self.master.as_raw_fd()) };
+        let mut pids = Vec::with_capacity(2);
+        if pgid > 0 {
+            pids.push(pgid);
+        }
+        if self.child_pid > 0 && self.child_pid != pgid {
+            pids.push(self.child_pid);
+        }
+        pids
+    }
+
     pub fn bracketed_paste_active(&self) -> bool {
         self.inner
             .lock()
@@ -954,6 +1001,7 @@ impl PtyManager {
                 xpixel: 0,
                 ypixel: 0,
                 output_seq: 0,
+                media_rows_hint: 0,
                 exited: false,
                 exit_code: None,
                 clients: Vec::new(),
@@ -1126,6 +1174,17 @@ impl PtyManager {
 
     pub fn snapshot(&self, session_id: &str) -> Option<PtySnapshot> {
         Some(self.get(session_id)?.snapshot())
+    }
+
+    /// Candidate lines for media detection and the pids to resolve relative paths with
+    /// (see `PtySession::media_lines` / `cwd_pids`).
+    pub fn media_scan(&self, session_id: &str, keep: fn(&str) -> bool) -> Option<(Vec<String>, Vec<i32>)> {
+        let session = self.get(session_id)?;
+        let lines = session.media_lines(keep);
+        if lines.is_empty() {
+            return None;
+        }
+        Some((lines, session.cwd_pids()))
     }
 
     pub fn child_pid(&self, session_id: &str) -> Option<i32> {
@@ -2026,6 +2085,80 @@ fn row_to_plain(row: &Row<Cell>, cols: usize) -> String {
     s
 }
 
+/// Appends a row's text to `out` (trailing spaces trimmed when `trim`) and records distinct
+/// OSC 8 hyperlink targets in `links`.
+fn append_row_text(out: &mut String, links: &mut Vec<String>, row: &Row<Cell>, cols: usize, trim: bool) {
+    let start = out.len();
+    for col in 0..cols.min(row.len()) {
+        let cell = &row[Column(col)];
+        if cell
+            .flags
+            .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+        {
+            continue;
+        }
+        out.push(cell_display_char(cell.c));
+        if let Some(zw) = cell.zerowidth() {
+            out.extend(zw.iter());
+        }
+        if let Some(link) = cell.hyperlink()
+            && !links.iter().any(|l| l == link.uri())
+        {
+            links.push(link.uri().to_owned());
+        }
+    }
+    if trim {
+        let keep = out[start..].trim_end_matches(' ').len();
+        out.truncate(start + keep);
+    }
+}
+
+/// Logical lines from row `-back` (moved up to the start of a wrapped line) to the bottom of
+/// the screen, keeping those `keep` accepts. `history` bounds how far up rows exist.
+fn grid_logical_lines(
+    grid: &Grid<Cell>,
+    history: usize,
+    back: usize,
+    keep: fn(&str) -> bool,
+) -> Vec<String> {
+    let rows = grid.screen_lines() as i32;
+    let cols = grid.columns();
+    if rows == 0 || cols == 0 {
+        return Vec::new();
+    }
+    let top = -(history.min(i32::MAX as usize) as i32);
+    let mut start = -(back.min(history) as i32);
+    let mut walked = 0;
+    while start > top
+        && walked < MEDIA_MAX_WRAP_BACKTRACK
+        && row_wraps_into_next(&grid[Line(start - 1)], &grid[Line(start)], cols)
+    {
+        start -= 1;
+        walked += 1;
+    }
+    let mut out = Vec::new();
+    let mut text = String::new();
+    let mut links: Vec<String> = Vec::new();
+    for idx in start..rows {
+        let row = &grid[Line(idx)];
+        let wraps = idx + 1 < rows && row_wraps_into_next(row, &grid[Line(idx + 1)], cols);
+        append_row_text(&mut text, &mut links, row, cols, !wraps);
+        if wraps {
+            continue;
+        }
+        for link in links.drain(..) {
+            text.push(' ');
+            text.push_str(&link);
+        }
+        if keep(&text) {
+            out.push(std::mem::take(&mut text));
+        } else {
+            text.clear();
+        }
+    }
+    out
+}
+
 fn grid_visible_plain(grid: &Grid<Cell>) -> String {
     let rows = grid.screen_lines();
     let cols = grid.columns();
@@ -2224,6 +2357,7 @@ mod tests {
             xpixel,
             ypixel,
             output_seq: 0,
+            media_rows_hint: 0,
             exited: false,
             exit_code: None,
             clients: Vec::new(),
@@ -2365,6 +2499,38 @@ mod tests {
         assert!(final_plain.contains("hello-velterm"));
         assert!(sess.capture_pane(20, false).contains("hello-velterm"));
         assert!(!mgr.is_live("s1"));
+    }
+
+    #[test]
+    fn media_lines_join_wraps_include_scrolled_rows_and_links_once() {
+        let keep = crate::media::paths::line_may_reference_image;
+        let mut inner = make_test_inner(20, 4);
+        // A 33-char path soft-wraps over two 20-column rows.
+        inner.feed_pty_bytes(b"saved /tmp/abcdefghij/klmnopq/shot.png\r\n");
+        // Scroll it off the 4-row screen into scrollback.
+        for i in 0..6 {
+            inner.feed_pty_bytes(format!("line {i}\r\n").as_bytes());
+        }
+        let lines = inner.take_media_lines(keep);
+        assert_eq!(lines, ["saved /tmp/abcdefghij/klmnopq/shot.png"]);
+
+        // Nothing new printed: scrolled-off rows aren't looked at again.
+        assert!(inner.take_media_lines(keep).is_empty());
+
+        // On-screen text is offered every time (the media layer dedupes by file stamp).
+        inner.feed_pty_bytes(b"see ./a.PNG\r\n");
+        assert_eq!(inner.take_media_lines(keep), ["see ./a.PNG"]);
+        assert_eq!(inner.take_media_lines(keep), ["see ./a.PNG"]);
+
+        // OSC 8 hyperlink targets are appended to their line.
+        inner.feed_pty_bytes(b"\x1b]8;;file:///tmp/l.png\x1b\\chart\x1b]8;;\x1b\\\r\n");
+        let lines = inner.take_media_lines(keep);
+        assert!(lines.contains(&"chart file:///tmp/l.png".to_owned()), "{lines:?}");
+
+        // Text without image paths is never returned.
+        let mut plain = make_test_inner(20, 4);
+        plain.feed_pty_bytes(b"cargo build\r\nok.\r\n");
+        assert!(plain.take_media_lines(keep).is_empty());
     }
 
     #[test]

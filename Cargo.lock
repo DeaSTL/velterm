@@ -970,6 +970,7 @@ dependencies = [
  "dirs",
  "libc",
  "mimalloc",
+ "serde",
  "serde_json",
  "tokio",
  "velterm-core",

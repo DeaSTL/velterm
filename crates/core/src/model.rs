@@ -254,6 +254,58 @@ pub struct Session {
     /// Owning host ID (`""` or `"local"` = local daemon).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub host_id: String,
+    /// Number of images in this session's media index (see `Request::ListMedia`).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub media_count: u32,
+    /// `seq` of the newest media index entry; changes whenever an image is added, so clients
+    /// refetch `ListMedia` when it differs from what they last saw. 0 = no media.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub media_revision: u64,
+}
+
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
+/// Where `veltermd` saw a media item referenced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaSource {
+    /// An image path printed in the session's terminal output.
+    Output,
+    /// The agent's transcript (Claude Code: an image `Read`, a tool-result screenshot, or a
+    /// pasted image).
+    Transcript,
+}
+
+/// One cached image version in a session's media index. Identical content is cached once;
+/// the same path with new content is a new item (that is the version history).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaItem {
+    /// Lowercase hex SHA-256 of the image bytes; the cache key and the `GetMedia` id.
+    pub id: String,
+    /// Resolved absolute path the image was read from; empty for transcript-only images.
+    #[serde(default)]
+    pub path: String,
+    pub source: MediaSource,
+    /// Tool that produced it (e.g. `Read`), when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool: Option<String>,
+    /// `image/png`, `image/jpeg`, `image/gif` or `image/webp`.
+    pub mime: String,
+    /// Size in bytes.
+    pub bytes: u64,
+    /// Pixel dimensions from the image header.
+    pub width: u32,
+    pub height: u32,
+    /// Unix epoch seconds when this version was first seen.
+    pub first_seen: u64,
+    /// Per-session counter, increasing with each new item (starts at 1).
+    pub seq: u64,
 }
 
 impl Session {
@@ -704,6 +756,8 @@ mod tests {
             created_at: 0,
             updated_at: 0,
             host_id: host_id.into(),
+            media_count: 0,
+            media_revision: 0,
         }
     }
 

@@ -1,7 +1,8 @@
 //! Newline-delimited JSON RPC protocol between `veltermd`, `veltermui`, and `velterm`.
 
 use crate::model::{
-    DaemonStatus, ExternalSession, Group, ImportSessionItem, Session, SessionDiff, SessionStatus,
+    DaemonStatus, ExternalSession, Group, ImportSessionItem, MediaItem, Session, SessionDiff,
+    SessionStatus,
 };
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -9,8 +10,21 @@ use std::path::PathBuf;
 /// Bumped to 4 for mirror attach (`Request::Attach { mirror: true }`): a v3 daemon accepts
 /// the unknown `mirror` field silently and resizes the session, so clients must check
 /// `DaemonStatus::protocol_version >= 4` before sending a mirror attach.
-pub const PROTOCOL_VERSION: u32 = 4;
+///
+/// Bumped to 5 for media previews (`Request::ListMedia` / `Request::GetMedia`, and
+/// `Session::media_count` / `media_revision`). Older daemons answer both requests with an
+/// `invalid request` error.
+pub const PROTOCOL_VERSION: u32 = 5;
 pub const IPC_MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
+
+/// Largest image `veltermd` caches (and so the largest `Response::MediaData` payload).
+/// Bigger files are skipped, not reported as errors.
+pub const MEDIA_MAX_BYTES: u64 = 25 * 1024 * 1024;
+
+/// True if `id` is a media id: exactly 64 lowercase or uppercase hex digits (a SHA-256).
+pub fn is_media_id(id: &str) -> bool {
+    id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit())
+}
 
 /// Binary PTY attach stream framing (used after `Request::Attach` upgrades a Unix socket).
 /// Wire format: `[tag: u8][len: u32 LE][payload: len bytes]`.
@@ -437,6 +451,35 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         base_dir: Option<String>,
     },
+
+    /// List the images cached for a session (protocol v5+). Answered with `Response::Media`,
+    /// newest first. Local sessions only: a session on a federated remote host gets an error.
+    ListMedia {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host_id: Option<String>,
+        session_id: String,
+    },
+    /// Fetch one cached image's bytes (protocol v5+). `id` must be an id from that session's
+    /// `ListMedia` items (64 hex digits); anything else, including paths, is refused.
+    ///
+    /// Wire format (the one request whose answer is not a single JSON line):
+    ///
+    /// - On failure the daemon writes one ordinary `{"type":"error","message":...}` line and
+    ///   nothing else.
+    /// - On success it writes one JSON line
+    ///   `{"type":"media_data","session_id":S,"id":ID,"mime":M,"bytes":N}\n` and then exactly
+    ///   `N` raw bytes: the image file, unencoded. `N <= MEDIA_MAX_BYTES` (25 MiB).
+    ///
+    /// Either way the connection then continues in JSON-lines mode, so a client may send more
+    /// requests on it. A client that reads lines through a buffer must read the `N` payload
+    /// bytes through that same buffer. If the daemon can't send all `N` bytes (the cached file
+    /// vanished mid-read) it closes the connection rather than send fewer.
+    GetMedia {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host_id: Option<String>,
+        session_id: String,
+        id: String,
+    },
 }
 
 fn default_true_flag() -> bool {
@@ -474,7 +517,9 @@ impl Request {
             | Self::DeleteGroup { host_id, .. }
             | Self::DiscoverExternal { host_id, .. }
             | Self::ImportSessions { host_id, .. }
-            | Self::CompleteDir { host_id, .. } => host_id.as_deref(),
+            | Self::CompleteDir { host_id, .. }
+            | Self::ListMedia { host_id, .. }
+            | Self::GetMedia { host_id, .. } => host_id.as_deref(),
             Self::Status
             | Self::Watch
             | Self::Hide
@@ -514,7 +559,9 @@ impl Request {
             | Self::DeleteGroup { host_id, .. }
             | Self::DiscoverExternal { host_id, .. }
             | Self::ImportSessions { host_id, .. }
-            | Self::CompleteDir { host_id, .. } => {
+            | Self::CompleteDir { host_id, .. }
+            | Self::ListMedia { host_id, .. }
+            | Self::GetMedia { host_id, .. } => {
                 *host_id = None;
             }
             _ => {}
@@ -580,6 +627,19 @@ pub enum Response {
         host_id: String,
         prefix: String,
         entries: Vec<String>,
+    },
+    /// Answer to `Request::ListMedia`: the session's cached images, newest first.
+    Media {
+        session_id: String,
+        items: Vec<MediaItem>,
+    },
+    /// Header of a `Request::GetMedia` answer: exactly `bytes` raw image bytes follow this
+    /// line on the wire (see `Request::GetMedia`).
+    MediaData {
+        session_id: String,
+        id: String,
+        mime: String,
+        bytes: u64,
     },
 }
 
@@ -695,6 +755,86 @@ mod tests {
             panic!("expected Attach");
         };
         assert!(mirror);
+    }
+
+    #[test]
+    fn media_requests_and_responses_have_stable_json_shapes() {
+        use crate::model::{MediaItem, MediaSource};
+
+        let list: Request =
+            serde_json::from_str(r#"{"cmd":"list_media","session_id":"s1"}"#).unwrap();
+        assert!(matches!(&list, Request::ListMedia { host_id: None, session_id } if session_id == "s1"));
+        assert_eq!(
+            serde_json::to_string(&list).unwrap(),
+            r#"{"cmd":"list_media","session_id":"s1"}"#
+        );
+
+        let id = "ab".repeat(32);
+        let get = Request::GetMedia {
+            host_id: Some("gpu".into()),
+            session_id: "s1".into(),
+            id: id.clone(),
+        };
+        assert_eq!(
+            serde_json::to_string(&get).unwrap(),
+            format!(r#"{{"cmd":"get_media","host_id":"gpu","session_id":"s1","id":"{id}"}}"#)
+        );
+        assert_eq!(get.explicit_host_id(), Some("gpu"));
+        assert!(matches!(get.without_host_id(), Request::GetMedia { host_id: None, .. }));
+
+        let item = MediaItem {
+            id: id.clone(),
+            path: String::new(),
+            source: MediaSource::Transcript,
+            tool: None,
+            mime: "image/png".into(),
+            bytes: 10,
+            width: 2,
+            height: 3,
+            first_seen: 100,
+            seq: 1,
+        };
+        let resp = Response::Media {
+            session_id: "s1".into(),
+            items: vec![item],
+        };
+        assert_eq!(
+            serde_json::to_string(&resp).unwrap(),
+            format!(
+                r#"{{"type":"media","session_id":"s1","items":[{{"id":"{id}","path":"","source":"transcript","mime":"image/png","bytes":10,"width":2,"height":3,"first_seen":100,"seq":1}}]}}"#
+            )
+        );
+        let data = Response::MediaData {
+            session_id: "s1".into(),
+            id: id.clone(),
+            mime: "image/gif".into(),
+            bytes: 42,
+        };
+        assert_eq!(
+            serde_json::to_string(&data).unwrap(),
+            format!(r#"{{"type":"media_data","session_id":"s1","id":"{id}","mime":"image/gif","bytes":42}}"#)
+        );
+        let output: MediaSource = serde_json::from_str(r#""output""#).unwrap();
+        assert_eq!(output, MediaSource::Output);
+
+        assert!(is_media_id(&id));
+        assert!(is_media_id(&id.to_ascii_uppercase()));
+        assert!(!is_media_id(&"g".repeat(64)));
+        assert!(!is_media_id(&"a".repeat(63)));
+        assert!(!is_media_id("/etc/passwd"));
+    }
+
+    #[test]
+    fn session_media_fields_are_omitted_when_zero_and_default_when_missing() {
+        let json = r#"{"id":"s1","name":"n","tool":"shell","directory":"/"}"#;
+        let mut sess: Session = serde_json::from_str(json).unwrap();
+        assert_eq!((sess.media_count, sess.media_revision), (0, 0));
+        let out = serde_json::to_string(&sess).unwrap();
+        assert!(!out.contains("media_"), "{out}");
+        sess.media_count = 3;
+        sess.media_revision = 7;
+        let out = serde_json::to_string(&sess).unwrap();
+        assert!(out.contains(r#""media_count":3"#) && out.contains(r#""media_revision":7"#));
     }
 
     #[test]

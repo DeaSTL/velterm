@@ -1709,6 +1709,8 @@ mod tests {
             created_at: 0,
             updated_at: 0,
             host_id: String::new(),
+            media_count: 0,
+            media_revision: 0,
         };
         let status = DaemonStatus {
             sessions: vec![

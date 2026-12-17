@@ -164,6 +164,8 @@ mod tests {
                 created_at: 100,
                 updated_at: 100,
                 host_id: String::new(),
+                media_count: 0,
+                media_revision: 0,
             }],
             default_tool: Some("claude".into()),
             hosts: Vec::new(),

@@ -7,6 +7,7 @@ mod git;
 mod import;
 mod ipc;
 mod mcp_wire;
+mod media;
 mod notify;
 mod pty;
 mod remote;
@@ -27,6 +28,7 @@ use velterm_core::tools::{
 use anyhow::{Context, Result};
 use ipc::{Claim, Hub, Incoming};
 use mcp_wire::{McpWiring, prepare_mcp_wiring};
+use media::{MediaLibrary, MediaPaths, MediaUpdate};
 use pty::{PtyExit, PtyManager};
 use remote::{RemoteEvent, RemoteManager, build_interactive_auth_command};
 use std::collections::{HashMap, HashSet};
@@ -436,6 +438,19 @@ impl DaemonState {
         hub.publish_status(self.snapshot(remote));
     }
 
+    /// Copies a media worker update onto its session. True if anything changed.
+    fn apply_media_update(&mut self, up: &MediaUpdate) -> bool {
+        let Some(sess) = self.sessions.iter_mut().find(|s| s.id == up.session_id) else {
+            return false;
+        };
+        if sess.media_count == up.count && sess.media_revision == up.revision {
+            return false;
+        }
+        sess.media_count = up.count;
+        sess.media_revision = up.revision;
+        true
+    }
+
     fn find_session_idx(&self, key: &str) -> Option<usize> {
         let key = key.trim();
         self.sessions
@@ -538,6 +553,7 @@ impl DaemonState {
         pty: &PtyManager,
         dirty: &mut HashSet<String>,
         remote: &RemoteManager,
+        media: &MediaLibrary,
     ) -> (bool, bool) {
         if self.refresh_config_if_modified() {
             remote.sync_hosts(self.desired_hosts());
@@ -578,6 +594,14 @@ impl DaemonState {
             };
 
             meta.output_seq = Some(snap.output_seq);
+
+            // New output (or a first look): hand image-path candidates to the media worker.
+            if (is_dirty || meta.pane_hash.is_none())
+                && let Some((lines, pids)) =
+                    pty.media_scan(&sess.id, media::paths::line_may_reference_image)
+            {
+                media.scan_output(&sess.id, lines, pids, &sess.directory);
+            }
 
             let plain = strip_ansi(&snap.visible_plain);
             let h = fnv1a_64(plain.as_bytes());
@@ -624,6 +648,15 @@ impl DaemonState {
                     changed_any = true;
                     status_changed = true;
                 }
+            }
+
+            // Claude Code writes its transcript as it works: look at the new tail whenever the
+            // session printed something or changed state.
+            if sess.tool == "claude"
+                && (is_dirty || next_status != prev_status)
+                && let Some(agent_id) = sess.agent_session_id.as_deref()
+            {
+                media.scan_transcript(&sess.id, agent_id, &sess.directory);
             }
 
             if next_status != prev_status {
@@ -697,14 +730,26 @@ async fn event_loop(hub: Arc<Hub>, mut state: DaemonState) {
 
     let (internal_tx, mut internal_rx) = mpsc::unbounded_channel::<InternalEvent>();
 
+    let (media, mut media_rx) = MediaLibrary::start(MediaPaths::from_env());
+
     let (tx, mut rx) = mpsc::channel::<Incoming>(128);
     if state.config.gateway.enabled {
         gateway::spawn(
-            hub.conn_deps(tx.clone(), Arc::clone(&pty), Some(Arc::clone(&remote))),
+            hub.conn_deps(
+                tx.clone(),
+                Arc::clone(&pty),
+                Some(Arc::clone(&remote)),
+                Some(Arc::clone(&media)),
+            ),
             state.config.gateway.port,
         );
     }
-    hub.spawn_socket(tx, Arc::clone(&pty), Some(Arc::clone(&remote)));
+    hub.spawn_socket(
+        tx,
+        Arc::clone(&pty),
+        Some(Arc::clone(&remote)),
+        Some(Arc::clone(&media)),
+    );
 
     let mut dirty_sessions: HashSet<String> = HashSet::new();
     let mut classify_at: Option<tokio::time::Instant> = None;
@@ -820,8 +865,13 @@ async fn event_loop(hub: Arc<Hub>, mut state: DaemonState) {
                     }
                 }
             }
+            Some(up) = media_rx.recv() => {
+                if state.apply_media_update(&up) {
+                    state.publish(&hub, &remote, true);
+                }
+            }
             Some((req, reply)) = rx.recv() => {
-                if handle_request(&mut state, &hub, &remote, &pty, &internal_tx, req, reply).await {
+                if handle_request(&mut state, &hub, &remote, &pty, &media, &internal_tx, req, reply).await {
                     sync_all_live_agy_ids(&mut state, &pty);
                     remote.shutdown_all().await;
                     pty.kill_all_and_wait().await;
@@ -833,7 +883,7 @@ async fn event_loop(hub: Arc<Hub>, mut state: DaemonState) {
                 classify_at = None;
                 let _ = pty.take_dirty_into(&mut dirty_sessions);
                 let (changed, status_changed) =
-                    state.classify_sessions(&pty, &mut dirty_sessions, &remote);
+                    state.classify_sessions(&pty, &mut dirty_sessions, &remote, &media);
                 if changed {
                     state.publish(&hub, &remote, status_changed);
                 }
@@ -964,6 +1014,8 @@ fn finish_create_session(
                 created_at: now,
                 updated_at: now,
                 host_id: String::new(),
+                media_count: 0,
+                media_revision: 0,
             };
             state.reset_runtime(
                 &pending.id,
@@ -1326,11 +1378,13 @@ fn complete_local_dirs(prefix: &str, base_dir: Option<&str>) -> Vec<String> {
 }
 
 /// Returns `true` if `veltermd` should shut down.
+#[allow(clippy::too_many_arguments)]
 async fn handle_request(
     state: &mut DaemonState,
     hub: &Hub,
     remote: &Arc<RemoteManager>,
     pty: &Arc<PtyManager>,
+    media: &MediaLibrary,
     internal_tx: &mpsc::UnboundedSender<InternalEvent>,
     req: Request,
     reply: ipc::Reply,
@@ -1503,6 +1557,8 @@ async fn handle_request(
                         created_at: now,
                         updated_at: now,
                         host_id: String::new(),
+                        media_count: 0,
+                        media_revision: 0,
                     };
                     state.reset_runtime(&id, None, false);
                     state.sessions.push(sess.clone());
@@ -1608,16 +1664,19 @@ async fn handle_request(
                     return false;
                 }
             };
-            handle_local_request(state, hub, remote, pty, internal_tx, local_req, reply).await
+            handle_local_request(state, hub, remote, pty, media, internal_tx, local_req, reply)
+                .await
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_local_request(
     state: &mut DaemonState,
     hub: &Hub,
     remote: &Arc<RemoteManager>,
     pty: &Arc<PtyManager>,
+    media: &MediaLibrary,
     internal_tx: &mpsc::UnboundedSender<InternalEvent>,
     req: Request,
     reply: ipc::Reply,
@@ -2113,6 +2172,7 @@ async fn handle_local_request(
             };
             let removed = state.sessions.remove(idx);
             state.runtime.remove(&removed.id);
+            media.forget(&removed.id);
             state.publish(hub, remote, true);
             let pty_c = Arc::clone(pty);
             tokio::spawn(async move {
@@ -2333,6 +2393,8 @@ async fn handle_local_request(
                     created_at: ts,
                     updated_at: if launched { now_secs() } else { ts },
                     host_id: String::new(),
+                    media_count: 0,
+                    media_revision: 0,
                 };
                 state.sessions.push(sess.clone());
                 created.push(sess);
@@ -2351,6 +2413,8 @@ async fn handle_local_request(
         | Request::Status
         | Request::Watch
         | Request::WaitSession { .. }
+        | Request::ListMedia { .. }
+        | Request::GetMedia { .. }
         | Request::HostAdd { .. }
         | Request::HostRemove { .. }
         | Request::HostConnect { .. }
@@ -2636,6 +2700,8 @@ mod tests {
             created_at: 0,
             updated_at: 0,
             host_id: String::new(),
+            media_count: 0,
+            media_revision: 0,
         };
         let sessions = vec![
             mk("s1", "agy", Some("uuid-a"), SessionStatus::Idle),

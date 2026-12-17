@@ -171,6 +171,8 @@ pub fn gateway_filter(req: &Request) -> Result<(), &'static str> {
         | Request::DiscoverExternal { .. }
         | Request::ImportSessions { .. }
         | Request::CompleteDir { .. }
+        | Request::ListMedia { .. }
+        | Request::GetMedia { .. }
         | Request::HostConnect { .. }
         | Request::HostDisconnect { .. } => Ok(()),
         Request::Quit
@@ -546,6 +548,15 @@ mod tests {
             },
             Request::HostDisconnect {
                 host_id: "x".into(),
+            },
+            Request::ListMedia {
+                host_id: None,
+                session_id: "s1".into(),
+            },
+            Request::GetMedia {
+                host_id: None,
+                session_id: "s1".into(),
+                id: "0".repeat(64),
             },
         ];
         for req in &allowed {

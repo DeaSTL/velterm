@@ -4,13 +4,14 @@
 //! The per-connection protocol handler is transport-generic so the tailnet gateway
 //! (`gateway.rs`) can serve the same protocol over TCP.
 
+use crate::media::MediaLibrary;
 use crate::pty::{ClientBatch, PTY_REPLAY_CHUNK_SIZE, PtyManager, PtySize};
 use crate::remote::RemoteManager;
 use velterm_core::model::{DaemonStatus, SessionStatus, is_local_host};
 use velterm_core::protocol::{
-    IPC_MAX_LINE_BYTES, PTY_FRAME_DATA, PTY_FRAME_ERROR, PTY_FRAME_EXITED, PTY_FRAME_RESIZE,
-    Request, Response, decode_pty_resize, drain_pty_frames, encode_pty_frame, encode_pty_resize,
-    socket_path,
+    IPC_MAX_LINE_BYTES, MEDIA_MAX_BYTES, PTY_FRAME_DATA, PTY_FRAME_ERROR, PTY_FRAME_EXITED,
+    PTY_FRAME_RESIZE, Request, Response, decode_pty_resize, drain_pty_frames, encode_pty_frame,
+    encode_pty_resize, is_media_id, socket_path,
 };
 use anyhow::{Context, Result};
 use std::fs::{DirBuilder, File, OpenOptions};
@@ -74,6 +75,7 @@ pub struct ConnDeps {
     sink: Sink,
     pty: Arc<PtyManager>,
     remote: Option<Arc<RemoteManager>>,
+    media: Option<Arc<MediaLibrary>>,
     status: watch::Receiver<DaemonStatus>,
     events: broadcast::Sender<Response>,
 }
@@ -169,11 +171,13 @@ impl Hub {
         sink: Sink,
         pty: Arc<PtyManager>,
         remote: Option<Arc<RemoteManager>>,
+        media: Option<Arc<MediaLibrary>>,
     ) -> ConnDeps {
         ConnDeps {
             sink,
             pty,
             remote,
+            media,
             status: self.status.subscribe(),
             events: self.events.clone(),
         }
@@ -184,6 +188,7 @@ impl Hub {
         sink: Sink,
         pty: Arc<PtyManager>,
         remote: Option<Arc<RemoteManager>>,
+        media: Option<Arc<MediaLibrary>>,
     ) {
         let listener = self.listener.lock().ok().and_then(|mut l| l.take());
         let Some(listener) = listener else {
@@ -191,7 +196,7 @@ impl Hub {
         };
         match tokio::net::UnixListener::from_std(listener) {
             Ok(listener) => {
-                tokio::spawn(accept(listener, self.conn_deps(sink, pty, remote)));
+                tokio::spawn(accept(listener, self.conn_deps(sink, pty, remote, media)));
             }
             Err(e) => eprintln!("veltermd: control socket unavailable: {e}"),
         }
@@ -294,6 +299,7 @@ where
         sink,
         pty,
         remote,
+        media,
         mut status,
         ..
     } = deps;
@@ -401,6 +407,28 @@ where
                     }
                 }
             }
+            Request::ListMedia {
+                host_id,
+                session_id,
+            } => {
+                let resp = list_media(media.as_ref(), &status, host_id.as_deref(), &session_id).await;
+                write_line(&mut write, &resp).await?;
+            }
+            Request::GetMedia {
+                host_id,
+                session_id,
+                id,
+            } => {
+                send_media(
+                    &mut write,
+                    media.as_ref(),
+                    &status,
+                    host_id.as_deref(),
+                    &session_id,
+                    &id,
+                )
+                .await?;
+            }
             Request::WaitSession {
                 host_id,
                 session_id,
@@ -434,6 +462,113 @@ where
         }
     }
     Ok(())
+}
+
+pub const MEDIA_REMOTE_UNSUPPORTED: &str = "media from remote hosts isn't supported yet";
+
+/// Resolves a media request's session to a local session id, or the error to send.
+fn media_target(
+    media: Option<&Arc<MediaLibrary>>,
+    status: &watch::Receiver<DaemonStatus>,
+    host_hint: Option<&str>,
+    target: &str,
+) -> std::result::Result<(Arc<MediaLibrary>, String), String> {
+    if host_hint.is_some_and(|h| !h.trim().is_empty() && !is_local_host(h)) {
+        return Err(MEDIA_REMOTE_UNSUPPORTED.to_owned());
+    }
+    let (host_id, session_id) = {
+        let snap = status.borrow();
+        let s = snap.resolve_session_target(host_hint, target)?;
+        (s.effective_host().to_owned(), s.id.clone())
+    };
+    if !is_local_host(&host_id) {
+        return Err(MEDIA_REMOTE_UNSUPPORTED.to_owned());
+    }
+    let media = media.ok_or("media previews are unavailable on this daemon")?;
+    Ok((Arc::clone(media), session_id))
+}
+
+async fn list_media(
+    media: Option<&Arc<MediaLibrary>>,
+    status: &watch::Receiver<DaemonStatus>,
+    host_hint: Option<&str>,
+    target: &str,
+) -> Response {
+    let (media, session_id) = match media_target(media, status, host_hint, target) {
+        Ok(t) => t,
+        Err(msg) => return Response::error(msg),
+    };
+    let sid = session_id.clone();
+    match tokio::task::spawn_blocking(move || media.list(&sid)).await {
+        Ok(items) => Response::Media { session_id, items },
+        Err(e) => Response::error(format!("couldn't read the media index: {e}")),
+    }
+}
+
+/// Answers `GetMedia`: an error line, or a `media_data` header line followed by exactly
+/// `bytes` raw bytes (see `Request::GetMedia`). An `Err` closes the connection: it means the
+/// payload could not be sent in full and the stream can't be resynchronised.
+async fn send_media<W: AsyncWrite + Unpin>(
+    write: &mut W,
+    media: Option<&Arc<MediaLibrary>>,
+    status: &watch::Receiver<DaemonStatus>,
+    host_hint: Option<&str>,
+    target: &str,
+    id: &str,
+) -> std::io::Result<()> {
+    if !is_media_id(id) {
+        return write_line(write, &Response::error("invalid media id (expected 64 hex digits)")).await;
+    }
+    let (media, session_id) = match media_target(media, status, host_hint, target) {
+        Ok(t) => t,
+        Err(msg) => return write_line(write, &Response::error(msg)).await,
+    };
+    let (sid, mid) = (session_id.clone(), id.to_owned());
+    let blob = tokio::task::spawn_blocking(move || media.blob(&sid, &mid))
+        .await
+        .ok()
+        .flatten();
+    let Some(blob) = blob else {
+        return write_line(
+            write,
+            &Response::error(format!("no media {id} in session {session_id}")),
+        )
+        .await;
+    };
+    let file = match tokio::fs::File::open(&blob.path).await {
+        Ok(f) => f,
+        Err(e) => {
+            return write_line(
+                write,
+                &Response::error(format!("media {id} is no longer cached: {e}")),
+            )
+            .await;
+        }
+    };
+    let len = match file.metadata().await {
+        Ok(m) if m.len() == blob.bytes && m.len() <= MEDIA_MAX_BYTES => m.len(),
+        _ => {
+            return write_line(write, &Response::error(format!("cached media {id} is damaged"))).await;
+        }
+    };
+    write_line(
+        write,
+        &Response::MediaData {
+            session_id,
+            id: id.to_ascii_lowercase(),
+            mime: blob.mime,
+            bytes: len,
+        },
+    )
+    .await?;
+    let sent = tokio::io::copy(&mut file.take(len), write).await?;
+    if sent != len {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "cached media shrank while sending",
+        ));
+    }
+    write.flush().await
 }
 
 async fn wait_for_session(
@@ -797,6 +932,8 @@ mod tests {
         sock_path: PathBuf,
         hub: Arc<Hub>,
         pty: Arc<PtyManager>,
+        media: Arc<MediaLibrary>,
+        media_rx: mpsc::UnboundedReceiver<crate::media::MediaUpdate>,
         deps: ConnDeps,
         handler: tokio::task::JoinHandle<()>,
     }
@@ -811,8 +948,10 @@ mod tests {
             let (exited_tx, _exited_rx) = mpsc::unbounded_channel();
             let pty = PtyManager::new(exited_tx);
             let (tx, mut rx) = mpsc::channel::<Incoming>(128);
-            let deps = hub.conn_deps(tx.clone(), Arc::clone(&pty), None);
-            hub.spawn_socket(tx, Arc::clone(&pty), None);
+            let (media, media_rx) =
+                MediaLibrary::start(crate::media::MediaPaths::under(&dir.path().join("media")));
+            let deps = hub.conn_deps(tx.clone(), Arc::clone(&pty), None, Some(Arc::clone(&media)));
+            hub.spawn_socket(tx, Arc::clone(&pty), None, Some(Arc::clone(&media)));
 
             let hub_task = Arc::clone(&hub);
             let pty_task = Arc::clone(&pty);
@@ -896,6 +1035,8 @@ mod tests {
                                         created_at: 0,
                                         updated_at: 0,
                                         host_id: String::new(),
+                                        media_count: 0,
+                                        media_revision: 0,
                                     };
                                     status.sessions.push(sess.clone());
                                     status.revision += 1;
@@ -1034,6 +1175,8 @@ mod tests {
                 sock_path,
                 hub,
                 pty,
+                media,
+                media_rx,
                 deps,
                 handler,
             }
@@ -2073,7 +2216,7 @@ mod tests {
         let (local_exit_tx, _local_exit_rx) = mpsc::unbounded_channel();
         let local_pty = PtyManager::new(local_exit_tx);
         let (local_tx, _local_rx) = mpsc::channel::<Incoming>(32);
-        local_hub.spawn_socket(local_tx, Arc::clone(&local_pty), Some(Arc::clone(&rm)));
+        local_hub.spawn_socket(local_tx, Arc::clone(&local_pty), Some(Arc::clone(&rm)), None);
 
         // Publish merged status onto local Hub.
         let (rg, rs) = rm.merged_remote_groups_and_sessions();
@@ -2256,5 +2399,185 @@ mod tests {
         allow_task.abort();
         deny_task.abort();
         server.shutdown().await;
+    }
+
+    impl TestClient {
+        /// Reads the raw `n` payload bytes that follow a `media_data` header line.
+        async fn read_payload(&mut self, n: usize) -> Vec<u8> {
+            let mut data = vec![0u8; n];
+            tokio::time::timeout(Duration::from_secs(3), self.reader.read_exact(&mut data))
+                .await
+                .expect("timed out reading media payload")
+                .expect("io error reading media payload");
+            data
+        }
+    }
+
+    #[tokio::test]
+    async fn ipc_list_and_get_media_serve_only_indexed_ids() {
+        let mut server = TestServer::start("media");
+        let mut client = TestClient::connect(&server.sock_path).await;
+        let Response::Session(sess) = client
+            .send(&Request::CreateSession {
+                host_id: None,
+                name: Some("pics".into()),
+                tool: Some("shell".into()),
+                directory: Some(server.dir.path().to_string_lossy().into_owned()),
+                group_id: None,
+                prompt: None,
+                saved_prompt: None,
+                worktree: false,
+            })
+            .await
+        else {
+            panic!("expected Session");
+        };
+
+        // Empty to begin with.
+        let list = Request::ListMedia {
+            host_id: None,
+            session_id: sess.id.clone(),
+        };
+        let Response::Media { session_id, items } = client.send(&list).await else {
+            panic!("expected Media");
+        };
+        assert_eq!(session_id, sess.id);
+        assert!(items.is_empty());
+
+        // Two images printed by the session, scanned by the media worker.
+        let gif = b"GIF89a\x03\x00\x02\x00\x00\x00\x00".to_vec();
+        let mut png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR".to_vec();
+        png.extend_from_slice(&[0, 0, 0, 7, 0, 0, 0, 5, 8, 6, 0, 0, 0]);
+        png.extend(std::iter::repeat_n(0xAB, 300_000));
+        std::fs::write(server.dir.path().join("a.gif"), &gif).unwrap();
+        std::fs::write(server.dir.path().join("b.png"), &png).unwrap();
+        server.media.scan_output(
+            &sess.id,
+            vec!["wrote a.gif".into(), "then ./b.png:1".into()],
+            vec![],
+            &sess.directory,
+        );
+        let up = tokio::time::timeout(Duration::from_secs(10), server.media_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((up.count, up.revision), (2, 2));
+
+        // Newest first; resolvable by session name too.
+        let Response::Media { items, .. } = client
+            .send(&Request::ListMedia {
+                host_id: Some("local".into()),
+                session_id: "pics".into(),
+            })
+            .await
+        else {
+            panic!("expected Media");
+        };
+        let shape: Vec<(u64, &str, u32, u32)> = items
+            .iter()
+            .map(|i| (i.seq, i.mime.as_str(), i.width, i.height))
+            .collect();
+        assert_eq!(shape, vec![(2, "image/png", 7, 5), (1, "image/gif", 3, 2)]);
+
+        // GetMedia: header line, exactly `bytes` raw bytes, and the connection keeps going.
+        for (item, want) in [(&items[0], &png), (&items[1], &gif)] {
+            let resp = client
+                .send(&Request::GetMedia {
+                    host_id: None,
+                    session_id: sess.id.clone(),
+                    id: item.id.clone(),
+                })
+                .await;
+            let Response::MediaData {
+                session_id,
+                id,
+                mime,
+                bytes,
+            } = resp
+            else {
+                panic!("expected MediaData, got {resp:?}");
+            };
+            assert_eq!((session_id.as_str(), id.as_str()), (sess.id.as_str(), item.id.as_str()));
+            assert_eq!(mime, item.mime);
+            assert_eq!(bytes, want.len() as u64);
+            assert_eq!(&client.read_payload(bytes as usize).await, want);
+        }
+
+        // Refused: an unknown id, a non-hex id, a path, and a remote host.
+        let refused = [
+            ("0".repeat(64), None, "no media"),
+            ("z".repeat(64), None, "invalid media id"),
+            ("../../../../etc/passwd".to_owned(), None, "invalid media id"),
+            (
+                server.dir.path().join("a.gif").to_string_lossy().into_owned(),
+                None,
+                "invalid media id",
+            ),
+            (items[0].id.clone(), Some("gpu".to_owned()), MEDIA_REMOTE_UNSUPPORTED),
+        ];
+        for (id, host_id, want) in refused {
+            let resp = client
+                .send(&Request::GetMedia {
+                    host_id,
+                    session_id: sess.id.clone(),
+                    id: id.clone(),
+                })
+                .await;
+            let Response::Error { message } = resp else {
+                panic!("expected an error for {id}, got {resp:?}");
+            };
+            assert!(message.contains(want), "{id}: {message}");
+        }
+        let Response::Error { message } = client
+            .send(&Request::ListMedia {
+                host_id: Some("gpu".into()),
+                session_id: sess.id.clone(),
+            })
+            .await
+        else {
+            panic!("expected remote ListMedia to be refused");
+        };
+        assert_eq!(message, MEDIA_REMOTE_UNSUPPORTED);
+        let Response::Error { message } = client
+            .send(&Request::ListMedia {
+                host_id: None,
+                session_id: "nope".into(),
+            })
+            .await
+        else {
+            panic!("expected unknown session to be refused");
+        };
+        assert!(message.contains("not found"), "{message}");
+
+        // Still in JSON-lines mode after all of that.
+        let Response::Status(_) = client.send(&Request::Status).await else {
+            panic!("expected Status");
+        };
+        server.shutdown().await;
+    }
+
+    #[test]
+    fn media_target_refuses_sessions_on_remote_hosts() {
+        let mut remote_sess: Session = serde_json::from_str(
+            r#"{"id":"r1","name":"far","tool":"shell","directory":"/","host_id":"gpu"}"#,
+        )
+        .unwrap();
+        remote_sess.host_id = "gpu".into();
+        let status = DaemonStatus {
+            sessions: vec![remote_sess],
+            hosts: vec![velterm_core::model::HostInfo {
+                id: "gpu".into(),
+                ..velterm_core::model::HostInfo::default()
+            }],
+            ..DaemonStatus::default()
+        };
+        let (_tx, rx) = watch::channel(status);
+        let (media, _updates) = MediaLibrary::start(crate::media::MediaPaths::under(
+            &std::env::temp_dir().join("velterm-media-target-unused"),
+        ));
+        let err = media_target(Some(&media), &rx, None, "far").err();
+        assert_eq!(err.as_deref(), Some(MEDIA_REMOTE_UNSUPPORTED));
+        let err = media_target(Some(&media), &rx, None, "gpu/r1").err();
+        assert_eq!(err.as_deref(), Some(MEDIA_REMOTE_UNSUPPORTED));
     }
 }

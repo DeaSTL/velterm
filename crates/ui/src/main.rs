@@ -9,13 +9,18 @@ mod client;
 mod commands;
 #[allow(clippy::too_many_arguments)]
 mod icons;
+mod media;
 mod term;
 
 use app::{AppState, FocusMode, Overlay, UiAction};
 use client::DaemonClient;
+use media::{MediaWorker, StageComposer, StageStep, WorkerEvent};
 use std::os::fd::RawFd;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 use term::{EmbeddedTerm, compute_grid_size};
+use vellum::atlas::ThumbAtlas;
 use vellum::clipboard::write_clipboard;
 use vellum::event::{
     KEY_J, KEY_K, KEY_LEFTALT, KEY_LEFTCTRL, KEY_LEFTSHIFT, KEY_RIGHTALT, KEY_RIGHTCTRL,
@@ -25,6 +30,7 @@ use vellum::gpu::{GLYPH_STAGING_ROWS, MAX_PRIMS, Renderer};
 use vellum::opacity::save_opacity;
 use vellum::prim::DrawList;
 use vellum::reactor::{INTEREST_READ, INTEREST_WRITE, Reactor, ReactorEvent};
+use vellum::stage::{StageEvent, StageLoader};
 use vellum::text::TextEngine;
 use vellum::theme::{ThemeKind, load_saved_theme, save_theme};
 use vellum::window::Window;
@@ -89,6 +95,75 @@ const TOK_TIMER: u64 = 2;
 const TOK_WATCH: u64 = 3;
 const TOK_RPC: u64 = 4;
 const TOK_PTY: u64 = 5;
+const TOK_THUMB: u64 = 6;
+const TOK_STAGE: u64 = 7;
+const TOK_MEDIA: u64 = 8;
+
+/// Images view machinery: version-strip thumbnails, the full-size stage decoder, the
+/// fetch/compose worker, and the stage request sequencer.
+struct MediaRig {
+    thumbs: ThumbAtlas,
+    stage: StageLoader,
+    worker: MediaWorker,
+    composer: StageComposer,
+}
+
+impl MediaRig {
+    fn new() -> Result<Self, String> {
+        Ok(Self {
+            thumbs: ThumbAtlas::new("veltermui-thumb", Some(trim_allocator))
+                .map_err(|e| format!("thumb atlas init: {e}"))?,
+            stage: StageLoader::new(Some(trim_allocator))
+                .map_err(|e| format!("stage loader init: {e}"))?,
+            worker: MediaWorker::new().map_err(|e| format!("media worker init: {e}"))?,
+            composer: StageComposer::default(),
+        })
+    }
+
+    /// Carries out one composer step; returns true when something new will show.
+    fn apply_step(&mut self, step: StageStep, app: &mut AppState, vk: &mut Renderer) -> bool {
+        match step {
+            StageStep::Idle => false,
+            StageStep::Load { generation, path } => {
+                self.stage.load_image(generation, path);
+                false
+            }
+            StageStep::Upload(up) => {
+                if !app.gallery_wants_stage(up.token) {
+                    return false;
+                }
+                vk.queue_stage_upload(up.width, up.height, up.rgba);
+                app.on_gallery_stage_ready(up.token, up.uvs);
+                true
+            }
+            StageStep::Compose { token, frames } => {
+                self.worker.compose(token, frames);
+                false
+            }
+        }
+    }
+}
+
+/// Opens `path` in the desktop's default viewer without blocking the UI.
+fn open_path_detached(path: PathBuf) {
+    let _ = std::thread::Builder::new()
+        .name("open-file".into())
+        .spawn(move || {
+            #[cfg(target_os = "macos")]
+            let opener = "open";
+            #[cfg(not(target_os = "macos"))]
+            let opener = "xdg-open";
+            if let Ok(mut child) = Command::new(opener)
+                .arg(&path)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                let _ = child.wait();
+            }
+        });
+}
 
 struct CliArgs {
     bench_frames: Option<u64>,
@@ -273,9 +348,24 @@ fn dispatch_actions(
     last_grid_input: &mut (u32, u32, u32),
     pending_term_resize: &mut bool,
     pty_coalesce: &mut PtyCoalesce,
+    rig: &mut MediaRig,
 ) {
     for action in actions {
         match action {
+            UiAction::MediaFetch(job) => rig.worker.fetch(job),
+            UiAction::MediaStage { token, paths } => {
+                // A new request only ever starts with a load (or nothing to load).
+                if let StageStep::Load { generation, path } = rig.composer.request(token, paths) {
+                    rig.stage.load_image(generation, path);
+                }
+            }
+            UiAction::MediaStop => {
+                rig.composer.clear();
+                rig.stage.stop();
+                rig.worker.cancel_fetches();
+            }
+            UiAction::CopyText(contents) => write_clipboard(&contents),
+            UiAction::OpenPath(path) => open_path_detached(path),
             UiAction::Rpc(req) => {
                 if !client.send(&req) {
                     app.on_daemon_disconnected("Disconnected from veltermd");
@@ -643,6 +733,10 @@ fn main() -> Result<(), String> {
     );
 
     let mut reactor = Reactor::new().map_err(|e| format!("reactor init: {e}"))?;
+    let mut rig = MediaRig::new()?;
+    reactor.add_fd(rig.thumbs.event_fd(), INTEREST_READ, TOK_THUMB);
+    reactor.add_fd(rig.stage.event_fd(), INTEREST_READ, TOK_STAGE);
+    reactor.add_fd(rig.worker.event_fd(), INTEREST_READ, TOK_MEDIA);
 
     let mut fd_reactor = FdReactor::default();
     let mut last_reconnect = Instant::now();
@@ -674,6 +768,7 @@ fn main() -> Result<(), String> {
                 &mut last_grid_input,
                 &mut pending_term_resize,
                 &mut pty_coalesce,
+                &mut rig,
             );
         }
         app.term_mouse_reporting = term.as_ref().is_some_and(EmbeddedTerm::mouse_reporting_active);
@@ -779,6 +874,7 @@ fn main() -> Result<(), String> {
             let tf = Instant::now();
             pty_coalesce.clear();
             text.maybe_reset_atlas();
+            app.prepare_media_tiles(&mut rig.thumbs);
             app.build_draw_list(&mut text, &mut dl, term.as_ref());
             window.set_cursor_shape(app.cursor_shape());
 
@@ -798,7 +894,10 @@ fn main() -> Result<(), String> {
                     app.last_prims = dl.prims.len();
                     app.frame += 1;
                     app.dirty = false;
-                    if text.has_pending_upload() {
+                    if text.has_pending_upload()
+                        || vk.has_pending_tile_uploads()
+                        || vk.has_pending_stage_upload()
+                    {
                         if frame_cb_in_flight {
                             pending_frame_redraw = true;
                         } else {
@@ -828,6 +927,7 @@ fn main() -> Result<(), String> {
                     &mut last_grid_input,
                     &mut pending_term_resize,
                     &mut pty_coalesce,
+                    &mut rig,
                 );
             }
             app.term_mouse_reporting =
@@ -905,6 +1005,9 @@ fn main() -> Result<(), String> {
             let mut watch_ready = false;
             let mut rpc_ready = false;
             let mut pty_ready = false;
+            let mut thumb_ready = false;
+            let mut stage_ready = false;
+            let mut media_ready = false;
 
             for ev in &events[..wait.count] {
                 match ev.token {
@@ -912,7 +1015,71 @@ fn main() -> Result<(), String> {
                     TOK_WATCH => watch_ready = true,
                     TOK_RPC => rpc_ready = true,
                     TOK_PTY => pty_ready = true,
+                    TOK_THUMB => thumb_ready = true,
+                    TOK_STAGE => stage_ready = true,
+                    TOK_MEDIA => media_ready = true,
                     _ => {}
+                }
+            }
+
+            let mut media_redraw = false;
+            if thumb_ready {
+                rig.thumbs.drain_eventfd();
+                for (x, y, w, h, rgba) in rig.thumbs.poll_decoded(app.frame) {
+                    vk.queue_tile_upload(x, y, w, h, rgba);
+                    media_redraw = true;
+                }
+            }
+            if stage_ready {
+                rig.stage.drain_eventfd();
+                for ev in rig.stage.poll_events() {
+                    match ev {
+                        StageEvent::Frame(frame) => {
+                            let step = rig.composer.on_frame(
+                                frame.generation,
+                                frame.width,
+                                frame.height,
+                                frame.rgba,
+                            );
+                            media_redraw |= rig.apply_step(step, &mut app, &mut vk);
+                        }
+                        StageEvent::Failed {
+                            generation,
+                            message,
+                        } => {
+                            if let Some(token) = rig.composer.on_failed(generation) {
+                                app.on_gallery_stage_failed(token, message);
+                            }
+                        }
+                        StageEvent::Ended { .. } => {}
+                    }
+                }
+            }
+            if media_ready {
+                for ev in rig.worker.drain() {
+                    match ev {
+                        WorkerEvent::Fetched { id, path } => app.on_media_fetched(id, path),
+                        WorkerEvent::FetchFailed { id, message } => {
+                            app.on_media_fetch_failed(id, message);
+                        }
+                        WorkerEvent::Evicted(ids) => app.on_media_evicted(ids),
+                        WorkerEvent::Composed(up) => {
+                            if rig.composer.is_current(up.token)
+                                && app.gallery_wants_stage(up.token)
+                            {
+                                vk.queue_stage_upload(up.width, up.height, up.rgba);
+                                app.on_gallery_stage_ready(up.token, up.uvs);
+                                media_redraw = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if media_redraw {
+                if frame_cb_in_flight {
+                    pending_frame_redraw = true;
+                } else {
+                    app.dirty = true;
                 }
             }
 

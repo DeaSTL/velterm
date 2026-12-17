@@ -11,9 +11,15 @@ use crate::commands::{
     build_suggestions_with_context, detect_remote_dir_query, parse_ex_command, status_color,
 };
 use crate::icons::{AgIcon, draw_icon_centered};
+use crate::media::{
+    EntryKind, FetchJob, GalleryKeyAction, GalleryView, ListRow, aspect_fit, display_path,
+    format_bytes, group_title, list_rows, local_hhmm, mime_label,
+};
 use crate::term::{EmbeddedTerm, cell_metrics};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
+use vellum::atlas::{ThumbAtlas, TileInfo};
 use vellum::clipboard::read_clipboard;
 use vellum::cmdbar::{CommandBar, CommandBarEvent, fuzzy_match};
 use vellum::input::{TextInputOutcome, TextInputState};
@@ -229,6 +235,8 @@ pub enum HitTarget {
     ImportRefresh,
     CmdBarOpen,
     CmdBarRow(usize),
+    MediaEntryRow(usize),
+    MediaVersionThumb(usize),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -396,6 +404,7 @@ pub enum Overlay {
         kind: ConfirmKind,
     },
     DiffReview(Box<DiffViewState>),
+    Media(Box<GalleryView>),
     ImportSessions(Box<ImportViewState>),
     CommandBar {
         mode: CmdMode,
@@ -473,6 +482,25 @@ pub enum UiAction {
         modifiers: Modifiers,
     },
     TermScroll(isize),
+    /// Fetch one cached image into the UI's media cache (images view).
+    MediaFetch(FetchJob),
+    /// Decode these fetched files onto the stage texture, left to right.
+    MediaStage {
+        token: u64,
+        paths: Vec<PathBuf>,
+    },
+    /// The images view closed: drop stage work and queued fetches.
+    MediaStop,
+    CopyText(String),
+    OpenPath(PathBuf),
+}
+
+/// A fetched image in the UI's media cache, by media id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MediaFile {
+    Pending,
+    Ready(PathBuf),
+    Failed(String),
 }
 
 pub struct Toast {
@@ -569,6 +597,11 @@ pub struct AppState {
     pub term_mouse_button: Option<u8>,
     pub term_hover_hyperlink: bool,
     pub hits: HitList<HitTarget>,
+
+    /// Fetched images by media id (content-addressed, so shared across sessions).
+    pub media_files: HashMap<String, MediaFile>,
+    /// Thumbnail tiles for the images view, refreshed by `prepare_media_tiles` each frame.
+    media_tiles: HashMap<String, TileInfo>,
 
     actions: Vec<UiAction>,
 }
@@ -714,6 +747,8 @@ impl AppState {
             term_mouse_button: None,
             term_hover_hyperlink: false,
             hits: HitList::new(),
+            media_files: HashMap::new(),
+            media_tiles: HashMap::new(),
             actions: Vec::new(),
         };
         st.recompute_layout_metrics();
@@ -758,6 +793,9 @@ impl AppState {
     fn clear_modal_loading_flags(&mut self) {
         if let Overlay::DiffReview(dv) = &mut self.overlay {
             dv.loading = false;
+        }
+        if let Overlay::Media(gv) = &mut self.overlay {
+            gv.loading = false;
         }
         if let Overlay::ImportSessions(iv) = &mut self.overlay {
             iv.loading = false;
@@ -871,7 +909,9 @@ impl AppState {
                 | HitTarget::ImportSubmit(_)
                 | HitTarget::ImportRefresh
                 | HitTarget::CmdBarOpen
-                | HitTarget::CmdBarRow(_),
+                | HitTarget::CmdBarRow(_)
+                | HitTarget::MediaEntryRow(_)
+                | HitTarget::MediaVersionThumb(_),
             ) => CursorShape::Pointer,
             Some(HitTarget::ModalField(f)) => {
                 if matches!(self.overlay, Overlay::NewSession { .. }) && matches!(f, 3..=5) {
@@ -891,6 +931,10 @@ impl AppState {
         ) || matches!(
             &self.overlay,
             Overlay::ImportSessions(iv) if iv.loading
+        ) || matches!(
+            &self.overlay,
+            Overlay::Media(gv) if gv.loading
+                || (gv.stage_uvs.is_none() && gv.stage_error.is_none() && !gv.stage_ids.is_empty())
         );
         let host_connecting = self
             .status
@@ -920,6 +964,13 @@ impl AppState {
     }
 
     fn close_overlay(&mut self) {
+        if matches!(self.overlay, Overlay::Media(_)) {
+            self.actions.push(UiAction::MediaStop);
+            self.media_tiles.clear();
+            // Queued fetches are dropped with the view; forget them so they are retried.
+            self.media_files
+                .retain(|_, f| !matches!(f, MediaFile::Pending));
+        }
         self.overlay = Overlay::None;
         self.hovered = None;
         self.dirty = true;
@@ -1190,6 +1241,7 @@ impl AppState {
                 }
                 self.rebuild_rail();
                 self.sync_active_attachment(true);
+                self.check_gallery_revision();
                 self.title_dirty = true;
                 self.dirty = true;
             }
@@ -1232,6 +1284,7 @@ impl AppState {
                 }
                 self.rebuild_rail();
                 self.sync_active_attachment(true);
+                self.check_gallery_revision();
                 if !self.record_batch_result(true) {
                     self.notify("SESSION", name);
                 }
@@ -1292,6 +1345,15 @@ impl AppState {
                 }
             }
             Response::Error { message } => {
+                // The images view shows its own list error in place (e.g. remote hosts).
+                if let Overlay::Media(gv) = &mut self.overlay
+                    && gv.loading
+                {
+                    gv.loading = false;
+                    gv.error = Some(message);
+                    self.dirty = true;
+                    return;
+                }
                 let mut modal_err = false;
                 if let Overlay::DiffReview(dv) = &mut self.overlay
                     && dv.loading
@@ -1366,10 +1428,16 @@ impl AppState {
                     self.dirty = true;
                 }
             }
-            Response::Pane { .. }
-            | Response::WaitResult { .. }
-            | Response::Media { .. }
-            | Response::MediaData { .. } => {}
+            Response::Media { session_id, items } => {
+                if let Overlay::Media(gv) = &mut self.overlay
+                    && gv.session_id == session_id
+                {
+                    gv.set_items(&items);
+                    self.sync_gallery_media();
+                    self.dirty = true;
+                }
+            }
+            Response::Pane { .. } | Response::WaitResult { .. } | Response::MediaData { .. } => {}
         }
     }
 
@@ -1680,6 +1748,10 @@ impl AppState {
                     )
                 }
             }
+            Overlay::Media(_) => matches!(
+                keycode,
+                KEY_J | KEY_K | KEY_H | KEY_L | KEY_UP | KEY_DOWN | KEY_LEFT | KEY_RIGHT
+            ),
             Overlay::ImportSessions(_) => {
                 if mods.ctrl {
                     false
@@ -1959,6 +2031,14 @@ impl AppState {
                 }
             }
             WindowEvent::PointerScroll { dy, .. } => {
+                if let Overlay::Media(gv) = &mut self.overlay {
+                    if hit_rect(gv.list_rect, self.mouse_x, self.mouse_y)
+                        && gv.scroll_list(if dy > 0.0 { 3 } else { -3 })
+                    {
+                        self.dirty = true;
+                    }
+                    return;
+                }
                 if let Overlay::DiffReview(dv) = &mut self.overlay {
                     let step = if dy > 0.0 { 3isize } else { -3isize };
                     if hit_rect(dv.file_pane_rect, self.mouse_x, self.mouse_y) {
@@ -2596,6 +2676,22 @@ impl AppState {
                     self.dirty = true;
                 }
             }
+            HitTarget::MediaEntryRow(idx) => {
+                if let Overlay::Media(gv) = &mut self.overlay
+                    && gv.select_entry_by_click(idx)
+                {
+                    self.sync_gallery_media();
+                    self.dirty = true;
+                }
+            }
+            HitTarget::MediaVersionThumb(idx) => {
+                if let Overlay::Media(gv) = &mut self.overlay
+                    && gv.select_version_by_click(idx)
+                {
+                    self.sync_gallery_media();
+                    self.dirty = true;
+                }
+            }
             HitTarget::DiffFileRow(fidx) => {
                 if let Overlay::DiffReview(dv) = &mut self.overlay {
                     dv.file_idx = fidx;
@@ -2802,9 +2898,14 @@ impl AppState {
                     self.step_session_keeping_focus(-1);
                     return;
                 }
-                // Host utilities (`Ctrl+Shift+D` diff review, `Ctrl+Shift+B` toggle rail)
+                // Host utilities (`Ctrl+Shift+D` diff review, `Ctrl+Shift+I` images,
+                // `Ctrl+Shift+B` toggle rail)
                 KEY_D => {
                     self.open_diff_review();
+                    return;
+                }
+                KEY_I => {
+                    self.open_media_gallery();
                     return;
                 }
                 KEY_B => {
@@ -3203,6 +3304,251 @@ impl AppState {
                 self.dirty = true;
             }
             _ => {}
+        }
+    }
+
+    fn open_media_gallery(&mut self) {
+        let Some((host, sid, sname, dir, rev)) = self.active_session().map(|s| {
+            (
+                s.effective_host().to_owned(),
+                s.id.clone(),
+                s.name.clone(),
+                s.directory.clone(),
+                s.media_revision,
+            )
+        }) else {
+            self.notify("IMAGES", "select a session first");
+            return;
+        };
+        self.open_media_gallery_for(host, sid, sname, dir, rev);
+    }
+
+    fn open_media_gallery_for(
+        &mut self,
+        host: String,
+        sid: String,
+        sname: String,
+        dir: String,
+        revision: u64,
+    ) {
+        // Give images that failed to fetch last time another chance.
+        self.media_files
+            .retain(|_, f| !matches!(f, MediaFile::Failed(_)));
+        let host_opt = Self::host_id_opt(&host);
+        self.overlay = Overlay::Media(Box::new(GalleryView::new(
+            host,
+            sid.clone(),
+            sname,
+            dir,
+            revision,
+        )));
+        self.hovered = None;
+        self.actions.push(UiAction::Rpc(Request::ListMedia {
+            host_id: host_opt,
+            session_id: sid,
+        }));
+        self.dirty = true;
+    }
+
+    /// Refetches the open images view's list when its session gained an image.
+    fn check_gallery_revision(&mut self) {
+        let Overlay::Media(gv) = &mut self.overlay else {
+            return;
+        };
+        let Some(rev) = self
+            .status
+            .sessions
+            .iter()
+            .find(|s| s.id == gv.session_id && s.effective_host().eq_ignore_ascii_case(&gv.host_id))
+            .map(|s| s.media_revision)
+        else {
+            return;
+        };
+        if rev != gv.seen_revision {
+            gv.seen_revision = rev;
+            self.actions.push(UiAction::Rpc(Request::ListMedia {
+                host_id: Self::host_id_opt(&gv.host_id),
+                session_id: gv.session_id.clone(),
+            }));
+        }
+    }
+
+    /// Queues fetches for what the images view shows (stage first, then the version strip)
+    /// and sends the stage request once every shown image is fetched.
+    fn sync_gallery_media(&mut self) {
+        let Overlay::Media(gv) = &mut self.overlay else {
+            return;
+        };
+        let host_opt = Self::host_id_opt(&gv.host_id);
+        let shown: Vec<String> = gv.shown_items().iter().map(|i| i.id.clone()).collect();
+        let mut wanted: Vec<(String, String)> = gv
+            .shown_items()
+            .iter()
+            .map(|i| (i.id.clone(), i.mime.clone()))
+            .collect();
+        if let Some(entry) = gv.selected_entry() {
+            for v in entry.versions.iter().rev() {
+                if !wanted.iter().any(|(id, _)| *id == v.id) {
+                    wanted.push((v.id.clone(), v.mime.clone()));
+                }
+            }
+        }
+        for (id, mime) in wanted {
+            if !self.media_files.contains_key(&id) {
+                self.media_files.insert(id.clone(), MediaFile::Pending);
+                self.actions.push(UiAction::MediaFetch(FetchJob {
+                    host_id: host_opt.clone(),
+                    session_id: gv.session_id.clone(),
+                    id,
+                    mime,
+                }));
+            }
+        }
+
+        if shown != gv.stage_ids {
+            gv.stage_ids = shown;
+            gv.stage_uvs = None;
+            gv.stage_error = None;
+            gv.stage_requested = false;
+        }
+        if gv.stage_requested || gv.stage_ids.is_empty() {
+            return;
+        }
+        let mut paths = Vec::with_capacity(gv.stage_ids.len());
+        for id in &gv.stage_ids {
+            match self.media_files.get(id) {
+                Some(MediaFile::Ready(p)) => paths.push(p.clone()),
+                Some(MediaFile::Failed(msg)) => {
+                    gv.stage_error = Some(msg.clone());
+                    gv.stage_requested = true;
+                    return;
+                }
+                Some(MediaFile::Pending) | None => return,
+            }
+        }
+        gv.stage_token += 1;
+        gv.stage_requested = true;
+        self.actions.push(UiAction::MediaStage {
+            token: gv.stage_token,
+            paths,
+        });
+    }
+
+    pub fn on_media_fetched(&mut self, id: String, path: PathBuf) {
+        self.media_files.insert(id, MediaFile::Ready(path));
+        self.sync_gallery_media();
+        self.dirty = true;
+    }
+
+    pub fn on_media_fetch_failed(&mut self, id: String, message: String) {
+        self.media_files.insert(id, MediaFile::Failed(message));
+        self.sync_gallery_media();
+        self.dirty = true;
+    }
+
+    /// Fetched files deleted to stay within the cache budget; refetched when next needed.
+    pub fn on_media_evicted(&mut self, ids: Vec<String>) {
+        for id in ids {
+            if matches!(self.media_files.get(&id), Some(MediaFile::Ready(_))) {
+                self.media_files.remove(&id);
+            }
+        }
+    }
+
+    pub fn on_gallery_stage_ready(&mut self, token: u64, uvs: Vec<[f32; 4]>) {
+        if let Overlay::Media(gv) = &mut self.overlay
+            && gv.stage_token == token
+        {
+            gv.stage_uvs = Some(uvs);
+            self.dirty = true;
+        }
+    }
+
+    pub fn on_gallery_stage_failed(&mut self, token: u64, message: String) {
+        if let Overlay::Media(gv) = &mut self.overlay
+            && gv.stage_token == token
+        {
+            gv.stage_error = Some(message);
+            self.dirty = true;
+        }
+    }
+
+    /// True while the images view waits on a stage upload for `token`.
+    pub fn gallery_wants_stage(&self, token: u64) -> bool {
+        matches!(&self.overlay, Overlay::Media(gv) if gv.stage_token == token)
+    }
+
+    /// Looks up (and bumps in the LRU) the version-strip thumbnails of the images view,
+    /// queueing decodes for fetched ones not in the atlas yet. Call before drawing.
+    pub fn prepare_media_tiles(&mut self, thumbs: &mut ThumbAtlas) {
+        self.media_tiles.clear();
+        let Overlay::Media(gv) = &self.overlay else {
+            return;
+        };
+        let Some(entry) = gv.selected_entry() else {
+            return;
+        };
+        for v in &entry.versions {
+            if let Some(tile) = thumbs.get_tile(&v.id, self.frame) {
+                self.media_tiles.insert(v.id.clone(), tile);
+            } else if let Some(MediaFile::Ready(path)) = self.media_files.get(&v.id)
+                && thumbs.needs_decode(&v.id)
+            {
+                thumbs.submit_path(v.id.clone(), path.clone());
+            }
+        }
+    }
+
+    fn handle_media_key(&mut self, keycode: u32, mods: Modifiers) {
+        let Overlay::Media(gv) = &mut self.overlay else {
+            return;
+        };
+        match gv.handle_key(keycode, mods) {
+            GalleryKeyAction::Ignored => {}
+            GalleryKeyAction::SelectionChanged => {
+                self.sync_gallery_media();
+                self.dirty = true;
+            }
+            GalleryKeyAction::Close => self.close_overlay(),
+            GalleryKeyAction::CopyPath => self.copy_media_path(),
+            GalleryKeyAction::Open => self.open_media_file(),
+            GalleryKeyAction::Notice(msg) => self.notify("IMAGES", msg),
+        }
+    }
+
+    fn copy_media_path(&mut self) {
+        let Overlay::Media(gv) = &self.overlay else {
+            return;
+        };
+        let Some(item) = gv.selected_item() else {
+            return;
+        };
+        let path = if !item.path.is_empty() {
+            item.path.clone()
+        } else if let Some(MediaFile::Ready(p)) = self.media_files.get(&item.id) {
+            p.display().to_string()
+        } else {
+            self.notify("IMAGES", "this screenshot isn't fetched yet");
+            return;
+        };
+        self.actions.push(UiAction::CopyText(path.clone()));
+        self.notify("COPY", path);
+    }
+
+    fn open_media_file(&mut self) {
+        let Overlay::Media(gv) = &self.overlay else {
+            return;
+        };
+        let Some(item) = gv.selected_item() else {
+            return;
+        };
+        match self.media_files.get(&item.id).cloned() {
+            Some(MediaFile::Ready(p)) => {
+                self.notify("OPEN", p.display().to_string());
+                self.actions.push(UiAction::OpenPath(p));
+            }
+            Some(MediaFile::Failed(msg)) => self.notify_error("IMAGES", msg),
+            Some(MediaFile::Pending) | None => self.notify("IMAGES", "still fetching this image"),
         }
     }
 
@@ -3733,6 +4079,22 @@ impl AppState {
                             "agy" => ImportToolFilter::Agy,
                             _ => ImportToolFilter::All,
                         };
+                    }
+                }
+                ExAction::OpenImages => {
+                    let marked = self.visible_marked_sessions();
+                    if marked.len() > 1 {
+                        self.notify("IMAGES", "the images view shows a single session");
+                    } else if let Some(s) = marked.into_iter().next() {
+                        self.open_media_gallery_for(
+                            s.effective_host().to_owned(),
+                            s.id,
+                            s.name,
+                            s.directory,
+                            s.media_revision,
+                        );
+                    } else {
+                        self.open_media_gallery();
                     }
                 }
                 ExAction::OpenDiff => {
@@ -4267,6 +4629,10 @@ impl AppState {
             self.handle_diff_review_key(keycode, mods, text);
             return;
         }
+        if matches!(self.overlay, Overlay::Media(_)) {
+            self.handle_media_key(keycode, mods);
+            return;
+        }
         if matches!(self.overlay, Overlay::ImportSessions(_)) {
             self.handle_import_key(keycode, mods, text);
             return;
@@ -4364,6 +4730,7 @@ impl AppState {
             | Overlay::Help { .. }
             | Overlay::ConfirmAction { .. }
             | Overlay::DiffReview(_)
+            | Overlay::Media(_)
             | Overlay::ImportSessions(_)
             | Overlay::CommandBar { .. } => return,
         }
@@ -4714,6 +5081,7 @@ impl AppState {
             Overlay::Help { .. }
             | Overlay::None
             | Overlay::DiffReview(_)
+            | Overlay::Media(_)
             | Overlay::ImportSessions(_)
             | Overlay::CommandBar { .. } => {}
         }
@@ -7118,9 +7486,40 @@ impl AppState {
 
                             // Line 2: optional compact host badge (when multi-host or remote) + `⎇ wt` + summary/dir.
                             let mut sub_x = row_x + 25.0 * s;
-                            let sub_right = row_x + row_w - 8.0 * s;
+                            let mut sub_right = row_x + row_w - 8.0 * s;
                             let sub_col = modulate_alpha(to_u32(pal.mut_fg), dim);
                             let sub_base = cy + 34.5 * s;
+
+                            // Muted image icon + count at the end of the row for sessions with images.
+                            if sess.media_count > 0 {
+                                let count = sess.media_count.to_string();
+                                let count_w = text.measure(FontFace::Mono, xs_px, &count);
+                                let icon_w = 12.0 * s;
+                                let badge_x = sub_right - count_w - icon_w - 3.0 * s;
+                                if badge_x > sub_x + 40.0 * s {
+                                    draw_icon_centered(
+                                        text,
+                                        dl,
+                                        AgIcon::Image,
+                                        badge_x + icon_w * 0.5,
+                                        sub_base - xs_px * 0.36,
+                                        11.0,
+                                        s,
+                                        sub_col,
+                                    );
+                                    text.draw_line(
+                                        dl,
+                                        FontFace::Mono,
+                                        xs_px,
+                                        sub_right - count_w,
+                                        sub_base,
+                                        count_w + 2.0 * s,
+                                        sub_col,
+                                        &count,
+                                    );
+                                    sub_right = badge_x - 6.0 * s;
+                                }
+                            }
 
                             if self.status.is_multi_host()
                                 && (self.visible_host_count() > 1 || !sess.is_local())
@@ -7839,6 +8238,11 @@ impl AppState {
                 dv.diff_visible_rows = vis_rows;
                 dv.file_pane_rect = file_pane_rect;
             }
+            Overlay::Media(gv) => {
+                let (vis_rows, list_rect) = self.draw_media_gallery_modal(ctx, w, h, gv);
+                gv.list_visible_rows = vis_rows;
+                gv.list_rect = list_rect;
+            }
             Overlay::ImportSessions(iv) => {
                 iv.visible_rows = self.draw_import_modal(ctx, w, h, iv);
             }
@@ -8475,6 +8879,7 @@ impl AppState {
                     ("Ctrl+Shift+: / :", "Command bar with fuzzy autocomplete"),
                     ("Ctrl+Shift+/ / /", "Fuzzy jump to session or group"),
                     ("Ctrl+Shift+D", "Git diff review (c/e/d comment · Shift+C send)"),
+                    ("Ctrl+Shift+I / :images", "Images view (j/k h/l · c compare · y/o)"),
                     ("Ctrl+Shift+B", "Toggle session rail"),
                     ("j / k / ↑ / ↓", "Move in rail (1–9 jump, Home/End/Shift+G, Tab)"),
                     ("h / l / Enter / i", "Fold group / enter terminal"),
@@ -9406,6 +9811,625 @@ impl AppState {
         dl.rect_bordered(mx, my, mw, mh, R_SURFACE * s, 0, bdr, to_u32(pal.bdr));
 
         (measured_vis_rows, file_pane_rect)
+    }
+
+    /// Images view: header, files/screenshots list, fitted image (or two versions side by
+    /// side in compare mode), version strip and key legend. Returns the list's visible row
+    /// count and rect (for scrolling).
+    fn draw_media_gallery_modal(
+        &mut self,
+        ctx: &mut RenderCtx<'_>,
+        w: f32,
+        h: f32,
+        gv: &GalleryView,
+    ) -> (usize, [f32; 4]) {
+        let RenderCtx {
+            text,
+            dl,
+            pal,
+            s,
+            alphas,
+        } = ctx;
+        let s = *s;
+        let alphas = *alphas;
+        let ovl_a = alphas.overlays;
+        let bdr = (1.0 * s).max(1.0);
+        let margin = (24.0 * s).round();
+        let mw = (w - margin * 2.0).max(320.0 * s);
+        let mh = (h - margin * 2.0).max(240.0 * s);
+        let mx = margin;
+        let my = margin;
+        let top_h = (42.0 * s).round();
+        let bot_h = (32.0 * s).round();
+        let xs_px = TEXT_XS * s;
+        let sm_px = TEXT_SM * s;
+        let md_px = TEXT_MD * s;
+        let lg_px = TEXT_LG * s;
+        let white = rgba(255, 255, 255, 255);
+        let now = now_secs();
+        let home = home_dir_str();
+
+        self.hits.push([mx, my, mw, mh], HitTarget::ModalBody);
+        dl.push_clip(mx + bdr, my + bdr, mw - bdr * 2.0, mh - bdr * 2.0);
+
+        // Header: "Images  <session>, N images" with "Esc close" on the right.
+        dl.rect(
+            mx + bdr,
+            my + bdr,
+            mw - bdr * 2.0,
+            top_h - bdr,
+            R_NONE,
+            to_u32(with_alpha(pal.sec, ovl_a)),
+        );
+        dl.rect(mx, my + top_h - bdr, mw, bdr, R_NONE, to_u32(pal.bdr));
+        let close_lbl = "Esc close";
+        let close_w = text.measure(FontFace::Mono, sm_px, close_lbl) + 16.0 * s;
+        let bh = 26.0 * s;
+        let close_rect = [
+            mx + mw - close_w - 10.0 * s,
+            my + (top_h - bh) * 0.5,
+            close_w,
+            bh,
+        ];
+        let close_hov = matches!(self.hovered, Some(HitTarget::ModalCloseBtn));
+        if close_hov {
+            dl.rect(
+                close_rect[0],
+                close_rect[1],
+                close_rect[2],
+                close_rect[3],
+                R_CTRL * s,
+                to_u32(pal.hov),
+            );
+        }
+        text.draw_line(
+            dl,
+            FontFace::Mono,
+            sm_px,
+            close_rect[0] + 8.0 * s,
+            baseline_center(close_rect[1], bh, sm_px),
+            close_w,
+            to_u32(if close_hov { pal.fg } else { pal.mut_fg }),
+            close_lbl,
+        );
+        self.hits.push(close_rect, HitTarget::ModalCloseBtn);
+
+        let title_x = mx + 16.0 * s;
+        let title_w = text.draw_line(
+            dl,
+            FontFace::UiSemiBold,
+            lg_px,
+            title_x,
+            baseline_center(my, top_h, lg_px),
+            160.0 * s,
+            to_u32(pal.fg),
+            "Images",
+        );
+        let sess_disp = if is_local_host(&gv.host_id) {
+            gv.session_name.clone()
+        } else {
+            format!("{}:{}", gv.host_id, gv.session_name)
+        };
+        let subtitle = if gv.loading || gv.error.is_some() {
+            sess_disp
+        } else {
+            format!("{sess_disp}, {}", plural(gv.item_count, "image", "images"))
+        };
+        let sub_x = title_x + title_w + 12.0 * s;
+        text.draw_elided(
+            dl,
+            FontFace::Mono,
+            sm_px,
+            sub_x,
+            baseline_center(my, top_h, sm_px),
+            (close_rect[0] - sub_x - 12.0 * s).max(20.0 * s),
+            to_u32(pal.mut_fg),
+            &subtitle,
+        );
+
+        // Body: list (left) + image pane (right), strictly disjoint.
+        let body_y = my + top_h;
+        let body_h = (mh - top_h - bot_h).max(40.0 * s);
+        let list_w = (280.0 * s).min(mw * 0.34).round();
+        let list_rect = [mx, body_y, list_w, body_h];
+        dl.rect(
+            mx + bdr,
+            body_y,
+            list_w - bdr,
+            body_h,
+            0.0,
+            to_u32(with_alpha(pal.sec, ovl_a)),
+        );
+        dl.rect(mx + list_w - bdr, body_y, bdr, body_h, 0.0, to_u32(pal.bdr));
+        let main_x = mx + list_w;
+        let main_w = (mw - list_w - bdr).max(80.0 * s);
+        dl.rect(
+            main_x,
+            body_y,
+            main_w,
+            body_h,
+            R_NONE,
+            to_u32(with_alpha(pal.bg, ovl_a)),
+        );
+
+        let row_h = (28.0 * s).round();
+        let vis_rows = ((body_h - 16.0 * s) / row_h).floor().max(1.0) as usize;
+        let rows = list_rows(&gv.entries);
+        let start = gv.list_scroll.min(rows.len().saturating_sub(vis_rows));
+        let l_clip = [mx + bdr, body_y, list_w - bdr * 2.0, body_h];
+        dl.push_clip(l_clip[0], l_clip[1], l_clip[2], l_clip[3]);
+        for (slot, row) in rows.iter().enumerate().skip(start).take(vis_rows + 1) {
+            let ry = body_y + 8.0 * s + (slot - start) as f32 * row_h;
+            match *row {
+                ListRow::Header(kind) => {
+                    text.draw_line(
+                        dl,
+                        FontFace::Mono,
+                        sm_px,
+                        mx + 14.0 * s,
+                        baseline_center(ry, row_h, sm_px) + 2.0 * s,
+                        list_w - 28.0 * s,
+                        to_u32(pal.mut_fg),
+                        group_title(kind),
+                    );
+                }
+                ListRow::Entry(ei) => {
+                    let Some(entry) = gv.entries.get(ei) else {
+                        continue;
+                    };
+                    let sel = ei == gv.entry_idx;
+                    let target = HitTarget::MediaEntryRow(ei);
+                    let hov = self.hovered.as_ref() == Some(&target);
+                    if sel || hov {
+                        dl.rect(
+                            mx + 5.0 * s,
+                            ry,
+                            list_w - 11.0 * s,
+                            row_h - 2.0 * s,
+                            R_CTRL * s,
+                            to_u32(if sel { pal.sel } else { pal.hov }),
+                        );
+                    }
+                    if sel {
+                        dl.rect(
+                            mx + 5.0 * s,
+                            ry + 5.0 * s,
+                            (ACCENT_BAR_W * s).max(2.0),
+                            row_h - 12.0 * s,
+                            1.0 * s,
+                            to_u32(pal.acc),
+                        );
+                    }
+                    let newest = entry.versions.last();
+                    let (name, meta) = match entry.kind {
+                        EntryKind::File => (
+                            display_path(&entry.key, &gv.session_dir, home),
+                            if entry.versions.len() == 1 {
+                                "1".to_owned()
+                            } else {
+                                plural(entry.versions.len(), "version", "versions")
+                            },
+                        ),
+                        EntryKind::Screenshot => (
+                            format!(
+                                "screenshot {}",
+                                local_hhmm(newest.map_or(0, |v| v.first_seen))
+                            ),
+                            newest
+                                .and_then(|v| v.tool.clone())
+                                .unwrap_or_else(|| "Claude".to_owned()),
+                        ),
+                    };
+                    let base = baseline_center(ry, row_h - 2.0 * s, sm_px);
+                    let meta_w = text.measure(FontFace::Mono, xs_px, &meta);
+                    let meta_x = mx + list_w - 14.0 * s - meta_w;
+                    text.draw_line(
+                        dl,
+                        FontFace::Mono,
+                        xs_px,
+                        meta_x,
+                        base,
+                        meta_w + 2.0 * s,
+                        to_u32(pal.mut_fg),
+                        &meta,
+                    );
+                    let name_max = (meta_x - 8.0 * s - (mx + 14.0 * s)).max(24.0 * s);
+                    let shown = if entry.kind == EntryKind::File {
+                        elide_left_path(text, FontFace::Mono, sm_px, &name, name_max)
+                    } else {
+                        name
+                    };
+                    text.draw_elided(
+                        dl,
+                        FontFace::Mono,
+                        sm_px,
+                        mx + 14.0 * s,
+                        base,
+                        name_max,
+                        to_u32(if sel {
+                            pal.fg
+                        } else {
+                            mix_rgba(pal.fg, pal.mut_fg, 0.25)
+                        }),
+                        &shown,
+                    );
+                    self.hits
+                        .push_clipped([mx, ry, list_w, row_h], l_clip, target);
+                }
+            }
+        }
+        draw_row_scrollbar(
+            &mut RenderCtx {
+                text,
+                dl,
+                pal,
+                s,
+                alphas,
+            },
+            [
+                mx + list_w - 5.0 * s,
+                body_y + 4.0 * s,
+                2.5 * s,
+                (body_h - 8.0 * s).max(1.0),
+            ],
+            rows.len(),
+            vis_rows,
+            start,
+            0.5,
+        );
+        dl.pop_clip();
+
+        // Image pane.
+        let pad = 16.0 * s;
+        let cx = main_x + pad;
+        let cw = (main_w - pad * 2.0).max(40.0 * s);
+        let m_clip = [main_x, body_y, main_w, body_h];
+        dl.push_clip(m_clip[0], m_clip[1], m_clip[2], m_clip[3]);
+        let notice = |text: &mut TextEngine, dl: &mut DrawList, title: &str, detail: &str| {
+            text.draw_line(
+                dl,
+                FontFace::UiSemiBold,
+                md_px,
+                cx,
+                body_y + 40.0 * s,
+                cw,
+                to_u32(pal.fg),
+                title,
+            );
+            let (l1, l2) = wrap_two_lines(text, FontFace::Mono, sm_px, detail, cw);
+            text.draw_line(
+                dl,
+                FontFace::Mono,
+                sm_px,
+                cx,
+                body_y + 64.0 * s,
+                cw,
+                to_u32(pal.mut_fg),
+                &l1,
+            );
+            if let Some(l2) = l2 {
+                text.draw_elided(
+                    dl,
+                    FontFace::Mono,
+                    sm_px,
+                    cx,
+                    body_y + 84.0 * s,
+                    cw,
+                    to_u32(pal.mut_fg),
+                    &l2,
+                );
+            }
+        };
+        if gv.loading {
+            draw_throbber(
+                dl,
+                cx + 10.0 * s,
+                body_y + 30.0 * s,
+                14.0 * s,
+                self.anim_tick,
+                to_u32(pal.fg),
+            );
+            text.draw_line(
+                dl,
+                FontFace::Mono,
+                sm_px,
+                cx + 26.0 * s,
+                body_y + 34.0 * s,
+                cw - 26.0 * s,
+                to_u32(pal.mut_fg),
+                "Loading images…",
+            );
+        } else if let Some(err) = &gv.error {
+            notice(text, dl, "Images unavailable", err);
+        } else if gv.entries.is_empty() {
+            notice(
+                text,
+                dl,
+                "No images yet",
+                "Image paths printed in the terminal, and images Claude reads or receives, show up here.",
+            );
+        } else if let Some(entry) = gv.selected_entry() {
+            let shown = gv.shown_items();
+            let pair = if gv.compare { gv.compare_pair() } else { None };
+
+            // Info line: path + version detail on the left, dimensions and type on the right.
+            let info_base = body_y + pad + sm_px;
+            let title = match entry.kind {
+                EntryKind::File => display_path(&entry.key, &gv.session_dir, home),
+                EntryKind::Screenshot => format!(
+                    "screenshot {}",
+                    local_hhmm(entry.versions.last().map_or(0, |v| v.first_seen))
+                ),
+            };
+            let n = entry.versions.len();
+            let detail = match pair {
+                Some((older, newer)) => format!("comparing v{} and v{}", older + 1, newer + 1),
+                None if n > 1 => format!("v{} of {n}", gv.version_idx + 1),
+                None => match entry.kind {
+                    EntryKind::File => String::new(),
+                    EntryKind::Screenshot => entry
+                        .versions
+                        .last()
+                        .and_then(|v| v.tool.as_deref())
+                        .map_or_else(|| "from Claude".to_owned(), |t| format!("from {t}")),
+                },
+            };
+            let dims = gv
+                .selected_item()
+                .map(|it| {
+                    format!(
+                        "{}×{} {}, {}",
+                        it.width,
+                        it.height,
+                        mime_label(&it.mime),
+                        format_bytes(it.bytes)
+                    )
+                })
+                .unwrap_or_default();
+            let dims_w = text.measure(FontFace::Mono, sm_px, &dims);
+            text.draw_line(
+                dl,
+                FontFace::Mono,
+                sm_px,
+                cx + cw - dims_w,
+                info_base,
+                dims_w + 2.0 * s,
+                to_u32(pal.mut_fg),
+                &dims,
+            );
+            let left_max = (cw - dims_w - 16.0 * s).max(40.0 * s);
+            let detail_w = if detail.is_empty() {
+                0.0
+            } else {
+                text.measure(FontFace::Mono, sm_px, &detail) + 14.0 * s
+            };
+            let title_max = (left_max - detail_w).max(left_max * 0.5);
+            let title_shown = elide_left_path(text, FontFace::Mono, sm_px, &title, title_max);
+            let tw = text.draw_line(
+                dl,
+                FontFace::Mono,
+                sm_px,
+                cx,
+                info_base,
+                title_max,
+                to_u32(pal.fg),
+                &title_shown,
+            );
+            if !detail.is_empty() {
+                text.draw_elided(
+                    dl,
+                    FontFace::Mono,
+                    sm_px,
+                    cx + tw + 14.0 * s,
+                    info_base,
+                    (left_max - tw - 14.0 * s).max(10.0 * s),
+                    to_u32(pal.mut_fg),
+                    &detail,
+                );
+            }
+
+            // Version strip along the bottom (files only).
+            let thumb_w = (96.0 * s).round();
+            let thumb_h = (54.0 * s).round();
+            let thumb_gap = 8.0 * s;
+            let has_strip = entry.kind == EntryKind::File;
+            let strip_y = body_y + body_h - pad - thumb_h;
+            let stage_y = info_base + 12.0 * s;
+            let stage_bottom = if has_strip {
+                strip_y - 12.0 * s
+            } else {
+                body_y + body_h - pad
+            };
+            let stage_h = (stage_bottom - stage_y).max(40.0 * s);
+
+            // Stage: one fitted image, or two panes with captions in compare mode.
+            let caption_h = if pair.is_some() { 24.0 * s } else { 0.0 };
+            let pane_gap = 12.0 * s;
+            let panes = shown.len().max(1);
+            let pane_w = (cw - pane_gap * (panes as f32 - 1.0)) / panes as f32;
+            for (k, it) in shown.iter().enumerate() {
+                let px = cx + k as f32 * (pane_w + pane_gap);
+                let pane = [px, stage_y, pane_w, stage_h - caption_h];
+                let is_newer = pair.is_some() && k == 1;
+                let frame_col = if is_newer { pal.acc } else { pal.bdr };
+                dl.rect_bordered(
+                    pane[0],
+                    pane[1],
+                    pane[2],
+                    pane[3],
+                    R_CTRL * s,
+                    to_u32(with_alpha(pal.sec, ovl_a)),
+                    bdr,
+                    to_u32(frame_col),
+                );
+                let inner = [
+                    pane[0] + 2.0 * s,
+                    pane[1] + 2.0 * s,
+                    pane[2] - 4.0 * s,
+                    pane[3] - 4.0 * s,
+                ];
+                if let Some(uv) = gv.stage_uvs.as_ref().and_then(|u| u.get(k)) {
+                    let [fx, fy, fw, fh] = aspect_fit(inner, it.width, it.height);
+                    dl.stage(fx, fy, fw, fh, 0.0, *uv, white, 0.0, 0);
+                } else if let Some(err) = &gv.stage_error {
+                    let (l1, l2) =
+                        wrap_two_lines(text, FontFace::Mono, sm_px, err, inner[2] - 24.0 * s);
+                    let mid = inner[1] + inner[3] * 0.5;
+                    text.draw_line(
+                        dl,
+                        FontFace::Mono,
+                        sm_px,
+                        inner[0] + 12.0 * s,
+                        mid,
+                        inner[2] - 24.0 * s,
+                        to_u32(pal.err),
+                        &l1,
+                    );
+                    if let Some(l2) = l2 {
+                        text.draw_elided(
+                            dl,
+                            FontFace::Mono,
+                            sm_px,
+                            inner[0] + 12.0 * s,
+                            mid + 20.0 * s,
+                            inner[2] - 24.0 * s,
+                            to_u32(pal.err),
+                            &l2,
+                        );
+                    }
+                } else {
+                    draw_throbber(
+                        dl,
+                        inner[0] + inner[2] * 0.5,
+                        inner[1] + inner[3] * 0.5,
+                        16.0 * s,
+                        self.anim_tick,
+                        to_u32(pal.mut_fg),
+                    );
+                }
+                if let Some((older, newer)) = pair {
+                    let vi = if k == 0 { older } else { newer };
+                    let cap_base = baseline_center(stage_y + stage_h - caption_h, caption_h, sm_px);
+                    text.draw_line(
+                        dl,
+                        FontFace::MonoBold,
+                        sm_px,
+                        px,
+                        cap_base,
+                        pane_w * 0.5,
+                        to_u32(pal.fg),
+                        &format!("v{}", vi + 1),
+                    );
+                    let when = format!("{} ago", format_age(it.first_seen, now));
+                    let when_w = text.measure(FontFace::Mono, sm_px, &when);
+                    text.draw_line(
+                        dl,
+                        FontFace::Mono,
+                        sm_px,
+                        px + pane_w - when_w,
+                        cap_base,
+                        when_w + 2.0 * s,
+                        to_u32(pal.mut_fg),
+                        &when,
+                    );
+                }
+            }
+
+            if has_strip {
+                let fit = (((cw + thumb_gap) / (thumb_w + thumb_gap)).floor() as usize).max(1);
+                let first = if n <= fit {
+                    0
+                } else {
+                    gv.version_idx.saturating_sub(fit - 1).min(n - fit)
+                };
+                for (slot, vi) in (first..n).take(fit).enumerate() {
+                    let v = &entry.versions[vi];
+                    let tx = cx + slot as f32 * (thumb_w + thumb_gap);
+                    let target = HitTarget::MediaVersionThumb(vi);
+                    let hov = self.hovered.as_ref() == Some(&target);
+                    let in_pair = pair.is_some_and(|(o, nw)| vi == o || vi == nw);
+                    let border = if vi == gv.version_idx {
+                        pal.acc
+                    } else if in_pair || hov {
+                        pal.mut_fg
+                    } else {
+                        pal.bdr
+                    };
+                    let bw = (2.0 * s).max(2.0);
+                    dl.rect_bordered(
+                        tx,
+                        strip_y,
+                        thumb_w,
+                        thumb_h,
+                        R_CTRL * s,
+                        to_u32(with_alpha(pal.sec, ovl_a)),
+                        bw,
+                        to_u32(border),
+                    );
+                    if let Some(tile) = self.media_tiles.get(&v.id) {
+                        let inner = [
+                            tx + bw,
+                            strip_y + bw,
+                            thumb_w - bw * 2.0,
+                            thumb_h - bw * 2.0,
+                        ];
+                        let [fx, fy, fw, fh] = aspect_fit(inner, tile.width, tile.height);
+                        dl.image(fx, fy, fw, fh, 0.0, tile.uv, white, 0.0, 0);
+                    }
+                    let tag = format!("v{}", vi + 1);
+                    let tag_w = text.measure(FontFace::Mono, xs_px, &tag);
+                    let tag_x = tx + thumb_w - tag_w - 6.0 * s;
+                    let tag_y = strip_y + thumb_h - xs_px - 6.0 * s;
+                    dl.rect(
+                        tag_x - 3.0 * s,
+                        tag_y,
+                        tag_w + 6.0 * s,
+                        xs_px + 4.0 * s,
+                        R_CTRL * 0.5 * s,
+                        to_u32(with_alpha(pal.bg, 0.78)),
+                    );
+                    text.draw_line(
+                        dl,
+                        FontFace::Mono,
+                        xs_px,
+                        tag_x,
+                        baseline_center(tag_y, xs_px + 4.0 * s, xs_px),
+                        tag_w + 2.0 * s,
+                        to_u32(pal.fg),
+                        &tag,
+                    );
+                    self.hits
+                        .push_clipped([tx, strip_y, thumb_w, thumb_h], m_clip, target);
+                }
+            }
+        }
+        dl.pop_clip();
+
+        // Footer: key legend.
+        let bot_y = my + mh - bot_h;
+        dl.rect(
+            mx + bdr,
+            bot_y,
+            mw - bdr * 2.0,
+            bot_h - bdr,
+            R_NONE,
+            to_u32(with_alpha(pal.sec, ovl_a)),
+        );
+        dl.rect(mx, bot_y, mw, bdr, R_NONE, to_u32(pal.bdr));
+        text.draw_elided(
+            dl,
+            FontFace::Mono,
+            xs_px,
+            mx + 16.0 * s,
+            baseline_center(bot_y, bot_h, xs_px),
+            mw - 32.0 * s,
+            to_u32(pal.mut_fg),
+            "j/k image   h/l version   c compare   y copy path   o open in viewer   Esc close",
+        );
+
+        dl.pop_clip();
+        dl.rect_bordered(mx, my, mw, mh, R_SURFACE * s, 0, bdr, to_u32(pal.bdr));
+        (vis_rows, list_rect)
     }
 
     fn draw_import_modal(
@@ -12059,5 +13083,243 @@ mod tests {
         app.handle_response(Response::Status(Box::new(pruned_status)));
         assert!(!app.is_session_marked(LOCAL_HOST_ID, "s-loc"));
         assert!(app.is_session_marked("gpu", "s-gpu"));
+    }
+
+    fn media_item(id: &str, path: &str, seq: u64) -> velterm_core::model::MediaItem {
+        velterm_core::model::MediaItem {
+            id: id.into(),
+            path: path.into(),
+            source: if path.is_empty() {
+                velterm_core::model::MediaSource::Transcript
+            } else {
+                velterm_core::model::MediaSource::Output
+            },
+            tool: None,
+            mime: "image/png".into(),
+            bytes: 2048,
+            width: 1600,
+            height: 900,
+            first_seen: 100 + seq,
+            seq,
+        }
+    }
+
+    fn gallery_app() -> AppState {
+        let mut app = AppState::new(ThemeKind::Monolith, 1200, 800, 1.0, None);
+        app.connected = true;
+        let mut st = make_marking_status();
+        st.sessions[0].media_count = 3;
+        st.sessions[0].media_revision = 3;
+        app.status = st;
+        app.rebuild_rail();
+        app.active_session_id = Some("s1".into());
+        let _ = app.take_actions();
+        app
+    }
+
+    fn fetch_ids(actions: &[UiAction]) -> Vec<String> {
+        actions
+            .iter()
+            .filter_map(|a| match a {
+                UiAction::MediaFetch(job) => Some(job.id.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn stage_request(actions: &[UiAction]) -> Option<(u64, Vec<PathBuf>)> {
+        actions.iter().find_map(|a| match a {
+            UiAction::MediaStage { token, paths } => Some((*token, paths.clone())),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn media_gallery_opens_fetches_stages_and_handles_keys() {
+        let mut app = gallery_app();
+        let ctrl_shift = Modifiers {
+            ctrl: true,
+            shift: true,
+            ..Default::default()
+        };
+        // Ctrl+Shift+I is claimed by the host layer even while the terminal has focus.
+        app.focus = FocusMode::Term;
+        app.handle_key(KEY_I, ctrl_shift, None);
+        assert!(matches!(&app.overlay, Overlay::Media(gv) if gv.loading && gv.session_id == "s1"));
+        let acts = app.take_actions();
+        assert!(matches!(
+            acts.as_slice(),
+            [UiAction::Rpc(Request::ListMedia { host_id: None, session_id })] if session_id == "s1"
+        ));
+        assert!(app.has_active_throbber());
+
+        app.handle_response(Response::Media {
+            session_id: "s1".into(),
+            items: vec![
+                media_item("c", "/tmp/out/render.png", 3),
+                media_item("shot", "", 2),
+                media_item("a", "/tmp/out/render.png", 1),
+            ],
+        });
+        // The newest version of the first file is shown; the strip's other version follows.
+        let acts = app.take_actions();
+        assert_eq!(fetch_ids(&acts), vec!["c", "a"]);
+        assert!(stage_request(&acts).is_none(), "stage waits for the fetch");
+
+        app.on_media_fetched("a".into(), PathBuf::from("/cache/a.png"));
+        assert!(stage_request(&app.take_actions()).is_none());
+        app.on_media_fetched("c".into(), PathBuf::from("/cache/c.png"));
+        let (t1, paths) = stage_request(&app.take_actions()).unwrap();
+        assert_eq!(paths, vec![PathBuf::from("/cache/c.png")]);
+        assert!(app.gallery_wants_stage(t1));
+        app.on_gallery_stage_ready(t1, vec![[0.0, 0.0, 0.5, 0.5]]);
+        assert!(matches!(&app.overlay, Overlay::Media(gv) if gv.stage_uvs.is_some()));
+
+        // c: compare v1 | v2, both already fetched -> one stage request with two paths.
+        app.handle_key(KEY_C, Modifiers::default(), Some('c'));
+        let (t2, paths) = stage_request(&app.take_actions()).unwrap();
+        assert!(t2 > t1);
+        assert_eq!(
+            paths,
+            vec![PathBuf::from("/cache/a.png"), PathBuf::from("/cache/c.png")]
+        );
+        assert!(!app.gallery_wants_stage(t1), "stale uploads are refused");
+
+        // y copies the file's path, o opens the fetched copy.
+        app.handle_key(KEY_Y, Modifiers::default(), Some('y'));
+        let acts = app.take_actions();
+        assert!(matches!(
+            acts.as_slice(),
+            [UiAction::CopyText(p)] if p == "/tmp/out/render.png"
+        ));
+        app.handle_key(vellum::event::KEY_O, Modifiers::default(), Some('o'));
+        assert!(matches!(
+            app.take_actions().as_slice(),
+            [UiAction::OpenPath(p)] if p == &PathBuf::from("/cache/c.png")
+        ));
+
+        // j: the screenshot (no strip beyond itself); a failed fetch shows in place.
+        app.handle_key(KEY_J, Modifiers::default(), Some('j'));
+        assert_eq!(fetch_ids(&app.take_actions()), vec!["shot"]);
+        app.on_media_fetch_failed("shot".into(), "no media shot in session s1".into());
+        assert!(matches!(
+            &app.overlay,
+            Overlay::Media(gv) if gv.stage_error.as_deref() == Some("no media shot in session s1")
+        ));
+        // y on a screenshot with no file on disk has nothing fetched to copy.
+        app.handle_key(KEY_Y, Modifiers::default(), Some('y'));
+        assert!(app.take_actions().is_empty());
+
+        // j/k/h/l repeat; Esc closes and stops stage work.
+        assert!(app.is_key_repeatable(KEY_J, Modifiers::default(), Some('j')));
+        assert!(!app.is_key_repeatable(KEY_C, Modifiers::default(), Some('c')));
+        app.handle_key(KEY_ESC, Modifiers::default(), None);
+        assert!(matches!(app.overlay, Overlay::None));
+        assert!(matches!(
+            app.take_actions().as_slice(),
+            [UiAction::MediaStop]
+        ));
+        assert!(matches!(
+            app.media_files.get("shot"),
+            Some(MediaFile::Failed(_))
+        ));
+
+        // Reopening retries failed fetches.
+        app.execute_command_bar(CmdMode::Ex, "img");
+        assert!(matches!(&app.overlay, Overlay::Media(_)));
+        assert!(!app.media_files.contains_key("shot"));
+    }
+
+    #[test]
+    fn media_gallery_shows_list_errors_in_place_and_refreshes_on_revision() {
+        let mut app = gallery_app();
+        app.execute_command_bar(CmdMode::Ex, "images");
+        let _ = app.take_actions();
+        app.handle_response(Response::Error {
+            message: "media from remote hosts isn't supported yet".into(),
+        });
+        assert!(matches!(
+            &app.overlay,
+            Overlay::Media(gv) if !gv.loading
+                && gv.error.as_deref() == Some("media from remote hosts isn't supported yet")
+        ));
+        assert!(
+            app.toast.is_none(),
+            "the error shows in the view, not as a toast"
+        );
+
+        // An unchanged revision does not refetch; a new one does.
+        let list_requests = |acts: Vec<UiAction>| -> Vec<String> {
+            acts.into_iter()
+                .filter_map(|a| match a {
+                    UiAction::Rpc(Request::ListMedia { session_id, .. }) => Some(session_id),
+                    _ => None,
+                })
+                .collect()
+        };
+        let st = app.status.clone();
+        app.handle_response(Response::Status(Box::new(st.clone())));
+        assert!(list_requests(app.take_actions()).is_empty());
+        let mut bumped = st;
+        bumped.sessions[0].media_revision = 4;
+        bumped.sessions[0].media_count = 4;
+        app.handle_response(Response::Status(Box::new(bumped.clone())));
+        assert_eq!(list_requests(app.take_actions()), vec!["s1"]);
+        app.handle_response(Response::Status(Box::new(bumped)));
+        assert!(
+            list_requests(app.take_actions()).is_empty(),
+            "one refetch per revision"
+        );
+
+        // A list for another session is ignored.
+        app.handle_response(Response::Media {
+            session_id: "s2".into(),
+            items: vec![media_item("z", "/tmp/z.png", 1)],
+        });
+        assert!(matches!(&app.overlay, Overlay::Media(gv) if gv.entries.is_empty()));
+    }
+
+    #[test]
+    fn media_gallery_draws_compare_stage_and_rail_count() {
+        let mut text = TextEngine::new();
+        let mut dl = DrawList::new(16384);
+        let mut app = gallery_app();
+
+        // Rail: a session with images gets an icon + count at the end of its row.
+        app.status.sessions[0].media_count = 0;
+        app.build_draw_list(&mut text, &mut dl, None);
+        let without = dl.prims.len();
+        app.status.sessions[0].media_count = 3;
+        app.build_draw_list(&mut text, &mut dl, None);
+        assert_eq!(dl.prims.len(), without + 2, "icon + one digit");
+
+        app.execute_command_bar(CmdMode::Ex, "images");
+        app.handle_response(Response::Media {
+            session_id: "s1".into(),
+            items: vec![
+                media_item("c", "/tmp/out/render.png", 2),
+                media_item("a", "/tmp/out/render.png", 1),
+            ],
+        });
+        app.handle_key(KEY_C, Modifiers::default(), Some('c'));
+        app.on_media_fetched("a".into(), PathBuf::from("/cache/a.png"));
+        app.on_media_fetched("c".into(), PathBuf::from("/cache/c.png"));
+        let (token, _) = stage_request(&app.take_actions()).unwrap();
+        app.on_gallery_stage_ready(token, vec![[0.0, 0.0, 0.2, 0.2], [0.3, 0.0, 0.5, 0.2]]);
+        app.build_draw_list(&mut text, &mut dl, None);
+
+        let stages: Vec<[f32; 4]> = dl
+            .prims
+            .iter()
+            .filter(|p| (p.rbk >> 16) & 0xFF == vellum::prim::KIND_STAGE)
+            .map(|p| p.rect)
+            .collect();
+        assert_eq!(stages.len(), 2, "compare mode draws both versions");
+        assert!(
+            stages[0][0] + stages[0][2] <= stages[1][0],
+            "older left, newer right"
+        );
+        // 1600x900 keeps its aspect ratio in each pane.
+        assert!((stages[0][2] / stages[0][3] - 16.0 / 9.0).abs() < 0.01);
     }
 }

@@ -1443,6 +1443,8 @@ impl AppState {
             Response::Pane { .. }
             | Response::WaitResult { .. }
             | Response::MediaData { .. }
+            | Response::MediaInline { .. }
+            | Response::MuxReply { .. }
             | Response::MeshStatus { .. }
             | Response::PairInvite { .. } => {}
         }

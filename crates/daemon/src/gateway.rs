@@ -173,6 +173,13 @@ pub fn gateway_filter(req: &Request) -> Result<(), &'static str> {
         | Request::CompleteDir { .. }
         | Request::ListMedia { .. }
         | Request::GetMedia { .. } => Ok(()),
+        Request::Mux { request, .. } => {
+            if matches!(request.as_ref(), Request::Mux { .. }) {
+                Err(DENIED_OVER_GATEWAY)
+            } else {
+                gateway_filter(request)
+            }
+        }
         Request::Quit
         | Request::Show { .. }
         | Request::Hide

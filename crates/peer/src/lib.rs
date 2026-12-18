@@ -361,23 +361,40 @@ async fn ws_pair(
     headers: HeaderMap,
     State(state): State<Arc<PeerState>>,
 ) -> impl IntoResponse {
-    if !state.check_admission(&headers) {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
     if room_hash.len() < 16 || room_hash.len() > 128 {
         return StatusCode::BAD_REQUEST.into_response();
     }
+    let admitted = state.check_admission(&headers);
+    if !admitted {
+        // Zero-config QR onboarding: allow an unauthenticated joiner ONLY if an authenticated
+        // initiator is already parked in this 256-bit pairing room.
+        let has_initiator = state.pair_rooms.lock().await.contains_key(&room_hash);
+        if !has_initiator {
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
+    }
     ws.max_message_size(64 * 1024)
-        .on_upgrade(move |socket| handle_pair_room(socket, room_hash, state))
+        .on_upgrade(move |socket| handle_pair_room(socket, room_hash, admitted, state))
 }
 
-async fn handle_pair_room(mut socket: WebSocket, room_hash: String, state: Arc<PeerState>) {
+async fn handle_pair_room(
+    mut socket: WebSocket,
+    room_hash: String,
+    admitted: bool,
+    state: Arc<PeerState>,
+) {
     // Check if an initiator is already parked in this room.
     let existing = { state.pair_rooms.lock().await.remove(&room_hash) };
 
     if let Some(slot) = existing {
         // We are the joiner: hand our socket to the initiator's task so one task owns the splice.
         let _ = slot.peer_tx.send(socket);
+        return;
+    }
+
+    // Never allow an unauthenticated client to open/park a new pairing room.
+    if !admitted {
+        let _ = socket.close().await;
         return;
     }
 
@@ -829,6 +846,58 @@ mod tests {
             panic!("expected forwarded msg");
         };
         assert_eq!(serde_json::from_str::<PairRoomMsg>(&got).unwrap(), m);
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn pairing_room_allows_unauth_joiner_only_when_auth_initiator_parked() {
+        let (addr, handle) = spawn_for_test(
+            "127.0.0.1:0".parse().unwrap(),
+            PeerServerConfig {
+                relay_token: Some("secret-token".into()),
+            },
+        )
+        .await
+        .unwrap();
+        let base = format!("ws://{addr}");
+        let room = pairing_room_hash("99-cobalt-prism");
+
+        // Unauthenticated client cannot open a new room.
+        assert!(connect_ws(&format!("{base}/v1/pair/{room}"), None)
+            .await
+            .is_err());
+
+        // Authenticated initiator parks in the room.
+        let mut p1 = connect_ws(&format!("{base}/v1/pair/{room}"), Some("secret-token"))
+            .await
+            .unwrap();
+        // Give the initiator task a moment to insert into pair_rooms.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        // Unauthenticated joiner (e.g. brand-new iPhone scanning QR) can join that exact room.
+        let mut p2 = connect_ws(&format!("{base}/v1/pair/{room}"), None)
+            .await
+            .unwrap();
+
+        let Some(Ok(WsMsg::Text(r1))) = p1.next().await else {
+            panic!("expected Ready 1");
+        };
+        let Some(Ok(WsMsg::Text(r2))) = p2.next().await else {
+            panic!("expected Ready 2");
+        };
+        assert_eq!(
+            serde_json::from_str::<PairRoomMsg>(&r1).unwrap(),
+            PairRoomMsg::Ready {
+                role: "initiator".into()
+            }
+        );
+        assert_eq!(
+            serde_json::from_str::<PairRoomMsg>(&r2).unwrap(),
+            PairRoomMsg::Ready {
+                role: "joiner".into()
+            }
+        );
 
         handle.abort();
     }

@@ -343,13 +343,18 @@ impl MeshManager {
         let (read, write) = tokio::io::split(stream);
         // 1-hop local-only Watch for Peer daemons; full view allowed for thin Clients (veltermapp).
         let local_only_watch = entry.role == PeerRole::Peer;
+        let filter = if entry.role == PeerRole::Client {
+            mesh_client_filter
+        } else {
+            gateway_filter
+        };
         let event_rx = deps.subscribe_events();
         let conn_fut = connection(
             read,
             write,
             deps.with_local_only_watch(local_only_watch),
             event_rx,
-            gateway_filter,
+            filter,
         );
         tokio::select! {
             _ = conn_fut => {}
@@ -1388,6 +1393,23 @@ async fn wait_revoked(rx: &mut watch::Receiver<bool>) {
         if rx.changed().await.is_err() {
             std::future::pending::<()>().await;
         }
+    }
+}
+
+/// Request policy for mTLS-authenticated `PeerRole::Client` nodes (e.g. `veltermapp` on iPhone):
+/// allows all session/media work plus cluster status & peer approval/revocation, while still
+/// preventing remote daemon shutdown (`Quit`), desktop window control, or cluster key rotation.
+fn mesh_client_filter(req: &Request) -> Result<(), &'static str> {
+    match req {
+        Request::Mux { request, .. } => {
+            if matches!(request.as_ref(), Request::Mux { .. }) {
+                Err("nested mux requests are not allowed")
+            } else {
+                mesh_client_filter(request)
+            }
+        }
+        Request::MeshStatus | Request::PeerApprove { .. } | Request::PeerUntrust { .. } => Ok(()),
+        other => gateway_filter(other),
     }
 }
 

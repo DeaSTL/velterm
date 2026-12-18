@@ -15,7 +15,10 @@ use std::path::PathBuf;
 /// Bumped to 5 for media previews (`Request::ListMedia` / `Request::GetMedia`, and
 /// `Session::media_count` / `media_revision`). Older daemons answer both requests with an
 /// `invalid request` error.
-pub const PROTOCOL_VERSION: u32 = 5;
+///
+/// Bumped to 6 for in-band multiplexed RPCs on `Watch` connections (`Request::Mux` /
+/// `Response::MuxReply` and inline `Response::MediaInline`).
+pub const PROTOCOL_VERSION: u32 = 6;
 pub const IPC_MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
 
 /// Largest image `veltermd` caches (and so the largest `Response::MediaData` payload).
@@ -495,6 +498,13 @@ pub enum Request {
         session_id: String,
         id: String,
     },
+    /// In-band multiplexed RPC sent over an active `Watch` connection (protocol v6+).
+    /// The daemon executes `request` concurrently without interrupting status streaming and
+    /// answers with `Response::MuxReply { req_id, response }`.
+    Mux {
+        req_id: String,
+        request: Box<Request>,
+    },
 }
 
 fn is_false(b: &bool) -> bool {
@@ -531,6 +541,7 @@ impl Request {
             | Self::CompleteDir { host_id, .. }
             | Self::ListMedia { host_id, .. }
             | Self::GetMedia { host_id, .. } => host_id.as_deref(),
+            Self::Mux { request, .. } => request.explicit_host_id(),
             Self::Status
             | Self::Watch
             | Self::Hide
@@ -654,6 +665,18 @@ pub enum Response {
         id: String,
         mime: String,
         bytes: u64,
+    },
+    /// Base64-encoded image returned for `Request::GetMedia` inside `Request::Mux` (protocol v6+).
+    MediaInline {
+        session_id: String,
+        id: String,
+        mime: String,
+        data_base64: String,
+    },
+    /// Reply to `Request::Mux` on a persistent `Watch` connection (protocol v6+).
+    MuxReply {
+        req_id: String,
+        response: Box<Response>,
     },
     /// Mesh status & peer inventory (`Request::MeshStatus`).
     MeshStatus {

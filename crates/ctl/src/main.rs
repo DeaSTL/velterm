@@ -1493,6 +1493,17 @@ fn print_response(resp: &Response, as_json: bool, quiet: bool) {
                 sas
             );
         }
+        Response::MediaInline {
+            id,
+            mime,
+            data_base64,
+            ..
+        } => {
+            println!("{id} ({mime}, {} base64 chars)", data_base64.len());
+        }
+        Response::MuxReply { response, .. } => {
+            print_response(response, as_json, quiet);
+        }
     }
 }
 

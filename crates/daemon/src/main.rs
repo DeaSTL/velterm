@@ -2376,6 +2376,7 @@ async fn handle_local_request(
         | Request::WaitSession { .. }
         | Request::ListMedia { .. }
         | Request::GetMedia { .. }
+        | Request::Mux { .. }
         | Request::MeshStatus
         | Request::PeerPairPrepare
         | Request::PeerPairComplete { .. }

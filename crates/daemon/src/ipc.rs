@@ -14,6 +14,7 @@ use velterm_core::protocol::{
     encode_pty_resize, is_media_id, socket_path,
 };
 use anyhow::{Context, Result};
+use base64::Engine as _;
 use std::fs::{DirBuilder, File, OpenOptions};
 use std::future::Future;
 use std::os::fd::AsRawFd;
@@ -27,6 +28,10 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWrite
 use tokio::sync::{Semaphore, broadcast, mpsc, oneshot, watch};
 
 const MAX_IPC_CONNECTIONS: usize = 64;
+const MAX_INFLIGHT_MUX_RPCS: usize = 16;
+/// Upper bound on raw image bytes inlined as base64 inside `Response::MediaInline` (stays safely
+/// inside `IPC_MAX_LINE_BYTES` after ~4/3 base64 expansion). Larger images use dedicated `GetMedia`.
+const MEDIA_INLINE_MAX_BYTES: u64 = 5 * 1024 * 1024;
 
 pub type Incoming = (Request, Reply);
 pub type Sink = mpsc::Sender<Incoming>;
@@ -261,6 +266,16 @@ async fn read_bounded_line<R: AsyncRead + Unpin>(
     max_bytes: usize,
 ) -> std::io::Result<ReadLineOutcome> {
     out.clear();
+    read_bounded_line_continue(reader, out, max_bytes).await
+}
+
+/// Cancel-safe bounded line reader: preserves partial bytes already accumulated in `out` if
+/// cancelled inside `tokio::select!`. Caller must clear `out` after consuming `Line`/`TooLarge`.
+async fn read_bounded_line_continue<R: AsyncRead + Unpin>(
+    reader: &mut tokio::io::BufReader<R>,
+    out: &mut Vec<u8>,
+    max_bytes: usize,
+) -> std::io::Result<ReadLineOutcome> {
     loop {
         let buf = reader.fill_buf().await?;
         if buf.is_empty() {
@@ -407,6 +422,10 @@ where
                     None
                 };
                 write_line(&mut write, &Response::Status(Box::new(snap))).await?;
+                let (mux_tx, mut mux_rx) = mpsc::channel::<Response>(MAX_INFLIGHT_MUX_RPCS * 2);
+                let mux_sem = Arc::new(Semaphore::new(MAX_INFLIGHT_MUX_RPCS));
+                let mut watch_line_buf: Vec<u8> = Vec::with_capacity(1024);
+                let mut watch_read_open = true;
                 loop {
                     tokio::select! {
                         res = status.changed() => {
@@ -431,8 +450,127 @@ where
                                 Err(broadcast::error::RecvError::Closed) => return Ok(()),
                             }
                         }
+                        Some(reply) = mux_rx.recv() => {
+                            write_line(&mut write, &reply).await?;
+                        }
+                        read_res = read_bounded_line_continue(&mut reader, &mut watch_line_buf, IPC_MAX_LINE_BYTES), if watch_read_open => {
+                            match read_res? {
+                                ReadLineOutcome::Eof => {
+                                    // Half-closed write end: keep streaming Watch updates.
+                                    watch_read_open = false;
+                                }
+                                ReadLineOutcome::TooLarge => {
+                                    watch_line_buf.clear();
+                                    write_line(
+                                        &mut write,
+                                        &Response::error(format!(
+                                            "mux request line exceeds max length ({IPC_MAX_LINE_BYTES} bytes)"
+                                        )),
+                                    )
+                                    .await?;
+                                }
+                                ReadLineOutcome::Line => {
+                                    let raw_line = std::mem::take(&mut watch_line_buf);
+                                    let parsed = std::str::from_utf8(&raw_line)
+                                        .map_err(|e| format!("invalid utf-8 request: {e}"))
+                                        .and_then(|s| {
+                                            let trimmed = s.trim();
+                                            if trimmed.is_empty() {
+                                                Ok(None)
+                                            } else {
+                                                serde_json::from_str::<Request>(trimmed)
+                                                    .map(Some)
+                                                    .map_err(|e| format!("invalid request: {e}"))
+                                            }
+                                        });
+                                    match parsed {
+                                        Ok(None) => {}
+                                        Err(msg) => {
+                                            write_line(&mut write, &Response::error(msg)).await?;
+                                        }
+                                        Ok(Some(Request::Mux { req_id, request })) => {
+                                            if let Err(msg) = filter(&request) {
+                                                write_line(
+                                                    &mut write,
+                                                    &Response::MuxReply {
+                                                        req_id,
+                                                        response: Box::new(Response::error(msg)),
+                                                    },
+                                                )
+                                                .await?;
+                                                continue;
+                                            }
+                                            let Ok(permit) = Arc::clone(&mux_sem).try_acquire_owned() else {
+                                                write_line(
+                                                    &mut write,
+                                                    &Response::MuxReply {
+                                                        req_id,
+                                                        response: Box::new(Response::error(
+                                                            "too many concurrent multiplexed requests",
+                                                        )),
+                                                    },
+                                                )
+                                                .await?;
+                                                continue;
+                                            };
+                                            let sink_c = sink.clone();
+                                            let media_c = media.clone();
+                                            let remote_c = remote.clone();
+                                            let status_c = status.clone();
+                                            let tx_c = mux_tx.clone();
+                                            tokio::spawn(async move {
+                                                let _permit = permit;
+                                                let resp = execute_mux_request(
+                                                    *request,
+                                                    sink_c,
+                                                    media_c,
+                                                    remote_c,
+                                                    status_c,
+                                                    local_only_watch,
+                                                )
+                                                .await;
+                                                let _ = tx_c
+                                                    .send(Response::MuxReply {
+                                                        req_id,
+                                                        response: Box::new(resp),
+                                                    })
+                                                    .await;
+                                            });
+                                        }
+                                        Ok(Some(_)) => {
+                                            write_line(
+                                                &mut write,
+                                                &Response::error(
+                                                    "only `mux` requests are allowed on an active `watch` stream",
+                                                ),
+                                            )
+                                            .await?;
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
+            }
+            Request::Mux { req_id, request } => {
+                let resp = execute_mux_request(
+                    *request,
+                    sink.clone(),
+                    media.clone(),
+                    remote.clone(),
+                    status.clone(),
+                    local_only_watch,
+                )
+                .await;
+                write_line(
+                    &mut write,
+                    &Response::MuxReply {
+                        req_id,
+                        response: Box::new(resp),
+                    },
+                )
+                .await?;
             }
             Request::ListMedia {
                 host_id,
@@ -514,6 +652,130 @@ fn local_only_fingerprint(status: &DaemonStatus) -> DaemonStatus {
     let mut fp = status.clone();
     fp.revision = 0;
     fp
+}
+
+async fn execute_mux_request(
+    req: Request,
+    sink: Sink,
+    media: Option<Arc<MediaLibrary>>,
+    remote: Option<Arc<MeshManager>>,
+    mut status: watch::Receiver<DaemonStatus>,
+    local_only_watch: bool,
+) -> Response {
+    match req {
+        Request::Attach { .. } | Request::Watch | Request::Mux { .. } => {
+            Response::error("streaming requests cannot be multiplexed inside `mux`")
+        }
+        Request::Status => {
+            let mut snap = status.borrow().clone();
+            if local_only_watch {
+                snap = filter_status_local_only(snap);
+            }
+            Response::Status(Box::new(snap))
+        }
+        Request::ListMedia {
+            host_id,
+            session_id,
+        } => {
+            list_media(
+                media.as_ref(),
+                remote.as_ref(),
+                &status,
+                host_id.as_deref(),
+                &session_id,
+            )
+            .await
+        }
+        Request::GetMedia {
+            host_id,
+            session_id,
+            id,
+        } => {
+            get_media_inline(
+                media.as_ref(),
+                &status,
+                host_id.as_deref(),
+                &session_id,
+                &id,
+            )
+            .await
+        }
+        Request::WaitSession {
+            host_id,
+            session_id,
+            until,
+            timeout_secs,
+        } => {
+            wait_for_session(
+                &mut status,
+                host_id.as_deref(),
+                &session_id,
+                &until,
+                timeout_secs,
+            )
+            .await
+        }
+        other => {
+            let (tx, rx) = oneshot::channel();
+            if sink.send((other, Reply(Some(tx)))).await.is_err() {
+                return Response::error("veltermd is shutting down");
+            }
+            let (response, ack) = rx
+                .await
+                .unwrap_or_else(|_| (Response::error("veltermd didn't answer"), None));
+            if let Some(ack) = ack {
+                let _ = ack.send(());
+            }
+            response
+        }
+    }
+}
+
+async fn get_media_inline(
+    media: Option<&Arc<MediaLibrary>>,
+    status: &watch::Receiver<DaemonStatus>,
+    host_hint: Option<&str>,
+    target: &str,
+    id: &str,
+) -> Response {
+    if !is_media_id(id) {
+        return Response::error("invalid media id (expected 64 hex digits)");
+    }
+    let (media, session_id) = match resolve_media_target(media, status, host_hint, target) {
+        Ok(ResolvedMediaTarget::Local { media, session_id }) => (media, session_id),
+        Ok(ResolvedMediaTarget::Remote { .. }) => {
+            return Response::error(
+                "remote inline media must be requested directly from the owning node",
+            );
+        }
+        Err(msg) => return Response::error(msg),
+    };
+    let (sid, mid) = (session_id.clone(), id.to_owned());
+    let blob = tokio::task::spawn_blocking(move || media.blob(&sid, &mid))
+        .await
+        .ok()
+        .flatten();
+    let Some(blob) = blob else {
+        return Response::error(format!("no media {id} in session {session_id}"));
+    };
+    if blob.bytes > MEDIA_INLINE_MAX_BYTES {
+        return Response::error(format!(
+            "media {id} exceeds inline limit ({} bytes > {MEDIA_INLINE_MAX_BYTES}); use dedicated get_media stream",
+            blob.bytes
+        ));
+    }
+    let bytes = match tokio::fs::read(&blob.path).await {
+        Ok(b) if b.len() as u64 == blob.bytes => b,
+        Ok(_) => return Response::error(format!("cached media {id} is damaged")),
+        Err(e) => return Response::error(format!("media {id} is no longer cached: {e}")),
+    };
+    let data_base64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    Response::MediaInline {
+        session_id,
+        id: id.to_owned(),
+        mime: blob.mime,
+        data_base64,
+    }
 }
 
 enum ResolvedMediaTarget {
@@ -2724,5 +2986,46 @@ mod tests {
             }
             ResolvedMediaTarget::Local { .. } => panic!("expected Remote media target"),
         }
+    }
+
+    #[tokio::test]
+    async fn watch_multiplexes_in_band_rpc_while_streaming_status() {
+        let server = TestServer::start("mux-watch");
+        let mut watcher = TestClient::connect(&server.sock_path).await;
+
+        let Response::Status(initial) = watcher.send(&Request::Watch).await else {
+            panic!("expected initial Watch status");
+        };
+        assert_eq!(initial.revision, 0);
+
+        // Send a multiplexed RPC on the SAME Watch socket without opening a new connection.
+        let reply = watcher
+            .send(&Request::Mux {
+                req_id: "r-42".into(),
+                request: Box::new(Request::Status),
+            })
+            .await;
+        match reply {
+            Response::MuxReply { req_id, response } => {
+                assert_eq!(req_id, "r-42");
+                assert!(matches!(*response, Response::Status(_)));
+            }
+            other => panic!("expected MuxReply, got {other:?}"),
+        }
+
+        // Subsequent daemon status change still streams cleanly over the same Watch socket.
+        server
+            .hub
+            .publish_status(DaemonStatus {
+                revision: 7,
+                ..DaemonStatus::default()
+            });
+        let next = watcher.read_response().await;
+        match next {
+            Response::Status(st) => assert_eq!(st.revision, 7),
+            other => panic!("expected streamed Status rev=7, got {other:?}"),
+        }
+
+        server.shutdown().await;
     }
 }

@@ -116,6 +116,7 @@ pub struct MeshManager {
     relay_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     listener_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     discovery_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    runtime_deps: RwLock<Option<(tokio_rustls::TlsAcceptor, ConnDeps)>>,
     bound_addr: RwLock<Option<SocketAddr>>,
     lan_seen_tx: broadcast::Sender<NodeId>,
     /// Per-peer revocation channels: flipping to `true` immediately drops active inbound &
@@ -155,6 +156,7 @@ impl MeshManager {
             relay_task: Mutex::new(None),
             listener_task: Mutex::new(None),
             discovery_task: Mutex::new(None),
+            runtime_deps: RwLock::new(None),
             bound_addr: RwLock::new(None),
             lan_seen_tx,
             revocations: Mutex::new(HashMap::new()),
@@ -184,6 +186,7 @@ impl MeshManager {
             relay_task: Mutex::new(None),
             listener_task: Mutex::new(None),
             discovery_task: Mutex::new(None),
+            runtime_deps: RwLock::new(None),
             bound_addr: RwLock::new(None),
             lan_seen_tx,
             revocations: Mutex::new(HashMap::new()),
@@ -211,6 +214,9 @@ impl MeshManager {
         let bound = listener.local_addr()?;
         if let Ok(mut b) = self.bound_addr.write() {
             *b = Some(bound);
+        }
+        if let Ok(mut rd) = self.runtime_deps.write() {
+            *rd = Some((acceptor.clone(), deps.clone()));
         }
 
         // 1. Spawn inbound mTLS TCP listener.
@@ -596,12 +602,21 @@ impl MeshManager {
         if (peer_bundle.relay_url.is_some() || peer_bundle.relay_token.is_some())
             && let Ok(mut c) = self.config.write()
         {
-            if let Some(u) = peer_bundle.relay_url {
+            if let Some(u) = peer_bundle.relay_url.clone() {
                 c.relay_url = Some(u);
             }
-            if let Some(t) = peer_bundle.relay_token {
+            if let Some(t) = peer_bundle.relay_token.clone() {
                 c.relay_token = Some(t);
             }
+        }
+        // If pairing bootstrapped a Relay URL on a Node that started without one, spin up
+        // the Tier 1/Tier 2 Relay client immediately (no daemon restart needed).
+        if let Some(new_relay_url) = peer_bundle.relay_url.filter(|s| !s.trim().is_empty())
+            && let Ok(rd) = self.runtime_deps.read()
+            && let Some((ref acceptor, ref deps)) = *rd
+        {
+            let tok = self.config.read().ok().and_then(|c| c.relay_token.clone());
+            self.start_relay_client(new_relay_url, tok, port, acceptor.clone(), deps.clone());
         }
 
         let entry = PeerEntry {

@@ -1,15 +1,18 @@
-//! Persistent Ed25519 Node identity (X.509 self-signed cert + signing key) and client-side
-//! `ClusterKey` storage (`~/.config/velterm/{node.key,cluster.key}`).
+//! Persistent NIST P-256 Node identity (X.509 self-signed cert + ECDSA signing key) and
+//! client-side `ClusterKey` storage (`~/.config/velterm/{node.key,cluster.key}`).
+//!
+//! Using NIST P-256 guarantees native TLS 1.3 mTLS and CryptoKit/Security.framework
+//! compatibility on iOS (`NWProtocolTLS` + `SecIdentity`) as well as Linux/macOS (`rustls`).
 
 use anyhow::{Context, Result};
-use ed25519_dalek::SigningKey;
-use ed25519_dalek::pkcs8::{DecodePrivateKey, EncodePrivateKey};
-use rcgen::{CertificateParams, DistinguishedName, DnType, KeyPair, PKCS_ED25519};
+use p256::ecdsa::SigningKey;
+use p256::pkcs8::{DecodePrivateKey, EncodePrivateKey};
+use rcgen::{CertificateParams, DistinguishedName, DnType, KeyPair, PKCS_ECDSA_P256_SHA256};
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use std::path::{Path, PathBuf};
 use velterm_core::mesh::{ClusterKey, NodeId, encode_hex};
 
-/// Cryptographic identity of this **Node**: a single Ed25519 keypair used both for X.509 mTLS
+/// Cryptographic identity of this **Node**: a single NIST P-256 keypair used both for X.509 mTLS
 /// certificates and for signing Tier 1 endpoint records / Relay auth challenges.
 #[derive(Clone)]
 pub struct NodeIdentity {
@@ -20,19 +23,20 @@ pub struct NodeIdentity {
 }
 
 impl NodeIdentity {
-    /// Loads the Ed25519 PKCS#8 private key from `key_path`, generating and saving one (mode 0600)
-    /// if absent, and builds its deterministic self-signed X.509 certificate.
+    /// Loads the NIST P-256 PKCS#8 private key from `key_path`, generating and saving one (mode 0600)
+    /// if absent, and builds its self-signed X.509 certificate.
     pub fn load_or_generate(key_path: &Path, node_name: &str) -> Result<Self> {
         let signing_key = if key_path.exists() {
             let der = std::fs::read(key_path)
                 .with_context(|| format!("failed to read node key at {}", key_path.display()))?;
-            SigningKey::from_pkcs8_der(&der)
-                .map_err(|e| anyhow::anyhow!("invalid Ed25519 PKCS#8 key in {}: {e}", key_path.display()))?
+            SigningKey::from_pkcs8_der(&der).map_err(|e| {
+                anyhow::anyhow!("invalid P-256 PKCS#8 key in {}: {e}", key_path.display())
+            })?
         } else {
-            let sk = SigningKey::generate(&mut rand::rngs::OsRng);
+            let sk = SigningKey::random(&mut rand::rngs::OsRng);
             let doc = sk
                 .to_pkcs8_der()
-                .map_err(|e| anyhow::anyhow!("encode Ed25519 PKCS#8: {e}"))?;
+                .map_err(|e| anyhow::anyhow!("encode P-256 PKCS#8: {e}"))?;
             write_private_file(key_path, doc.as_bytes())?;
             sk
         };
@@ -41,21 +45,21 @@ impl NodeIdentity {
 
     /// Generates an ephemeral in-memory identity (for tests).
     pub fn generate_ephemeral(node_name: &str) -> Result<Self> {
-        let sk = SigningKey::generate(&mut rand::rngs::OsRng);
+        let sk = SigningKey::random(&mut rand::rngs::OsRng);
         Self::from_signing_key(sk, node_name)
     }
 
     pub fn from_signing_key(signing_key: SigningKey, node_name: &str) -> Result<Self> {
         let pkcs8_doc = signing_key
             .to_pkcs8_der()
-            .map_err(|e| anyhow::anyhow!("encode Ed25519 PKCS#8: {e}"))?;
+            .map_err(|e| anyhow::anyhow!("encode P-256 PKCS#8: {e}"))?;
         let key_pkcs8_der = pkcs8_doc.as_bytes().to_vec();
 
         let key_pair = KeyPair::from_der_and_sign_algo(
             &PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_pkcs8_der.clone())),
-            &PKCS_ED25519,
+            &PKCS_ECDSA_P256_SHA256,
         )
-        .map_err(|e| anyhow::anyhow!("rcgen KeyPair from Ed25519 PKCS#8: {e}"))?;
+        .map_err(|e| anyhow::anyhow!("rcgen KeyPair from P-256 PKCS#8: {e}"))?;
 
         let mut params = CertificateParams::new(vec!["velterm.local".to_owned()])
             .map_err(|e| anyhow::anyhow!("rcgen params: {e}"))?;
@@ -71,7 +75,7 @@ impl NodeIdentity {
 
         let node_id = NodeId::from_cert_der(cert_der.as_ref())
             .map_err(|e| anyhow::anyhow!("compute NodeId from generated cert: {e}"))?;
-        let expected_from_vk = NodeId::from_ed25519_verifying_key(&signing_key.verifying_key());
+        let expected_from_vk = NodeId::from_p256_verifying_key(signing_key.verifying_key());
         debug_assert_eq!(node_id, expected_from_vk);
 
         Ok(Self {
@@ -83,7 +87,7 @@ impl NodeIdentity {
     }
 
     pub fn pubkey_hex(&self) -> String {
-        encode_hex(self.signing_key.verifying_key().as_bytes())
+        encode_hex(self.signing_key.verifying_key().to_encoded_point(false).as_bytes())
     }
 
     pub fn private_key_der(&self) -> PrivateKeyDer<'static> {
@@ -144,10 +148,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cert_der_node_id_matches_ed25519_verifying_key() {
+    fn cert_der_node_id_matches_p256_verifying_key() {
         let id = NodeIdentity::generate_ephemeral("linux-dev").unwrap();
         let from_cert = NodeId::from_cert_der(id.cert_der.as_ref()).unwrap();
-        let from_vk = NodeId::from_ed25519_verifying_key(&id.signing_key.verifying_key());
+        let from_vk = NodeId::from_p256_verifying_key(id.signing_key.verifying_key());
         assert_eq!(id.node_id, from_cert);
         assert_eq!(from_cert, from_vk);
     }

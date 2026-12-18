@@ -609,7 +609,7 @@ fn constant_time_str_eq(a: &str, b: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ed25519_dalek::SigningKey;
+    use p256::ecdsa::SigningKey;
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
     use tokio_tungstenite::tungstenite::Message as WsMsg;
     use velterm_core::mesh::{ClusterKey, encode_base64, pairing_room_hash, sign_relay_challenge};
@@ -657,11 +657,11 @@ mod tests {
             panic!("bad challenge");
         };
         let vk = sk.verifying_key();
-        let node_id = NodeId::from_ed25519_verifying_key(&vk);
+        let node_id = NodeId::from_p256_verifying_key(vk);
         let sig = sign_relay_challenge(&nonce_hex, sk);
         let auth = RelayControlClientMsg::Auth {
             node_id,
-            pubkey_hex: encode_hex(vk.as_bytes()),
+            pubkey_hex: encode_hex(vk.to_encoded_point(false).as_bytes()),
             signature_hex: sig,
             cluster_room_id: room_id.to_owned(),
         };
@@ -701,8 +701,8 @@ mod tests {
 
         let cluster = ClusterKey::generate();
         let room = cluster.room_id();
-        let sk_a = SigningKey::generate(&mut rand::rngs::OsRng);
-        let sk_b = SigningKey::generate(&mut rand::rngs::OsRng);
+        let sk_a = SigningKey::random(&mut rand::rngs::OsRng);
+        let sk_b = SigningKey::random(&mut rand::rngs::OsRng);
         let (_id_a, mut ws_a) = auth_control(&base, Some(token), &sk_a, &room).await;
         let (id_b, mut ws_b) = auth_control(&base, Some(token), &sk_b, &room).await;
 

@@ -4,7 +4,8 @@
 use base64::Engine;
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce};
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use p256::ecdsa::signature::{Signer, Verifier};
+use p256::ecdsa::{Signature, SigningKey, VerifyingKey};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -16,14 +17,19 @@ pub const DEFAULT_MESH_PORT: u16 = 7682;
 pub const DEFAULT_LAN_DISCOVERY_PORT: u16 = 7683;
 pub const DEFAULT_LAN_MULTICAST_V4: &str = "239.255.76.82";
 
-/// RFC 8410 DER SubjectPublicKeyInfo prefix for a raw 32-byte Ed25519 public key:
-/// `SEQUENCE { SEQUENCE { OID 1.3.101.112 }, BIT STRING (0 unused bits, 32 bytes) }`.
-const ED25519_SPKI_PREFIX: [u8; 12] = [
-    0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+/// RFC 5480 DER SubjectPublicKeyInfo prefix for an uncompressed 65-byte NIST P-256 public key
+/// (`0x04 || X(32) || Y(32)`):
+/// `SEQUENCE { SEQUENCE { OID id-ecPublicKey, OID prime256v1 }, BIT STRING (0 unused bits, 65 bytes) }`.
+///
+/// Using NIST P-256 ensures 100% native TLS 1.3 mTLS and CryptoKit/Security.framework
+/// interoperability on iOS (`NWProtocolTLS` + `SecIdentity`) as well as Linux/macOS (`rustls`).
+const P256_SPKI_PREFIX: [u8; 26] = [
+    0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08,
+    0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00,
 ];
 
 /// Persistent cryptographic identity of a **Node** or **Client**:
-/// SHA-256 of its Ed25519 SubjectPublicKeyInfo (SPKI) DER bytes.
+/// SHA-256 of its NIST P-256 SubjectPublicKeyInfo (SPKI) DER bytes.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct NodeId([u8; 32]);
 
@@ -36,12 +42,13 @@ impl NodeId {
         &self.0
     }
 
-    /// Computes the canonical `NodeId` directly from an Ed25519 verifying key using
-    /// the RFC 8410 SPKI DER encoding (guaranteed identical to `from_cert_der`).
-    pub fn from_ed25519_verifying_key(vk: &VerifyingKey) -> Self {
-        let mut spki = [0u8; 44];
-        spki[..12].copy_from_slice(&ED25519_SPKI_PREFIX);
-        spki[12..].copy_from_slice(vk.as_bytes());
+    /// Computes the canonical `NodeId` directly from a NIST P-256 verifying key using
+    /// the RFC 5480 SPKI DER encoding (guaranteed identical to `from_cert_der` and iOS CryptoKit).
+    pub fn from_p256_verifying_key(vk: &VerifyingKey) -> Self {
+        let ep = vk.to_encoded_point(false);
+        let mut spki = [0u8; 91];
+        spki[..26].copy_from_slice(&P256_SPKI_PREFIX);
+        spki[26..].copy_from_slice(ep.as_bytes());
         let digest = Sha256::digest(spki);
         let mut out = [0u8; 32];
         out.copy_from_slice(&digest);
@@ -296,7 +303,7 @@ impl SignedEndpointRecord {
         let mut msg = Vec::with_capacity(32 + record_json.len());
         msg.extend_from_slice(b"velterm endpoint record v1\0");
         msg.extend_from_slice(record_json.as_bytes());
-        let sig = signing_key.sign(&msg);
+        let sig: Signature = signing_key.sign(&msg);
         Ok(Self {
             record_json,
             signature_hex: encode_hex(&sig.to_bytes()),
@@ -306,15 +313,16 @@ impl SignedEndpointRecord {
     pub fn verify(&self) -> Result<EndpointRecord, String> {
         let record: EndpointRecord = serde_json::from_str(&self.record_json)
             .map_err(|e| format!("invalid endpoint record json: {e}"))?;
-        let pub_bytes = decode_hex_32(&record.pubkey_hex)?;
-        let vk = VerifyingKey::from_bytes(&pub_bytes)
-            .map_err(|e| format!("invalid ed25519 pubkey: {e}"))?;
-        let expected_id = NodeId::from_ed25519_verifying_key(&vk);
+        let pub_bytes = decode_hex(&record.pubkey_hex)?;
+        let vk = VerifyingKey::from_sec1_bytes(&pub_bytes)
+            .map_err(|e| format!("invalid P-256 SEC1 pubkey: {e}"))?;
+        let expected_id = NodeId::from_p256_verifying_key(&vk);
         if expected_id != record.node_id {
             return Err("endpoint record node_id does not match pubkey".to_owned());
         }
         let sig_bytes = decode_hex_64(&self.signature_hex)?;
-        let sig = Signature::from_bytes(&sig_bytes);
+        let sig = Signature::from_slice(&sig_bytes)
+            .map_err(|e| format!("invalid P-256 signature bytes: {e}"))?;
         let mut msg = Vec::with_capacity(32 + self.record_json.len());
         msg.extend_from_slice(b"velterm endpoint record v1\0");
         msg.extend_from_slice(self.record_json.as_bytes());
@@ -531,12 +539,13 @@ pub fn build_pairing_qr_uri(
 // Relay (`velterm-peer`) wire protocol shared between server & daemon
 // ---------------------------------------------------------------------------
 
-/// Signed Ed25519 challenge-response authenticating a Node's presence on Tier 1 Relay.
+/// Signed P-256 ECDSA challenge-response authenticating a Node's presence on Tier 1 Relay.
 pub fn sign_relay_challenge(nonce_hex: &str, signing_key: &SigningKey) -> String {
     let mut msg = Vec::with_capacity(32 + nonce_hex.len());
     msg.extend_from_slice(b"velterm relay auth v1\0");
     msg.extend_from_slice(nonce_hex.as_bytes());
-    encode_hex(&signing_key.sign(&msg).to_bytes())
+    let sig: Signature = signing_key.sign(&msg);
+    encode_hex(&sig.to_bytes())
 }
 
 pub fn verify_relay_challenge(
@@ -545,14 +554,15 @@ pub fn verify_relay_challenge(
     pubkey_hex: &str,
     signature_hex: &str,
 ) -> Result<(), String> {
-    let pub_bytes = decode_hex_32(pubkey_hex)?;
-    let vk = VerifyingKey::from_bytes(&pub_bytes)
-        .map_err(|e| format!("invalid pubkey: {e}"))?;
-    if NodeId::from_ed25519_verifying_key(&vk) != *node_id {
+    let pub_bytes = decode_hex(pubkey_hex)?;
+    let vk = VerifyingKey::from_sec1_bytes(&pub_bytes)
+        .map_err(|e| format!("invalid P-256 pubkey: {e}"))?;
+    if NodeId::from_p256_verifying_key(&vk) != *node_id {
         return Err("node_id does not match pubkey".to_owned());
     }
     let sig_bytes = decode_hex_64(signature_hex)?;
-    let sig = Signature::from_bytes(&sig_bytes);
+    let sig = Signature::from_slice(&sig_bytes)
+        .map_err(|e| format!("invalid P-256 signature: {e}"))?;
     let mut msg = Vec::with_capacity(32 + nonce_hex.len());
     msg.extend_from_slice(b"velterm relay auth v1\0");
     msg.extend_from_slice(nonce_hex.as_bytes());
@@ -1036,10 +1046,10 @@ mod tests {
 
     #[test]
     fn node_id_roundtrip_and_symmetric_sas() {
-        let sk_a = SigningKey::generate(&mut rand::rngs::OsRng);
-        let sk_b = SigningKey::generate(&mut rand::rngs::OsRng);
-        let a = NodeId::from_ed25519_verifying_key(&sk_a.verifying_key());
-        let b = NodeId::from_ed25519_verifying_key(&sk_b.verifying_key());
+        let sk_a = SigningKey::random(&mut rand::rngs::OsRng);
+        let sk_b = SigningKey::random(&mut rand::rngs::OsRng);
+        let a = NodeId::from_p256_verifying_key(sk_a.verifying_key());
+        let b = NodeId::from_p256_verifying_key(sk_b.verifying_key());
 
         let parsed: NodeId = a.to_canonical().parse().unwrap();
         assert_eq!(a, parsed);
@@ -1063,8 +1073,8 @@ mod tests {
     fn lan_beacon_authenticates_cluster_key_only() {
         let k1 = ClusterKey::generate();
         let k2 = ClusterKey::generate();
-        let sk = SigningKey::generate(&mut rand::rngs::OsRng);
-        let id = NodeId::from_ed25519_verifying_key(&sk.verifying_key());
+        let sk = SigningKey::random(&mut rand::rngs::OsRng);
+        let id = NodeId::from_p256_verifying_key(sk.verifying_key());
 
         let mut beacon = LanBeacon::build(&k1, id, "linux-dev".into(), 7682);
         assert!(beacon.verify(&k1));
@@ -1076,23 +1086,24 @@ mod tests {
 
     #[test]
     fn signed_endpoint_record_and_relay_challenge_verify() {
-        let sk = SigningKey::generate(&mut rand::rngs::OsRng);
+        let sk = SigningKey::random(&mut rand::rngs::OsRng);
         let vk = sk.verifying_key();
-        let id = NodeId::from_ed25519_verifying_key(&vk);
+        let pub_hex = encode_hex(vk.to_encoded_point(false).as_bytes());
+        let id = NodeId::from_p256_verifying_key(vk);
         let rec = EndpointRecord {
             node_id: id,
             name: "mac-studio".into(),
             role: PeerRole::Peer,
             addrs: vec!["192.168.1.42:7682".into()],
             timestamp_secs: 1_797_625_000,
-            pubkey_hex: encode_hex(vk.as_bytes()),
+            pubkey_hex: pub_hex.clone(),
         };
         let signed = SignedEndpointRecord::sign(&rec, &sk).unwrap();
         assert_eq!(signed.verify().unwrap(), rec);
 
         let sig = sign_relay_challenge("deadbeef", &sk);
-        verify_relay_challenge("deadbeef", &id, &encode_hex(vk.as_bytes()), &sig).unwrap();
-        assert!(verify_relay_challenge("other", &id, &encode_hex(vk.as_bytes()), &sig).is_err());
+        verify_relay_challenge("deadbeef", &id, &pub_hex, &sig).unwrap();
+        assert!(verify_relay_challenge("other", &id, &pub_hex, &sig).is_err());
     }
 
     #[test]
@@ -1115,9 +1126,9 @@ mod tests {
         let key_b = st_b.finish(&msg_a).unwrap();
         assert_eq!(key_a, key_b);
 
-        let sk = SigningKey::generate(&mut rand::rngs::OsRng);
+        let sk = SigningKey::random(&mut rand::rngs::OsRng);
         let bundle = PairingBundle {
-            node_id: NodeId::from_ed25519_verifying_key(&sk.verifying_key()),
+            node_id: NodeId::from_p256_verifying_key(sk.verifying_key()),
             name: "linux-dev".into(),
             role: PeerRole::Peer,
             addrs: vec!["192.168.1.10:7682".into()],
@@ -1133,12 +1144,12 @@ mod tests {
 
     #[test]
     fn peers_toml_roundtrip() {
-        let sk1 = SigningKey::generate(&mut rand::rngs::OsRng);
-        let sk2 = SigningKey::generate(&mut rand::rngs::OsRng);
+        let sk1 = SigningKey::random(&mut rand::rngs::OsRng);
+        let sk2 = SigningKey::random(&mut rand::rngs::OsRng);
         let peers = vec![
             PeerEntry {
                 name: "mac-studio".into(),
-                node_id: NodeId::from_ed25519_verifying_key(&sk1.verifying_key()),
+                node_id: NodeId::from_p256_verifying_key(sk1.verifying_key()),
                 role: PeerRole::Peer,
                 endpoints: vec!["192.168.1.42:7682".into(), "100.88.14.9:7682".into()],
                 color: Some("#f59e0b".into()),
@@ -1146,7 +1157,7 @@ mod tests {
             },
             PeerEntry {
                 name: "iphone".into(),
-                node_id: NodeId::from_ed25519_verifying_key(&sk2.verifying_key()),
+                node_id: NodeId::from_p256_verifying_key(sk2.verifying_key()),
                 role: PeerRole::Client,
                 endpoints: Vec::new(),
                 color: None,

@@ -1168,4 +1168,80 @@ mod tests {
         let parsed = parse_peers_toml(&toml);
         assert_eq!(parsed, peers);
     }
+
+    #[test]
+    fn cross_language_swift_interop_vectors() {
+        struct FixedRng(u8);
+        impl rand::RngCore for FixedRng {
+            fn next_u32(&mut self) -> u32 {
+                let mut b = [0u8; 4];
+                self.fill_bytes(&mut b);
+                u32::from_le_bytes(b)
+            }
+            fn next_u64(&mut self) -> u64 {
+                let mut b = [0u8; 8];
+                self.fill_bytes(&mut b);
+                u64::from_le_bytes(b)
+            }
+            fn fill_bytes(&mut self, dest: &mut [u8]) {
+                for slot in dest.iter_mut() {
+                    *slot = self.0;
+                    self.0 = self.0.wrapping_add(1);
+                }
+            }
+            fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), rand::Error> {
+                self.fill_bytes(dest);
+                Ok(())
+            }
+        }
+        impl rand::CryptoRng for FixedRng {}
+
+        let h_empty = encode_hex(blake3::hash(b"").as_bytes());
+        let h_hello = encode_hex(blake3::hash(b"hello velterm").as_bytes());
+        let long_in: Vec<u8> = (0u32..2500).map(|i| (i % 251) as u8).collect();
+        let h_long = encode_hex(blake3::hash(&long_in).as_bytes());
+        let room_pair = pairing_room_hash("42-amber-cedar");
+        let ck = ClusterKey::from_bytes([0x11; 32]);
+        let ck_room = ck.room_id();
+        let id_a = NodeId::from_bytes([0xAA; 32]);
+        let id_b = NodeId::from_bytes([0xBB; 32]);
+        let mac = encode_hex(&ck.beacon_mac(&id_a, 7682, "linux-dev", &[0x22; 16]));
+        let sas = NodeId::sas_code(&id_a, &id_b, b"context-bytes");
+
+        let (st_a, msg_a) = spake2::Spake2::<spake2::Ed25519Group>::start_a_with_rng(
+            &spake2::Password::new(b"42-amber-cedar"),
+            &spake2::Identity::new(b"velterm-pair-initiator-v1"),
+            &spake2::Identity::new(b"velterm-pair-joiner-v1"),
+            FixedRng(1),
+        );
+        let (st_b, msg_b) = spake2::Spake2::<spake2::Ed25519Group>::start_b_with_rng(
+            &spake2::Password::new(b"42-amber-cedar"),
+            &spake2::Identity::new(b"velterm-pair-initiator-v1"),
+            &spake2::Identity::new(b"velterm-pair-joiner-v1"),
+            FixedRng(100),
+        );
+        let key_a = st_a.finish(&msg_b).unwrap();
+        let key_b = st_b.finish(&msg_a).unwrap();
+        assert_eq!(key_a, key_b);
+
+        assert_eq!(h_empty, "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262");
+        assert_eq!(h_hello, "d84bf5da17193f575607cbd0a1d38af96de21b6b76af126311721e26ec198feb");
+        assert_eq!(h_long, "95e809954ebdd862debeb347d5715c09e73d150cd0704d4bbd834993a730e2ff");
+        assert_eq!(room_pair, "d58906926d1914f18c210f074c485f55f16b1f10b2162b74e71b55536bd9496a");
+        assert_eq!(ck_room, "8602814bda80d5d6db08b2af6e23dd1d950e64b9ccfd214a1061751fbd119ba5");
+        assert_eq!(mac, "e982523cef34575bf7a75025d502b3d9");
+        assert_eq!(sas, "707-527");
+        assert_eq!(
+            encode_hex(&msg_a),
+            "4122e155a7db9981d5135e8ca002bbaff9b283f3afdb056d4d01c372269bf7f3af"
+        );
+        assert_eq!(
+            encode_hex(&msg_b),
+            "425719cb4d46ff34218f0e238e87524ad18aca71d2fd1a6137cf47e4b497591113"
+        );
+        assert_eq!(
+            encode_hex(&key_a),
+            "75b5fe3a56247ff2271805749ccfdc23d948e9d4978e7d4aefc0c7a35e56d96e"
+        );
+    }
 }

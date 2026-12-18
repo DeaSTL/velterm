@@ -129,6 +129,15 @@ fn bind_reusable_udp(addr: SocketAddr) -> std::io::Result<StdUdpSocket> {
             ));
         };
         let sa = libc::sockaddr_in {
+            #[cfg(any(
+                target_os = "macos",
+                target_os = "ios",
+                target_os = "freebsd",
+                target_os = "netbsd",
+                target_os = "openbsd",
+                target_os = "dragonfly"
+            ))]
+            sin_len: std::mem::size_of::<libc::sockaddr_in>() as u8,
             sin_family: libc::AF_INET as libc::sa_family_t,
             sin_port: addr.port().to_be(),
             sin_addr: libc::in_addr {

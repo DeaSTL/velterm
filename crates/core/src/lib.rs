@@ -2,6 +2,7 @@
 //! atomic JSON state store, and newline-delimited JSON IPC protocol for `velterm`.
 
 pub mod config;
+pub mod mesh;
 pub mod model;
 pub mod protocol;
 pub mod status;

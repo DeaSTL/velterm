@@ -210,42 +210,71 @@ enum Command {
         #[arg(long)]
         launch: bool,
     },
-    /// Manage remote SSH hosts.
-    Host {
+    /// Pair with another Node or iPhone Client via one-step SPAKE2 + QR bootstrap.
+    Pair {
+        /// Pairing code from another Node (omit to generate a new code & QR).
+        code: Option<String>,
+        /// Override Relay URL (`wss://peer.example.com`).
+        #[arg(long)]
+        relay: Option<String>,
+        /// Override Relay admission token (never the Cluster Key).
+        #[arg(long)]
+        relay_token: Option<String>,
+        /// Suppress terminal QR code output when generating an invite.
+        #[arg(long)]
+        no_qr: bool,
+    },
+    /// Manage federated mesh Peers and Clients (`peers.toml`).
+    #[command(visible_alias = "host")]
+    Peer {
         #[command(subcommand)]
-        action: HostAction,
+        action: PeerAction,
+    },
+    /// Manage Cluster-level secrets.
+    Cluster {
+        #[command(subcommand)]
+        action: ClusterAction,
     },
     /// Print shell completion script for bash, zsh, or fish.
     Completions { shell: CompletionShell },
     /// Run the Model Context Protocol (MCP) JSON-RPC server over stdio.
     Mcp,
-    /// Internal stdio <-> Unix socket bridge used by SSH ControlMaster channels.
-    #[command(hide = true)]
-    Proxy,
 }
 
 #[derive(Debug, Subcommand)]
-enum HostAction {
+enum PeerAction {
+    /// List live federated Nodes & session counts.
     Ls,
-    Add {
-        name: String,
-        /// SSH destination (defaults to NAME, respecting ~/.ssh/config).
-        ssh: Option<String>,
-        /// Do not auto-connect to this host on daemon startup.
-        #[arg(long)]
-        no_auto_connect: bool,
-        /// Path to the remote `velterm` binary (defaults to `velterm`).
-        #[arg(long)]
-        remote_bin: Option<String>,
-        /// Optional hex accent color for the UI host chip (e.g. `#7aa2f7`).
-        #[arg(long)]
-        color: Option<String>,
+    /// Show Node identity, Relay config, trusted Peers/Clients, and pending approvals.
+    Status,
+    /// Approve an in-cluster Node from the passive pending queue into `peers.toml`.
+    Approve {
+        target: String,
+        #[arg(long, default_value = "peer")]
+        role: String,
     },
-    Rm { host: String },
-    Connect { host: String },
-    Disconnect { host: String },
-    /// Explicitly stop the remote host's `veltermd` daemon and disconnect.
-    Quit { host: String },
+    /// Manually pin a Peer or Client by `NodeId` and optional direct endpoints.
+    Trust {
+        name: String,
+        node_id: String,
+        #[arg(long, default_value = "peer")]
+        role: String,
+        #[arg(long = "endpoint")]
+        endpoints: Vec<String>,
+    },
+    /// Immediately revoke trust for a Peer or Client and drop active streams.
+    #[command(visible_alias = "rm")]
+    Untrust { target: String },
+    /// Reconnect to a trusted Peer.
+    Connect { target: String },
+    /// Disconnect from a trusted Peer (keeps it in `peers.toml`).
+    Disconnect { target: String },
+}
+
+#[derive(Debug, Subcommand)]
+enum ClusterAction {
+    /// Rotate the client-side `cluster.key` (e.g., after a stolen device).
+    RotateKey,
 }
 
 #[derive(Debug, Subcommand)]
@@ -361,14 +390,16 @@ fn run(cli: Cli) -> Result<ExitCode> {
     let cmd = cli.command.unwrap_or(Command::Show { session: None });
 
     match cmd {
-        Command::Proxy => {
-            run_stdio_proxy()?;
-            Ok(ExitCode::SUCCESS)
-        }
         Command::Mcp => {
             mcp::run_mcp_stdio()?;
             Ok(ExitCode::SUCCESS)
         }
+        Command::Pair {
+            code,
+            relay,
+            relay_token,
+            no_qr,
+        } => run_pair_cli(code, relay, relay_token, no_qr, json_mode, quiet),
         Command::Completions { shell } => {
             print!("{}", completion_script(shell));
             Ok(ExitCode::SUCCESS)
@@ -488,8 +519,8 @@ fn run(cli: Cli) -> Result<ExitCode> {
             print_response(&resp, json_mode, quiet);
             Ok(ExitCode::FAILURE)
         }
-        Command::Host {
-            action: HostAction::Ls,
+        Command::Peer {
+            action: PeerAction::Ls,
         } => {
             let mut conn = connect_or_spawn()?;
             let resp = send_request(&mut conn, &Request::Status)?;
@@ -946,30 +977,37 @@ fn build_rpc_request(
             ),
             GroupAction::Ls => bail!("internal error: group ls handled separately"),
         },
-        Command::Host { action } => match action {
-            HostAction::Add {
-                name,
-                ssh,
-                no_auto_connect,
-                remote_bin,
-                color,
-            } => (
-                Request::HostAdd {
-                    ssh: ssh.unwrap_or_else(|| name.clone()),
-                    name,
-                    auto_connect: !no_auto_connect,
-                    remote_bin,
-                    color,
-                    ssh_args: Vec::new(),
+        Command::Peer { action } => match action {
+            PeerAction::Status => (Request::MeshStatus, None),
+            PeerAction::Approve { target, role } => (
+                Request::PeerApprove {
+                    target,
+                    role: role.parse().map_err(|e: String| anyhow::anyhow!("{e}"))?,
                 },
                 None,
             ),
-            HostAction::Rm { host } => (Request::HostRemove { host_id: host }, None),
-            HostAction::Connect { host } => (Request::HostConnect { host_id: host }, None),
-            HostAction::Disconnect { host } => (Request::HostDisconnect { host_id: host }, None),
-            HostAction::Quit { host } => (Request::HostQuit { host_id: host }, None),
-            HostAction::Ls => bail!("internal error: host ls handled separately"),
+            PeerAction::Trust {
+                name,
+                node_id,
+                role,
+                endpoints,
+            } => (
+                Request::PeerTrust {
+                    name,
+                    node_id: node_id.parse().map_err(|e: String| anyhow::anyhow!("{e}"))?,
+                    role: role.parse().map_err(|e: String| anyhow::anyhow!("{e}"))?,
+                    endpoints,
+                },
+                None,
+            ),
+            PeerAction::Untrust { target } => (Request::PeerUntrust { target }, None),
+            PeerAction::Connect { target } => (Request::PeerConnect { target }, None),
+            PeerAction::Disconnect { target } => (Request::PeerDisconnect { target }, None),
+            PeerAction::Ls => bail!("internal error: peer ls handled separately"),
         },
+        Command::Cluster {
+            action: ClusterAction::RotateKey,
+        } => (Request::ClusterRotateKey, None),
         _ => bail!("internal error: command handled separately"),
     })
 }
@@ -1367,7 +1405,167 @@ fn print_response(resp: &Response, as_json: bool, quiet: bool) {
         Response::MediaData { id, bytes, .. } => {
             println!("{id}: {bytes} bytes");
         }
+        Response::MeshStatus {
+            node_id,
+            name,
+            listen_addr,
+            relay_url,
+            cluster_room_id,
+            peers,
+            pending,
+        } => {
+            if quiet {
+                println!("{node_id}");
+                return;
+            }
+            println!("node:     {name} ({})", node_id.short());
+            println!("node_id:  {node_id}");
+            println!(
+                "listen:   {}",
+                listen_addr
+                    .as_deref()
+                    .unwrap_or("disabled ([mesh] enabled = false)")
+            );
+            println!("relay:    {}", relay_url.as_deref().unwrap_or("none"));
+            println!(
+                "cluster:  room {}...",
+                &cluster_room_id[..cluster_room_id.len().min(16)]
+            );
+            if peers.is_empty() {
+                println!("peers:    (none — run `velterm pair` to pair a machine or iPhone)");
+            } else {
+                println!("peers ({}):", peers.len());
+                for p in peers {
+                    let eps = if p.endpoints.is_empty() {
+                        "relay/auto".to_owned()
+                    } else {
+                        p.endpoints.join(", ")
+                    };
+                    println!(
+                        "  {:<14} {:<6}  {}  [{}]",
+                        p.name,
+                        p.role.as_str(),
+                        p.node_id.short(),
+                        eps
+                    );
+                }
+            }
+            if !pending.is_empty() {
+                println!("pending approvals ({}):", pending.len());
+                for p in pending {
+                    println!(
+                        "  {:<14} {}  SAS {}  -> `velterm peer approve {}`",
+                        p.name,
+                        p.node_id.short(),
+                        p.sas,
+                        p.name
+                    );
+                }
+            }
+        }
+        Response::PairInvite {
+            code,
+            qr_uri,
+            node_id,
+            relay_url,
+        } => {
+            if quiet {
+                println!("{code}");
+                return;
+            }
+            println!("Pairing code: {code}");
+            println!("Node ID:      {}", node_id.short());
+            if let Some(url) = relay_url {
+                println!("Relay:        {url}");
+            }
+            println!("QR URI:       {qr_uri}");
+        }
+        Response::PeerPaired { peer, sas } => {
+            if quiet {
+                println!("{}", peer.node_id);
+                return;
+            }
+            println!(
+                "Paired {} ({}, role={}) — SAS {} (pinned in peers.toml)",
+                peer.name,
+                peer.node_id.short(),
+                peer.role.as_str(),
+                sas
+            );
+        }
     }
+}
+
+fn render_qr_terminal(data: &str) -> Option<String> {
+    let code = qrcode::QrCode::new(data.as_bytes()).ok()?;
+    Some(
+        code.render::<qrcode::render::unicode::Dense1x2>()
+            .quiet_zone(true)
+            .build(),
+    )
+}
+
+fn run_pair_cli(
+    code_opt: Option<String>,
+    relay: Option<String>,
+    relay_token: Option<String>,
+    no_qr: bool,
+    json_mode: bool,
+    quiet: bool,
+) -> Result<ExitCode> {
+    let mut conn = connect_or_spawn()?;
+    let _ = conn.set_read_timeout(Some(Duration::from_secs(310)));
+
+    let (code, initiator) = match code_opt {
+        Some(c) => (c, false),
+        None => {
+            let invite = send_request(&mut conn, &Request::PeerPairPrepare)?;
+            match invite {
+                Response::PairInvite {
+                    code,
+                    qr_uri,
+                    node_id,
+                    relay_url,
+                } => {
+                    if !json_mode && !quiet {
+                        println!("Node:         {}", node_id.short());
+                        println!("Pairing code: {code}");
+                        if let Some(ref url) = relay_url {
+                            println!("On the other machine run:");
+                            println!("  velterm pair {code} --relay {url}");
+                        } else {
+                            println!("On the other machine run:");
+                            println!("  velterm pair {code} --relay <wss://your-relay>");
+                        }
+                        if !no_qr
+                            && let Some(qr) = render_qr_terminal(&qr_uri)
+                        {
+                            println!("\n{qr}");
+                        }
+                        println!("Waiting for peer to join (expires in 5m)...");
+                    }
+                    (code, true)
+                }
+                other => {
+                    print_response(&other, json_mode, quiet);
+                    return Ok(ExitCode::FAILURE);
+                }
+            }
+        }
+    };
+
+    let resp = send_request(
+        &mut conn,
+        &Request::PeerPairComplete {
+            code,
+            relay_url: relay,
+            relay_token,
+            initiator,
+        },
+    )?;
+    let ok = !matches!(resp, Response::Error { .. });
+    print_response(&resp, json_mode, quiet);
+    Ok(if ok { ExitCode::SUCCESS } else { ExitCode::FAILURE })
 }
 
 fn completion_script(shell: CompletionShell) -> &'static str {
@@ -1614,193 +1812,6 @@ fn write_all_fd(fd: libc::c_int, mut data: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
-fn set_fd_nonblocking(fd: libc::c_int) {
-    unsafe {
-        let flags = libc::fcntl(fd, libc::F_GETFL);
-        if flags >= 0 {
-            let _ = libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
-        }
-    }
-}
-
-/// Ensures local `veltermd` is running, connects to its Unix socket, and splices
-/// stdin/stdout <-> Unix socket bidirectionally for SSH `ControlMaster` channels.
-fn run_stdio_proxy() -> Result<()> {
-    let stream = connect_or_spawn()?;
-    let _ = stream.set_read_timeout(None);
-    let _ = stream.set_write_timeout(None);
-    stream.set_nonblocking(true)?;
-    set_fd_nonblocking(libc::STDIN_FILENO);
-    set_fd_nonblocking(libc::STDOUT_FILENO);
-    pump_proxy_fds(libc::STDIN_FILENO, libc::STDOUT_FILENO, &stream)
-}
-
-fn pump_proxy_fds(in_fd: libc::c_int, out_fd: libc::c_int, stream: &UnixStream) -> Result<()> {
-    const MAX_PENDING_BYTES: usize = 512 * 1024;
-    let sock_fd = stream.as_raw_fd();
-    let mut to_sock: Vec<u8> = Vec::with_capacity(16 * 1024);
-    let mut to_sock_off = 0usize;
-    let mut to_out: Vec<u8> = Vec::with_capacity(16 * 1024);
-    let mut to_out_off = 0usize;
-    let mut in_open = true;
-    let mut sock_read_open = true;
-    let mut sock_write_shutdown = false;
-    let mut tmp = [0u8; 16 * 1024];
-
-    loop {
-        let sock_pending = to_sock.len().saturating_sub(to_sock_off);
-        let out_pending = to_out.len().saturating_sub(to_out_off);
-
-        if !in_open && sock_pending == 0 && !sock_write_shutdown {
-            let _ = stream.shutdown(std::net::Shutdown::Write);
-            sock_write_shutdown = true;
-        }
-        if !sock_read_open && out_pending == 0 {
-            break;
-        }
-
-        let mut pfds = [
-            libc::pollfd {
-                fd: if in_open && sock_pending < MAX_PENDING_BYTES {
-                    in_fd
-                } else {
-                    -1
-                },
-                events: libc::POLLIN,
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: if out_pending > 0 { out_fd } else { -1 },
-                events: libc::POLLOUT,
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: if sock_read_open || sock_pending > 0 {
-                    sock_fd
-                } else {
-                    -1
-                },
-                events: (if sock_read_open && out_pending < MAX_PENDING_BYTES {
-                    libc::POLLIN
-                } else {
-                    0
-                }) | (if sock_pending > 0 { libc::POLLOUT } else { 0 }),
-                revents: 0,
-            },
-        ];
-
-        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, -1) };
-        if rc < 0 {
-            let err = std::io::Error::last_os_error();
-            if err.kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(err.into());
-        }
-
-        // Read from stdin -> queue for socket
-        if pfds[0].fd >= 0 && (pfds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0
-        {
-            loop {
-                if to_sock.len().saturating_sub(to_sock_off) >= MAX_PENDING_BYTES {
-                    break;
-                }
-                let n = unsafe { libc::read(in_fd, tmp.as_mut_ptr().cast(), tmp.len()) };
-                if n > 0 {
-                    to_sock.extend_from_slice(&tmp[..n as usize]);
-                } else if n == 0 {
-                    in_open = false;
-                    break;
-                } else {
-                    let err = std::io::Error::last_os_error();
-                    match err.kind() {
-                        std::io::ErrorKind::WouldBlock => break,
-                        std::io::ErrorKind::Interrupted => continue,
-                        _ => {
-                            in_open = false;
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-
-        // Read from socket -> queue for stdout
-        if pfds[2].fd >= 0 && (pfds[2].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0
-        {
-            loop {
-                if to_out.len().saturating_sub(to_out_off) >= MAX_PENDING_BYTES {
-                    break;
-                }
-                let n = unsafe { libc::read(sock_fd, tmp.as_mut_ptr().cast(), tmp.len()) };
-                if n > 0 {
-                    to_out.extend_from_slice(&tmp[..n as usize]);
-                } else if n == 0 {
-                    sock_read_open = false;
-                    break;
-                } else {
-                    let err = std::io::Error::last_os_error();
-                    match err.kind() {
-                        std::io::ErrorKind::WouldBlock => break,
-                        std::io::ErrorKind::Interrupted => continue,
-                        _ => {
-                            sock_read_open = false;
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-
-        // Flush queue -> socket
-        while to_sock_off < to_sock.len() {
-            let slice = &to_sock[to_sock_off..];
-            let n = unsafe { libc::write(sock_fd, slice.as_ptr().cast(), slice.len()) };
-            if n > 0 {
-                to_sock_off += n as usize;
-            } else {
-                let err = std::io::Error::last_os_error();
-                match err.kind() {
-                    std::io::ErrorKind::WouldBlock => break,
-                    std::io::ErrorKind::Interrupted => continue,
-                    _ => {
-                        to_sock.clear();
-                        to_sock_off = 0;
-                        in_open = false;
-                        break;
-                    }
-                }
-            }
-        }
-        if to_sock_off > 0 && to_sock_off >= to_sock.len() {
-            to_sock.clear();
-            to_sock_off = 0;
-        }
-
-        // Flush queue -> stdout
-        while to_out_off < to_out.len() {
-            let slice = &to_out[to_out_off..];
-            let n = unsafe { libc::write(out_fd, slice.as_ptr().cast(), slice.len()) };
-            if n > 0 {
-                to_out_off += n as usize;
-            } else {
-                let err = std::io::Error::last_os_error();
-                match err.kind() {
-                    std::io::ErrorKind::WouldBlock => break,
-                    std::io::ErrorKind::Interrupted => continue,
-                    _ => return Ok(()),
-                }
-            }
-        }
-        if to_out_off > 0 && to_out_off >= to_out.len() {
-            to_out.clear();
-            to_out_off = 0;
-        }
-    }
-
-    Ok(())
-}
-
 /// Attaches the current terminal directly to a live `veltermd` PTY session over the
 /// framed binary Unix socket stream (zero `tmux` required; press `Ctrl+]` to detach).
 fn attach_native_pty(host_id: Option<String>, session_id: &str) -> Result<()> {
@@ -2039,12 +2050,23 @@ mod tests {
             } if h == "linux-box" && d == "~/work"
         ));
 
-        let host_add = Cli::try_parse_from(["velterm", "host", "add", "gpu", "ubuntu@gpu"]).unwrap();
-        let (req, _) = build_rpc_request(host_add.command.unwrap(), None).unwrap();
+        let peer_untrust = Cli::try_parse_from(["velterm", "peer", "untrust", "gpu"]).unwrap();
+        let (req, _) = build_rpc_request(peer_untrust.command.unwrap(), None).unwrap();
         assert!(matches!(
             req,
-            Request::HostAdd { ref name, ref ssh, auto_connect: true, .. }
-                if name == "gpu" && ssh == "ubuntu@gpu"
+            Request::PeerUntrust { ref target } if target == "gpu"
+        ));
+
+        let peer_approve =
+            Cli::try_parse_from(["velterm", "peer", "approve", "mac-studio", "--role", "client"])
+                .unwrap();
+        let (req, _) = build_rpc_request(peer_approve.command.unwrap(), None).unwrap();
+        assert!(matches!(
+            req,
+            Request::PeerApprove {
+                ref target,
+                role: velterm_core::mesh::PeerRole::Client
+            } if target == "mac-studio"
         ));
 
         let send_stdin = Cli::try_parse_from(["velterm", "send", "s1", "--stdin"]).unwrap();
@@ -2152,39 +2174,6 @@ mod tests {
         assert_eq!(filter_sessions(&st, false, Some("root"), None).len(), 0);
         assert_eq!(filter_sessions(&st, true, None, Some("linux-box")).len(), 1);
         assert_eq!(filter_sessions(&st, true, None, Some("local")).len(), 1);
-    }
-
-    #[test]
-    fn pump_proxy_fds_forwards_bidirectionally_and_exits_on_eof() {
-        let (client_sock, mut server_sock) = UnixStream::pair().unwrap();
-        client_sock.set_nonblocking(true).unwrap();
-        let (in_r, mut in_w) = UnixStream::pair().unwrap();
-        let (mut out_r, out_w) = UnixStream::pair().unwrap();
-        in_r.set_nonblocking(true).unwrap();
-        out_w.set_nonblocking(true).unwrap();
-
-        let in_fd = in_r.as_raw_fd();
-        let out_fd = out_w.as_raw_fd();
-        let pump = std::thread::spawn(move || {
-            let _keep_in = in_r;
-            let _keep_out = out_w;
-            pump_proxy_fds(in_fd, out_fd, &client_sock).unwrap();
-        });
-
-        in_w.write_all(b"{\"cmd\":\"status\"}\n").unwrap();
-        in_w.shutdown(std::net::Shutdown::Write).unwrap();
-
-        let mut received = String::new();
-        server_sock.read_to_string(&mut received).unwrap();
-        assert_eq!(received, "{\"cmd\":\"status\"}\n");
-
-        server_sock.write_all(b"{\"type\":\"ok\",\"message\":\"pong\"}\n").unwrap();
-        drop(server_sock);
-
-        let mut reply = String::new();
-        out_r.read_to_string(&mut reply).unwrap();
-        assert_eq!(reply, "{\"type\":\"ok\",\"message\":\"pong\"}\n");
-        pump.join().unwrap();
     }
 
     #[test]

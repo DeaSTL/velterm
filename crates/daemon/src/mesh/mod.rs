@@ -845,24 +845,25 @@ impl MeshManager {
     ) {
         match resp {
             Response::Status(status) => {
+                let mut changed = false;
                 if let Ok(mut s) = snapshot.write() {
-                    s.protocol_version = Some(status.protocol_version);
-                    if status.protocol_version > 0 && status.protocol_version < PROTOCOL_VERSION {
-                        s.conn_state = HostConnectionState::VersionMismatch;
-                        s.error = Some(format!(
-                            "peer runs protocol v{} (local requires v{})",
-                            status.protocol_version, PROTOCOL_VERSION
-                        ));
+                    let next_protocol_version = Some(status.protocol_version);
+                    let (next_conn_state, next_error) = if status.protocol_version > 0
+                        && status.protocol_version < PROTOCOL_VERSION
+                    {
+                        (
+                            HostConnectionState::VersionMismatch,
+                            Some(format!(
+                                "peer runs protocol v{} (local requires v{})",
+                                status.protocol_version, PROTOCOL_VERSION
+                            )),
+                        )
                     } else {
-                        s.conn_state = HostConnectionState::Connected;
-                        s.error = None;
-                    }
-                    s.home_dir = status.home_dir;
-                    s.default_tool = status.default_tool;
-                    s.tools = status.tools;
+                        (HostConnectionState::Connected, None)
+                    };
 
                     // Keep only remote peer's own local groups & sessions (belt-and-suspenders 1-hop).
-                    s.groups = status
+                    let next_groups: Vec<Group> = status
                         .groups
                         .into_iter()
                         .filter(|g| is_local_host(&g.host_id))
@@ -903,9 +904,30 @@ impl MeshManager {
                         }
                         new_sessions.push(sess);
                     }
-                    s.sessions = new_sessions;
+
+                    if s.protocol_version != next_protocol_version
+                        || s.conn_state != next_conn_state
+                        || s.error != next_error
+                        || s.home_dir != status.home_dir
+                        || s.default_tool != status.default_tool
+                        || s.tools != status.tools
+                        || s.groups != next_groups
+                        || s.sessions != new_sessions
+                    {
+                        s.protocol_version = next_protocol_version;
+                        s.conn_state = next_conn_state;
+                        s.error = next_error;
+                        s.home_dir = status.home_dir;
+                        s.default_tool = status.default_tool;
+                        s.tools = status.tools;
+                        s.groups = next_groups;
+                        s.sessions = new_sessions;
+                        changed = true;
+                    }
                 }
-                let _ = self.events_tx.send(MeshEvent::StateChanged);
+                if changed {
+                    let _ = self.events_tx.send(MeshEvent::StateChanged);
+                }
             }
             Response::FocusSession { session_id, .. } => {
                 let _ = self.events_tx.send(MeshEvent::FocusSession {

@@ -400,9 +400,12 @@ where
             }
             Request::Watch => {
                 let mut snap = status.borrow_and_update().clone();
-                if local_only_watch {
+                let mut last_local_only = if local_only_watch {
                     snap = filter_status_local_only(snap);
-                }
+                    Some(local_only_fingerprint(&snap))
+                } else {
+                    None
+                };
                 write_line(&mut write, &Response::Status(Box::new(snap))).await?;
                 loop {
                     tokio::select! {
@@ -413,6 +416,11 @@ where
                             let mut now = status.borrow_and_update().clone();
                             if local_only_watch {
                                 now = filter_status_local_only(now);
+                                let fp = local_only_fingerprint(&now);
+                                if last_local_only.as_ref() == Some(&fp) {
+                                    continue;
+                                }
+                                last_local_only = Some(fp);
                             }
                             write_line(&mut write, &Response::Status(Box::new(now))).await?;
                         }
@@ -498,6 +506,14 @@ fn filter_status_local_only(mut status: DaemonStatus) -> DaemonStatus {
     status.groups.retain(|g| is_local_host(&g.host_id));
     status.sessions.retain(|s| is_local_host(s.effective_host()));
     status
+}
+
+/// Normalizes a filtered local-only snapshot for change detection so remote-only
+/// revision bumps do not echo back to watching Peers in a feedback loop.
+fn local_only_fingerprint(status: &DaemonStatus) -> DaemonStatus {
+    let mut fp = status.clone();
+    fp.revision = 0;
+    fp
 }
 
 enum ResolvedMediaTarget {

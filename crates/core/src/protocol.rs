@@ -1,5 +1,6 @@
 //! Newline-delimited JSON RPC protocol between `veltermd`, `veltermui`, and `velterm`.
 
+use crate::mesh::{NodeId, PeerEntry, PeerRole, PendingPeer};
 use crate::model::{
     DaemonStatus, ExternalSession, Group, ImportSessionItem, MediaItem, Session, SessionDiff,
     SessionStatus,
@@ -14,7 +15,10 @@ use std::path::PathBuf;
 /// Bumped to 5 for media previews (`Request::ListMedia` / `Request::GetMedia`, and
 /// `Session::media_count` / `media_revision`). Older daemons answer both requests with an
 /// `invalid request` error.
-pub const PROTOCOL_VERSION: u32 = 5;
+///
+/// Bumped to 6 for in-band multiplexed RPCs on `Watch` connections (`Request::Mux` /
+/// `Response::MuxReply` and inline `Response::MediaInline`).
+pub const PROTOCOL_VERSION: u32 = 6;
 pub const IPC_MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
 
 /// Largest image `veltermd` caches (and so the largest `Response::MediaData` payload).
@@ -420,30 +424,44 @@ pub enum Request {
         launch: bool,
     },
 
-    /// Add (and persist in state.json) a dynamic remote SSH host.
-    HostAdd {
-        name: String,
-        ssh: String,
-        #[serde(default = "default_true_flag")]
-        auto_connect: bool,
+    /// Inspect local Node identity, mesh listener, Relay state, trusted Peers/Clients, and pending approvals.
+    MeshStatus,
+    /// Generate a fresh SPAKE2 pairing code + QR URI for `velterm pair`.
+    PeerPairPrepare,
+    /// Complete a one-step SPAKE2 pairing exchange over Tier 1 Relay and pin the peer in `peers.toml`.
+    PeerPairComplete {
+        code: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        remote_bin: Option<String>,
+        relay_url: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        color: Option<String>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        ssh_args: Vec<String>,
+        relay_token: Option<String>,
+        #[serde(default)]
+        initiator: bool,
     },
-    /// Remove a dynamic remote host (disconnects tunnel first).
-    HostRemove { host_id: String },
-    /// Connect (or reconnect) to a configured/dynamic remote SSH host.
-    HostConnect { host_id: String },
-    /// Disconnect a remote SSH host's tunnel while keeping its remote `veltermd` running.
-    HostDisconnect { host_id: String },
-    /// Explicitly stop a remote host's `veltermd` daemon and disconnect.
-    HostQuit { host_id: String },
-    /// Spawn an ephemeral interactive SSH session locally to warm the host's ControlMaster (passphrase/2FA/host key).
-    HostAuthSession { host_id: String },
-    /// Autocomplete filesystem directories on a local or remote host.
+    /// Approve a verified in-cluster Node from the passive pending queue into `peers.toml`.
+    PeerApprove {
+        target: String,
+        #[serde(default)]
+        role: PeerRole,
+    },
+    /// Manually pin a Peer or Client by `NodeId` and optional direct endpoints.
+    PeerTrust {
+        name: String,
+        node_id: NodeId,
+        #[serde(default)]
+        role: PeerRole,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        endpoints: Vec<String>,
+    },
+    /// Immediately revoke a trusted Peer or Client, removing it from `peers.toml` and dropping active streams.
+    PeerUntrust { target: String },
+    /// Reconnect to a trusted Peer.
+    PeerConnect { target: String },
+    /// Pause outbound federation to a trusted Peer (keeps it in `peers.toml`).
+    PeerDisconnect { target: String },
+    /// Manually rotate the client-side `cluster.key` (e.g., after a stolen device).
+    ClusterRotateKey,
+    /// Autocomplete filesystem directories on a local or remote Node.
     CompleteDir {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         host_id: Option<String>,
@@ -453,7 +471,7 @@ pub enum Request {
     },
 
     /// List the images cached for a session (protocol v5+). Answered with `Response::Media`,
-    /// newest first. Local sessions only: a session on a federated remote host gets an error.
+    /// newest first. Works on both local and federated Peer sessions.
     ListMedia {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         host_id: Option<String>,
@@ -480,10 +498,13 @@ pub enum Request {
         session_id: String,
         id: String,
     },
-}
-
-fn default_true_flag() -> bool {
-    true
+    /// In-band multiplexed RPC sent over an active `Watch` connection (protocol v6+).
+    /// The daemon executes `request` concurrently without interrupting status streaming and
+    /// answers with `Response::MuxReply { req_id, response }`.
+    Mux {
+        req_id: String,
+        request: Box<Request>,
+    },
 }
 
 fn is_false(b: &bool) -> bool {
@@ -520,16 +541,20 @@ impl Request {
             | Self::CompleteDir { host_id, .. }
             | Self::ListMedia { host_id, .. }
             | Self::GetMedia { host_id, .. } => host_id.as_deref(),
+            Self::Mux { request, .. } => request.explicit_host_id(),
             Self::Status
             | Self::Watch
             | Self::Hide
             | Self::Quit
-            | Self::HostAdd { .. }
-            | Self::HostRemove { .. }
-            | Self::HostConnect { .. }
-            | Self::HostDisconnect { .. }
-            | Self::HostQuit { .. }
-            | Self::HostAuthSession { .. } => None,
+            | Self::MeshStatus
+            | Self::PeerPairPrepare
+            | Self::PeerPairComplete { .. }
+            | Self::PeerApprove { .. }
+            | Self::PeerTrust { .. }
+            | Self::PeerUntrust { .. }
+            | Self::PeerConnect { .. }
+            | Self::PeerDisconnect { .. }
+            | Self::ClusterRotateKey => None,
         }
     }
 
@@ -640,6 +665,43 @@ pub enum Response {
         id: String,
         mime: String,
         bytes: u64,
+    },
+    /// Base64-encoded image returned for `Request::GetMedia` inside `Request::Mux` (protocol v6+).
+    MediaInline {
+        session_id: String,
+        id: String,
+        mime: String,
+        data_base64: String,
+    },
+    /// Reply to `Request::Mux` on a persistent `Watch` connection (protocol v6+).
+    MuxReply {
+        req_id: String,
+        response: Box<Response>,
+    },
+    /// Mesh status & peer inventory (`Request::MeshStatus`).
+    MeshStatus {
+        node_id: NodeId,
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        listen_addr: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        relay_url: Option<String>,
+        cluster_room_id: String,
+        peers: Vec<PeerEntry>,
+        pending: Vec<PendingPeer>,
+    },
+    /// Pairing code & QR URI generated by `Request::PeerPairPrepare`.
+    PairInvite {
+        code: String,
+        qr_uri: String,
+        node_id: NodeId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        relay_url: Option<String>,
+    },
+    /// Result of completing a SPAKE2 pairing or approving a pending peer.
+    PeerPaired {
+        peer: PeerEntry,
+        sas: String,
     },
 }
 

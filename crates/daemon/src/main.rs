@@ -8,11 +8,12 @@ mod import;
 mod ipc;
 mod mcp_wire;
 mod media;
+mod mesh;
 mod notify;
 mod pty;
-mod remote;
 
-use velterm_core::config::{HostConfig, UserConfig, config_path, derive_host_name, load_config};
+use velterm_core::config::{HostConfig, UserConfig, config_path, load_config};
+use velterm_core::mesh::{NodeId, PeerEntry};
 use velterm_core::model::{
     DaemonStatus, Group, HostConnectionState, HostInfo, LOCAL_HOST_ID, Session, SessionStatus,
     ToolInfo, basename, expand_path, generate_id, home_dir, home_dir_str, is_local_host,
@@ -29,8 +30,8 @@ use anyhow::{Context, Result};
 use ipc::{Claim, Hub, Incoming};
 use mcp_wire::{McpWiring, prepare_mcp_wiring};
 use media::{MediaLibrary, MediaPaths, MediaUpdate};
+use mesh::{MeshEvent, MeshManager};
 use pty::{PtyExit, PtyManager};
-use remote::{RemoteEvent, RemoteManager, build_interactive_auth_command};
 use std::collections::{HashMap, HashSet};
 use std::process::{ExitCode, Stdio};
 use std::sync::{Arc, Condvar, Mutex as StdMutex};
@@ -269,29 +270,6 @@ impl DaemonState {
         Ok(st)
     }
 
-    fn desired_hosts(&self) -> Vec<(HostConfig, bool)> {
-        let mut out: Vec<(HostConfig, bool)> = Vec::new();
-        for h in &self.config.hosts {
-            if !is_local_host(&h.name)
-                && !out
-                    .iter()
-                    .any(|(x, _)| x.name.eq_ignore_ascii_case(&h.name))
-            {
-                out.push((h.clone(), true));
-            }
-        }
-        for h in &self.dynamic_hosts {
-            if !is_local_host(&h.name)
-                && !out
-                    .iter()
-                    .any(|(x, _)| x.name.eq_ignore_ascii_case(&h.name))
-            {
-                out.push((h.clone(), false));
-            }
-        }
-        out
-    }
-
     fn reload_config(&mut self) -> bool {
         let prev_hosts = self.config.hosts.clone();
         self.config_mtime = config_file_mtime();
@@ -394,7 +372,7 @@ impl DaemonState {
         }
     }
 
-    fn snapshot(&self, remote: &RemoteManager) -> DaemonStatus {
+    fn snapshot(&self, remote: &MeshManager) -> DaemonStatus {
         let mut hosts = Vec::new();
         hosts.push(HostInfo {
             id: LOCAL_HOST_ID.to_owned(),
@@ -430,7 +408,7 @@ impl DaemonState {
         }
     }
 
-    fn publish(&mut self, hub: &Hub, remote: &RemoteManager, persist_disk: bool) {
+    fn publish(&mut self, hub: &Hub, remote: &MeshManager, persist_disk: bool) {
         self.revision = self.revision.wrapping_add(1);
         if persist_disk {
             self.persist();
@@ -552,11 +530,11 @@ impl DaemonState {
         &mut self,
         pty: &PtyManager,
         dirty: &mut HashSet<String>,
-        remote: &RemoteManager,
+        remote: &Arc<MeshManager>,
         media: &MediaLibrary,
     ) -> (bool, bool) {
         if self.refresh_config_if_modified() {
-            remote.sync_hosts(self.desired_hosts());
+            remote.sync_peers();
         }
         let mut changed_any = false;
         let mut status_changed = false;
@@ -718,10 +696,38 @@ enum InternalEvent {
     },
 }
 
+fn default_node_name() -> String {
+    std::env::var("HOSTNAME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::fs::read_to_string("/etc/hostname")
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| "velterm-node".to_owned())
+}
+
 async fn event_loop(hub: Arc<Hub>, mut state: DaemonState) {
-    let (remote_ev_tx, mut remote_ev_rx) = mpsc::unbounded_channel::<RemoteEvent>();
-    let remote = RemoteManager::new(remote_ev_tx);
-    remote.sync_hosts(state.desired_hosts());
+    let (remote_ev_tx, mut remote_ev_rx) = mpsc::unbounded_channel::<MeshEvent>();
+    let remote = match MeshManager::load(
+        state.config.mesh.clone(),
+        default_node_name(),
+        remote_ev_tx.clone(),
+    ) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("veltermd: failed to load persistent mesh identity ({e:#}); using ephemeral identity");
+            MeshManager::ephemeral(
+                default_node_name(),
+                velterm_core::mesh::ClusterKey::generate(),
+                state.config.mesh.clone(),
+                remote_ev_tx,
+            )
+            .unwrap_or_else(|err| panic!("mesh init failed: {err}"))
+        }
+    };
 
     hub.publish_status(state.snapshot(&remote));
 
@@ -733,6 +739,26 @@ async fn event_loop(hub: Arc<Hub>, mut state: DaemonState) {
     let (media, mut media_rx) = MediaLibrary::start(MediaPaths::from_env());
 
     let (tx, mut rx) = mpsc::channel::<Incoming>(128);
+    if state.config.mesh.enabled {
+        let mesh_deps = hub.conn_deps(
+            tx.clone(),
+            Arc::clone(&pty),
+            Some(Arc::clone(&remote)),
+            Some(Arc::clone(&media)),
+        );
+        match remote.start(mesh_deps).await {
+            Ok(Some(addr)) => {
+                eprintln!(
+                    "veltermd: mesh mTLS listening on {addr} (node_id={})",
+                    remote.identity.node_id.short()
+                );
+            }
+            Ok(None) => {}
+            Err(e) => eprintln!("veltermd: mesh listener failed to start: {e:#}"),
+        }
+    } else {
+        remote.sync_peers();
+    }
     if state.config.gateway.enabled {
         gateway::spawn(
             hub.conn_deps(
@@ -792,13 +818,13 @@ async fn event_loop(hub: Arc<Hub>, mut state: DaemonState) {
             }
             Some(rev) = remote_ev_rx.recv() => {
                 match rev {
-                    RemoteEvent::StateChanged => {
+                    MeshEvent::StateChanged => {
                         state.publish(&hub, &remote, false);
                     }
-                    RemoteEvent::FocusSession { host_id, session_id } => {
+                    MeshEvent::FocusSession { host_id, session_id } => {
                         hub.broadcast(Response::FocusSession { host_id, session_id });
                     }
-                    RemoteEvent::SessionAlert { host_id, session_name, status, summary } => {
+                    MeshEvent::SessionAlert { host_id, session_name, status, summary } => {
                         if state.config.notifications {
                             let label = format!("[{host_id}] {session_name}");
                             notify::notify_status(&label, status, &summary);
@@ -947,7 +973,7 @@ fn spawn_session_pty(
 fn finish_create_session(
     state: &mut DaemonState,
     hub: &Hub,
-    remote: &RemoteManager,
+    remote: &MeshManager,
     pty: &Arc<PtyManager>,
     mut pending: PendingSessionCreate,
     worktree: Option<git::WorktreeInfo>,
@@ -1106,7 +1132,7 @@ fn choose_revive_command(
 fn finish_restart_session(
     state: &mut DaemonState,
     hub: &Hub,
-    remote: &RemoteManager,
+    remote: &Arc<MeshManager>,
     pty: &Arc<PtyManager>,
     session_id: &str,
     reply: ipc::Reply,
@@ -1124,7 +1150,7 @@ fn finish_restart_session(
         return;
     }
     if state.refresh_config_if_modified() {
-        remote.sync_hosts(state.desired_hosts());
+        remote.sync_peers();
     }
     let wiring = state.mcp_wiring(&sess.tool);
     let plan = build_launch_plan_with_flags(&sess.tool, None, &wiring.extra_flags);
@@ -1163,20 +1189,20 @@ enum RouteDecision {
     Error(String),
 }
 
-fn split_inline_host<'a>(remote: &RemoteManager, key: &'a str) -> (Option<&'a str>, &'a str) {
+fn split_inline_host<'a>(remote: &MeshManager, key: &'a str) -> (Option<&'a str>, &'a str) {
     let trimmed = key.trim();
     let cand = trimmed.strip_prefix('@').unwrap_or(trimmed);
     if let Some((prefix, rest)) = cand.split_once('/')
         && !prefix.is_empty()
         && !rest.is_empty()
-        && (is_local_host(prefix) || remote.has_host(prefix))
+        && (is_local_host(prefix) || remote.has_peer(prefix))
     {
         return (Some(prefix), rest);
     }
     (None, trimmed)
 }
 
-fn route_request(state: &DaemonState, remote: &RemoteManager, req: Request) -> RouteDecision {
+fn route_request(state: &DaemonState, remote: &MeshManager, req: Request) -> RouteDecision {
     // 1. Explicit `host_id` on request takes highest precedence.
     if let Some(h) = req.explicit_host_id().filter(|h| !h.trim().is_empty()) {
         if !is_local_host(h) {
@@ -1382,218 +1408,151 @@ fn complete_local_dirs(prefix: &str, base_dir: Option<&str>) -> Vec<String> {
 async fn handle_request(
     state: &mut DaemonState,
     hub: &Hub,
-    remote: &Arc<RemoteManager>,
+    remote: &Arc<MeshManager>,
     pty: &Arc<PtyManager>,
     media: &MediaLibrary,
     internal_tx: &mpsc::UnboundedSender<InternalEvent>,
     req: Request,
     reply: ipc::Reply,
 ) -> bool {
-    // Handle host management requests locally before session/group routing.
+    // Handle mesh & peer management requests locally before session/group routing.
     match req {
-        Request::HostAdd {
-            name,
-            ssh,
-            auto_connect,
-            remote_bin,
-            color,
-            ssh_args,
-        } => {
-            let clean_ssh = ssh.trim();
-            let clean_name = if name.trim().is_empty() {
-                derive_host_name(clean_ssh)
-            } else {
-                name.trim().to_owned()
-            };
-            if clean_name.is_empty() || is_local_host(&clean_name) {
-                reply.send(Response::error("invalid host name"));
-                return false;
-            }
-            if clean_ssh.is_empty() {
-                reply.send(Response::error("ssh destination cannot be empty"));
-                return false;
-            }
-            if state
-                .config
-                .hosts
-                .iter()
-                .any(|h| h.name.eq_ignore_ascii_case(&clean_name))
-            {
-                reply.send(Response::error(format!(
-                    "host '{clean_name}' is managed by config.toml"
-                )));
-                return false;
-            }
-            let cfg = HostConfig {
-                name: clean_name.clone(),
-                ssh: clean_ssh.to_owned(),
-                auto_connect,
-                remote_bin: remote_bin.filter(|s| !s.trim().is_empty()),
-                color: color.filter(|s| !s.trim().is_empty()),
-                ssh_args,
-            };
-            if let Some(existing) = state
-                .dynamic_hosts
-                .iter_mut()
-                .find(|h| h.name.eq_ignore_ascii_case(&clean_name))
-            {
-                *existing = cfg;
-            } else {
-                state.dynamic_hosts.push(cfg);
-            }
-            remote.sync_hosts(state.desired_hosts());
-            state.publish(hub, remote, true);
-            reply.send(Response::ok(format!("added host {clean_name}")));
-            false
-        }
-        Request::HostRemove { host_id } => {
-            let norm = normalize_host_id(&host_id);
-            if is_local_host(&norm) {
-                reply.send(Response::error("cannot remove local host"));
-                return false;
-            }
-            if state
-                .config
-                .hosts
-                .iter()
-                .any(|h| h.name.eq_ignore_ascii_case(&norm))
-            {
-                reply.send(Response::error(format!(
-                    "host '{norm}' is defined in config.toml — remove it there"
-                )));
-                return false;
-            }
-            let prev_len = state.dynamic_hosts.len();
-            state
-                .dynamic_hosts
-                .retain(|h| !h.name.eq_ignore_ascii_case(&norm));
-            if state.dynamic_hosts.len() == prev_len {
-                reply.send(Response::error(format!("host not found: {host_id}")));
-                return false;
-            }
-            remote.sync_hosts(state.desired_hosts());
-            state.publish(hub, remote, true);
-            reply.send(Response::ok(format!("removed host {norm}")));
-            false
-        }
-        Request::HostConnect { host_id } => {
-            let trimmed = host_id.trim();
-            if trimmed.is_empty() || is_local_host(trimmed) {
-                reply.send(Response::ok("local host is always connected"));
-                return false;
-            }
-            if !remote.has_host(trimmed) {
-                // Zero-friction connect: treat unknown target as an ad-hoc SSH host alias.
-                let name = derive_host_name(trimmed);
-                if name.is_empty() || is_local_host(&name) {
-                    reply.send(Response::error(format!("invalid host target: {trimmed}")));
-                    return false;
-                }
-                state.dynamic_hosts.push(HostConfig {
-                    name: name.clone(),
-                    ssh: trimmed.to_owned(),
-                    auto_connect: true,
-                    remote_bin: None,
-                    color: None,
-                    ssh_args: Vec::new(),
-                });
-                remote.sync_hosts(state.desired_hosts());
-                state.publish(hub, remote, true);
-                reply.send(Response::ok(format!("connecting to {name}")));
-                return false;
-            }
-            match remote.connect_host(trimmed) {
-                Ok(()) => reply.send(Response::ok(format!("connecting to {trimmed}"))),
-                Err(e) => reply.send(Response::error(format!("{e:#}"))),
-            }
-            false
-        }
-        Request::HostDisconnect { host_id } => {
-            match remote.disconnect_host(&host_id) {
-                Ok(()) => reply.send(Response::ok(format!("disconnected {host_id}"))),
-                Err(e) => reply.send(Response::error(format!("{e:#}"))),
-            }
-            false
-        }
-        Request::HostQuit { host_id } => {
-            if is_local_host(&host_id) {
-                reply.send(Response::error("use :qa or `velterm quit` to stop local veltermd"));
-                return false;
-            }
-            let remote_c = Arc::clone(remote);
-            tokio::spawn(async move {
-                let resp = remote_c
-                    .forward_rpc(&host_id, Request::Quit, Some(Duration::from_secs(5)))
-                    .await;
-                let _ = remote_c.disconnect_host(&host_id);
-                reply.send(resp);
+        Request::MeshStatus => {
+            let room_id = remote
+                .cluster_key
+                .read()
+                .map(|g| g.room_id())
+                .unwrap_or_default();
+            reply.send(Response::MeshStatus {
+                node_id: remote.identity.node_id,
+                name: remote.local_name.clone(),
+                listen_addr: remote.bound_addr().map(|a| a.to_string()),
+                relay_url: remote.relay_url(),
+                cluster_room_id: room_id,
+                peers: remote.trust.all_trusted(),
+                pending: remote.pending_peers(),
             });
             false
         }
-        Request::HostAuthSession { host_id } => {
-            let Some((cfg, ctl_path)) = remote.host_config_and_ctl(&host_id) else {
-                reply.send(Response::error(format!("host not found: {host_id}")));
-                return false;
-            };
-            let auth_cmd = build_interactive_auth_command(&cfg, &ctl_path);
-            let id = state.unique_id();
-            let dir = home_dir_str().to_owned();
-            let sock = socket_path().to_string_lossy().into_owned();
-            match spawn_session_pty(pty, &id, &dir, &auth_cmd, &[], &sock) {
-                Ok(()) => {
-                    let now = now_secs();
-                    let sess = Session {
-                        id: id.clone(),
-                        name: format!("auth-{}", cfg.name),
-                        tool: "shell".to_owned(),
-                        group_id: String::new(),
-                        directory: dir,
-                        agent_session_id: None,
-                        worktree_branch: None,
-                        worktree_repo: None,
-                        status: SessionStatus::Waiting,
-                        summary: format!("Authenticate SSH to {}", cfg.ssh),
-                        archived: false,
-                        created_at: now,
-                        updated_at: now,
-                        host_id: String::new(),
-                        media_count: 0,
-                        media_revision: 0,
-                    };
-                    state.reset_runtime(&id, None, false);
-                    state.sessions.push(sess.clone());
-                    state.publish(hub, remote, false);
-                    reply.send(Response::Session(Box::new(sess)));
-
-                    // Watch for the auth session to finish / warm the ControlMaster, then auto-connect!
-                    let remote_c = Arc::clone(remote);
-                    let pty_c = Arc::clone(pty);
-                    let host_name = cfg.name;
-                    let sid_watch = id;
-                    tokio::spawn(async move {
-                        let deadline = tokio::time::Instant::now() + Duration::from_secs(180);
-                        while tokio::time::Instant::now() < deadline {
-                            if ctl_path.exists() {
-                                tokio::time::sleep(Duration::from_millis(250)).await;
-                                remote_c.notify_auth_warmed(&host_name);
-                                return;
-                            }
-                            if !pty_c.is_live(&sid_watch) {
-                                if ctl_path.exists() {
-                                    remote_c.notify_auth_warmed(&host_name);
-                                }
-                                return;
-                            }
-                            tokio::time::sleep(Duration::from_millis(200)).await;
-                        }
-                    });
+        Request::PeerPairPrepare => {
+            let (code, qr_uri) = remote.prepare_pairing_invite();
+            reply.send(Response::PairInvite {
+                code,
+                qr_uri,
+                node_id: remote.identity.node_id,
+                relay_url: remote.relay_url(),
+            });
+            false
+        }
+        Request::PeerPairComplete {
+            code,
+            relay_url,
+            relay_token,
+            initiator,
+        } => {
+            let remote_c = Arc::clone(remote);
+            tokio::spawn(async move {
+                match remote_c
+                    .complete_spake2_pairing(&code, relay_url, relay_token, initiator)
+                    .await
+                {
+                    Ok((peer, sas)) => reply.send(Response::PeerPaired { peer, sas }),
+                    Err(e) => reply.send(Response::error(format!("pairing failed: {e:#}"))),
                 }
-                Err(e) => reply.send(Response::error(format!("failed to start auth terminal: {e:#}"))),
+            });
+            false
+        }
+        Request::PeerApprove { target, role } => {
+            match remote.approve_pending_peer(&target, role) {
+                Ok(peer) => {
+                    let sas = remote
+                        .cluster_key
+                        .read()
+                        .map(|ck| {
+                            NodeId::sas_code(&remote.identity.node_id, &peer.node_id, ck.as_bytes())
+                        })
+                        .unwrap_or_default();
+                    state.publish(hub, remote, false);
+                    reply.send(Response::PeerPaired { peer, sas });
+                }
+                Err(msg) => reply.send(Response::error(msg)),
+            }
+            false
+        }
+        Request::PeerTrust {
+            name,
+            node_id,
+            role,
+            endpoints,
+        } => {
+            let entry = PeerEntry {
+                name,
+                node_id,
+                role,
+                endpoints,
+                color: None,
+                trusted_at: Some(format!("{}", now_secs())),
+            };
+            match remote.trust_peer(entry) {
+                Ok(peer) => {
+                    state.publish(hub, remote, false);
+                    reply.send(Response::ok(format!(
+                        "trusted {} ({})",
+                        peer.name,
+                        peer.node_id.short()
+                    )));
+                }
+                Err(msg) => reply.send(Response::error(msg)),
+            }
+            false
+        }
+        Request::PeerUntrust { target } => {
+            match remote.untrust_peer(&target) {
+                Ok(Some(removed)) => {
+                    state.publish(hub, remote, false);
+                    reply.send(Response::ok(format!(
+                        "untrusted {} ({})",
+                        removed.name,
+                        removed.node_id.short()
+                    )));
+                }
+                Ok(None) => reply.send(Response::error(format!("peer not found: {target}"))),
+                Err(msg) => reply.send(Response::error(msg)),
+            }
+            false
+        }
+        Request::PeerConnect { target } => {
+            if is_local_host(&target) {
+                reply.send(Response::ok("local node is always connected"));
+                return false;
+            }
+            match remote.connect_peer(&target) {
+                Ok(()) => reply.send(Response::ok(format!("connecting to {target}"))),
+                Err(msg) => reply.send(Response::error(msg)),
+            }
+            false
+        }
+        Request::PeerDisconnect { target } => {
+            match remote.disconnect_peer(&target) {
+                Ok(()) => reply.send(Response::ok(format!("disconnected {target}"))),
+                Err(msg) => reply.send(Response::error(msg)),
+            }
+            false
+        }
+        Request::ClusterRotateKey => {
+            match remote.rotate_cluster_key() {
+                Ok(room_id) => reply.send(Response::ok(format!(
+                    "rotated cluster key (new room={}...)",
+                    &room_id[..12.min(room_id.len())]
+                ))),
+                Err(e) => {
+                    reply.send(Response::error(format!("failed to rotate cluster key: {e:#}")))
+                }
             }
             false
         }
         other => {
-            // Route to remote daemon if targeted there.
+            // Route to remote Peer if targeted there.
             let local_req = match route_request(state, remote, other) {
                 RouteDecision::Local(r) => r,
                 RouteDecision::Error(msg) => {
@@ -1611,7 +1570,7 @@ async fn handle_request(
                                 before_session_id,
                                 ..
                             } => {
-                                // Merged-group drag: auto-create matching group on remote host if needed.
+                                // Merged-group drag: auto-create matching group on remote peer if needed.
                                 if let Some(gname) = target_group_name
                                     .as_deref()
                                     .map(str::trim)
@@ -1631,7 +1590,6 @@ async fn handle_request(
                                                     name: gname.to_owned(),
                                                     directory: String::new(),
                                                 },
-                                                None,
                                             )
                                             .await
                                         {
@@ -1653,11 +1611,14 @@ async fn handle_request(
                                             target_group_name: None,
                                             before_session_id,
                                         },
-                                        None,
                                     )
                                     .await
                             }
-                            normal => remote_c.forward_rpc(&host_id, normal, None).await,
+                            normal => {
+                                remote_c
+                                    .forward_rpc(&host_id, normal.without_host_id())
+                                    .await
+                            }
                         };
                         reply.send(resp);
                     });
@@ -1674,7 +1635,7 @@ async fn handle_request(
 async fn handle_local_request(
     state: &mut DaemonState,
     hub: &Hub,
-    remote: &Arc<RemoteManager>,
+    remote: &Arc<MeshManager>,
     pty: &Arc<PtyManager>,
     media: &MediaLibrary,
     internal_tx: &mpsc::UnboundedSender<InternalEvent>,
@@ -1687,7 +1648,7 @@ async fn handle_local_request(
             session_id,
         } => {
             if state.reload_config() {
-                remote.sync_hosts(state.desired_hosts());
+                remote.sync_peers();
             }
             let was_open = state.ui_child.is_some();
             if let Err(e) = state.spawn_ui(session_id.as_deref()) {
@@ -1741,7 +1702,7 @@ async fn handle_local_request(
             ..
         } => {
             if state.reload_config() {
-                remote.sync_hosts(state.desired_hosts());
+                remote.sync_peers();
             }
             let group_id = match resolve_group_id_strict(&state.groups, group_id.as_deref()) {
                 Ok(g) => g,
@@ -1979,7 +1940,7 @@ async fn handle_local_request(
                 return false;
             }
             if state.refresh_config_if_modified() {
-                remote.sync_hosts(state.desired_hosts());
+                remote.sync_peers();
             }
             let wiring = state.mcp_wiring(&sess.tool);
             let revive_cmd = choose_revive_command(
@@ -2291,7 +2252,7 @@ async fn handle_local_request(
                 }
             };
             if state.refresh_config_if_modified() {
-                remote.sync_hosts(state.desired_hosts());
+                remote.sync_peers();
             }
             let sock = socket_path().to_string_lossy().into_owned();
             let home_fallback = home_dir().to_string_lossy().into_owned();
@@ -2415,12 +2376,16 @@ async fn handle_local_request(
         | Request::WaitSession { .. }
         | Request::ListMedia { .. }
         | Request::GetMedia { .. }
-        | Request::HostAdd { .. }
-        | Request::HostRemove { .. }
-        | Request::HostConnect { .. }
-        | Request::HostDisconnect { .. }
-        | Request::HostQuit { .. }
-        | Request::HostAuthSession { .. } => {
+        | Request::Mux { .. }
+        | Request::MeshStatus
+        | Request::PeerPairPrepare
+        | Request::PeerPairComplete { .. }
+        | Request::PeerApprove { .. }
+        | Request::PeerTrust { .. }
+        | Request::PeerUntrust { .. }
+        | Request::PeerConnect { .. }
+        | Request::PeerDisconnect { .. }
+        | Request::ClusterRotateKey => {
             reply.send(Response::error("handled on transport"));
         }
     }

@@ -1437,7 +1437,16 @@ impl AppState {
                     self.dirty = true;
                 }
             }
-            Response::Pane { .. } | Response::WaitResult { .. } | Response::MediaData { .. } => {}
+            Response::PeerPaired { peer, sas } => {
+                self.notify("Mesh", format!("paired {} (SAS {sas})", peer.name));
+            }
+            Response::Pane { .. }
+            | Response::WaitResult { .. }
+            | Response::MediaData { .. }
+            | Response::MediaInline { .. }
+            | Response::MuxReply { .. }
+            | Response::MeshStatus { .. }
+            | Response::PairInvite { .. } => {}
         }
     }
 
@@ -2353,15 +2362,11 @@ impl AppState {
                 if let Some(h) = self.status.hosts.get(idx).cloned() {
                     if self.modifiers.shift {
                         self.solo_host_filter(&h.id);
-                    } else if h.state == HostConnectionState::AuthRequired {
-                        self.actions
-                            .push(UiAction::Rpc(Request::HostAuthSession { host_id: h.id.clone() }));
-                        self.notify("SSH", format!("opening auth terminal for {}…", h.id));
                     } else if h.state == HostConnectionState::Offline {
                         self.ensure_host_visible(&h.id);
                         self.actions
-                            .push(UiAction::Rpc(Request::HostConnect { host_id: h.id.clone() }));
-                        self.notify("SSH", format!("connecting to {}…", h.id));
+                            .push(UiAction::Rpc(Request::PeerConnect { target: h.id.clone() }));
+                        self.notify("Mesh", format!("connecting to {}…", h.id));
                     } else {
                         self.toggle_host_filter(&h.id);
                     }
@@ -3969,37 +3974,30 @@ impl AppState {
                 match parse_ex_command(trimmed, &base_dir) {
                 ExAction::OpenNewSessionModal => self.open_new_session_modal(None),
                 ExAction::Host(hact) => match hact {
-                    HostExAction::Connect(host_id) => {
-                        self.ensure_host_visible(&host_id);
+                    HostExAction::Connect(target) => {
+                        self.ensure_host_visible(&target);
                         self.actions
-                            .push(UiAction::Rpc(Request::HostConnect { host_id }));
+                            .push(UiAction::Rpc(Request::PeerConnect { target }));
                     }
-                    HostExAction::Disconnect(host_id) => {
+                    HostExAction::Disconnect(target) | HostExAction::Quit(target) => {
                         self.actions
-                            .push(UiAction::Rpc(Request::HostDisconnect { host_id }));
+                            .push(UiAction::Rpc(Request::PeerDisconnect { target }));
                     }
-                    HostExAction::Add { name, ssh } => {
-                        self.ensure_host_visible(&name);
-                        self.actions.push(UiAction::Rpc(Request::HostAdd {
-                            name,
-                            ssh,
-                            auto_connect: true,
-                            remote_bin: None,
-                            color: None,
-                            ssh_args: Vec::new(),
-                        }));
+                    HostExAction::Add { name, .. } => {
+                        self.notify(
+                            "Mesh",
+                            format!("pair '{name}' from terminal with `velterm pair`"),
+                        );
                     }
-                    HostExAction::Remove(host_id) => {
+                    HostExAction::Remove(target) => {
                         self.actions
-                            .push(UiAction::Rpc(Request::HostRemove { host_id }));
+                            .push(UiAction::Rpc(Request::PeerUntrust { target }));
                     }
-                    HostExAction::Auth(host_id) => {
-                        self.actions
-                            .push(UiAction::Rpc(Request::HostAuthSession { host_id }));
-                    }
-                    HostExAction::Quit(host_id) => {
-                        self.actions
-                            .push(UiAction::Rpc(Request::HostQuit { host_id }));
+                    HostExAction::Auth(target) => {
+                        self.notify(
+                            "Mesh",
+                            format!("approve '{target}' with `velterm peer approve {target}`"),
+                        );
                     }
                     HostExAction::Solo(host_id) => {
                         self.solo_host_filter(&host_id);
@@ -6305,7 +6303,7 @@ impl AppState {
                     h.state.as_str()
                 ),
             }),
-            Some(HitTarget::HostAddBtn) => Some(":host connect · Add remote SSH host".to_owned()),
+            Some(HitTarget::HostAddBtn) => Some("Pair peers via `velterm pair`".to_owned()),
             Some(
                 HitTarget::RailNewSessionBtn
                 | HitTarget::RailEmptyNewSessionBtn

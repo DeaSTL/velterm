@@ -61,6 +61,38 @@ impl Default for GatewayConfig {
     }
 }
 
+/// `[mesh]`: Dual-Gate mTLS 1.3 peer federation listener + LAN discovery + optional zero-trust Relay.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MeshConfig {
+    pub enabled: bool,
+    /// Socket address to bind for inbound mTLS peer/client connections (default `0.0.0.0:7682`).
+    pub listen: String,
+    /// Human-friendly Node display name (defaults to system hostname when unset).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Optional zero-trust Relay URL (`wss://peer.example.com`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_url: Option<String>,
+    /// Optional admission secret strictly for the Relay (never the Cluster Key).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_token: Option<String>,
+    /// Enable keyed LAN UDP/multicast discovery beacons.
+    pub lan_discovery: bool,
+}
+
+impl Default for MeshConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            listen: format!("0.0.0.0:{}", crate::mesh::DEFAULT_MESH_PORT),
+            name: None,
+            relay_url: None,
+            relay_token: None,
+            lan_discovery: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserConfig {
     pub notifications: bool,
@@ -71,6 +103,8 @@ pub struct UserConfig {
     pub hosts: Vec<HostConfig>,
     #[serde(default)]
     pub gateway: GatewayConfig,
+    #[serde(default)]
+    pub mesh: MeshConfig,
 }
 
 impl Default for UserConfig {
@@ -82,6 +116,7 @@ impl Default for UserConfig {
             prompts: Vec::new(),
             hosts: Vec::new(),
             gateway: GatewayConfig::default(),
+            mesh: MeshConfig::default(),
         }
     }
 }
@@ -114,6 +149,7 @@ pub fn parse_config(text: &str) -> UserConfig {
         HostItem,
         Opacity,
         Gateway,
+        Mesh,
         Other,
     }
     let mut sec = Section::Root;
@@ -196,6 +232,7 @@ pub fn parse_config(text: &str) -> UserConfig {
                 "[[hosts]]" | "[[machines]]" => Section::HostItem,
                 "[opacity]" => Section::Opacity,
                 "[gateway]" => Section::Gateway,
+                "[mesh]" => Section::Mesh,
                 _ => Section::Other,
             };
             continue;
@@ -307,6 +344,53 @@ pub fn parse_config(text: &str) -> UserConfig {
                 },
                 _ => {
                     eprintln!("velterm: config.toml: unknown [gateway] key `{key}`");
+                }
+            },
+            Section::Mesh => match key {
+                "enabled" => {
+                    if let Some(b) = parse_bool(&value) {
+                        cfg.mesh.enabled = b;
+                    } else {
+                        eprintln!(
+                            "velterm: config.toml: invalid boolean for `mesh.enabled`: {value:?}"
+                        );
+                    }
+                }
+                "listen" => {
+                    let s = value.trim();
+                    if !s.is_empty() {
+                        cfg.mesh.listen = s.to_owned();
+                    }
+                }
+                "port" => match value.trim().parse::<u16>() {
+                    Ok(port) if port != 0 => cfg.mesh.listen = format!("0.0.0.0:{port}"),
+                    _ => {
+                        eprintln!("velterm: config.toml: invalid `mesh.port`: {value:?}");
+                    }
+                },
+                "name" => {
+                    let s = value.trim();
+                    cfg.mesh.name = (!s.is_empty()).then(|| s.to_owned());
+                }
+                "relay_url" => {
+                    let s = value.trim();
+                    cfg.mesh.relay_url = (!s.is_empty()).then(|| s.to_owned());
+                }
+                "relay_token" => {
+                    let s = value.trim();
+                    cfg.mesh.relay_token = (!s.is_empty()).then(|| s.to_owned());
+                }
+                "lan_discovery" | "mdns" => {
+                    if let Some(b) = parse_bool(&value) {
+                        cfg.mesh.lan_discovery = b;
+                    } else {
+                        eprintln!(
+                            "velterm: config.toml: invalid boolean for `mesh.lan_discovery`: {value:?}"
+                        );
+                    }
+                }
+                _ => {
+                    eprintln!("velterm: config.toml: unknown [mesh] key `{key}`");
                 }
             },
             // `[opacity]` is managed directly by `vellum::opacity::load_opacity` / `save_opacity`.

@@ -172,16 +172,26 @@ pub fn gateway_filter(req: &Request) -> Result<(), &'static str> {
         | Request::ImportSessions { .. }
         | Request::CompleteDir { .. }
         | Request::ListMedia { .. }
-        | Request::GetMedia { .. }
-        | Request::HostConnect { .. }
-        | Request::HostDisconnect { .. } => Ok(()),
+        | Request::GetMedia { .. } => Ok(()),
+        Request::Mux { request, .. } => {
+            if matches!(request.as_ref(), Request::Mux { .. }) {
+                Err(DENIED_OVER_GATEWAY)
+            } else {
+                gateway_filter(request)
+            }
+        }
         Request::Quit
         | Request::Show { .. }
         | Request::Hide
-        | Request::HostAdd { .. }
-        | Request::HostRemove { .. }
-        | Request::HostQuit { .. }
-        | Request::HostAuthSession { .. } => Err(DENIED_OVER_GATEWAY),
+        | Request::MeshStatus
+        | Request::PeerPairPrepare
+        | Request::PeerPairComplete { .. }
+        | Request::PeerApprove { .. }
+        | Request::PeerTrust { .. }
+        | Request::PeerUntrust { .. }
+        | Request::PeerConnect { .. }
+        | Request::PeerDisconnect { .. }
+        | Request::ClusterRotateKey => Err(DENIED_OVER_GATEWAY),
     }
 }
 
@@ -497,23 +507,22 @@ mod tests {
                 session_id: None,
             },
             Request::Hide,
-            Request::HostAdd {
-                name: "x".into(),
-                ssh: "x".into(),
-                auto_connect: true,
-                remote_bin: None,
-                color: None,
-                ssh_args: Vec::new(),
+            Request::MeshStatus,
+            Request::PeerPairPrepare,
+            Request::PeerPairComplete {
+                code: "12-amber-cedar".into(),
+                relay_url: None,
+                relay_token: None,
+                initiator: true,
             },
-            Request::HostRemove {
-                host_id: "x".into(),
+            Request::PeerApprove {
+                target: "x".into(),
+                role: velterm_core::mesh::PeerRole::Peer,
             },
-            Request::HostQuit {
-                host_id: "x".into(),
-            },
-            Request::HostAuthSession {
-                host_id: "x".into(),
-            },
+            Request::PeerUntrust { target: "x".into() },
+            Request::PeerConnect { target: "x".into() },
+            Request::PeerDisconnect { target: "x".into() },
+            Request::ClusterRotateKey,
         ];
         for req in &denied {
             assert_eq!(gateway_filter(req), Err(DENIED_OVER_GATEWAY), "{req:?}");
@@ -542,12 +551,6 @@ mod tests {
             Request::KillSession {
                 host_id: None,
                 session_id: "s1".into(),
-            },
-            Request::HostConnect {
-                host_id: "x".into(),
-            },
-            Request::HostDisconnect {
-                host_id: "x".into(),
             },
             Request::ListMedia {
                 host_id: None,

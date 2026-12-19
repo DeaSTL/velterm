@@ -5,8 +5,8 @@
 //! (`gateway.rs`) can serve the same protocol over TCP.
 
 use crate::media::MediaLibrary;
+use crate::mesh::MeshManager;
 use crate::pty::{ClientBatch, PTY_REPLAY_CHUNK_SIZE, PtyManager, PtySize};
-use crate::remote::RemoteManager;
 use velterm_core::model::{DaemonStatus, SessionStatus, is_local_host};
 use velterm_core::protocol::{
     IPC_MAX_LINE_BYTES, MEDIA_MAX_BYTES, PTY_FRAME_DATA, PTY_FRAME_ERROR, PTY_FRAME_EXITED,
@@ -14,6 +14,7 @@ use velterm_core::protocol::{
     encode_pty_resize, is_media_id, socket_path,
 };
 use anyhow::{Context, Result};
+use base64::Engine as _;
 use std::fs::{DirBuilder, File, OpenOptions};
 use std::future::Future;
 use std::os::fd::AsRawFd;
@@ -27,6 +28,10 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWrite
 use tokio::sync::{Semaphore, broadcast, mpsc, oneshot, watch};
 
 const MAX_IPC_CONNECTIONS: usize = 64;
+const MAX_INFLIGHT_MUX_RPCS: usize = 16;
+/// Upper bound on raw image bytes inlined as base64 inside `Response::MediaInline` (stays safely
+/// inside `IPC_MAX_LINE_BYTES` after ~4/3 base64 expansion). Larger images use dedicated `GetMedia`.
+const MEDIA_INLINE_MAX_BYTES: u64 = 5 * 1024 * 1024;
 
 pub type Incoming = (Request, Reply);
 pub type Sink = mpsc::Sender<Incoming>;
@@ -74,16 +79,24 @@ fn allow_all(_: &Request) -> std::result::Result<(), &'static str> {
 pub struct ConnDeps {
     sink: Sink,
     pty: Arc<PtyManager>,
-    remote: Option<Arc<RemoteManager>>,
+    remote: Option<Arc<MeshManager>>,
     media: Option<Arc<MediaLibrary>>,
     status: watch::Receiver<DaemonStatus>,
     events: broadcast::Sender<Response>,
+    /// When true (inbound `PeerRole::Peer` connections), `Status` and `Watch` only emit this
+    /// Node's own local groups & sessions so multi-Node meshes stay strictly 1-hop with zero loops.
+    local_only_watch: bool,
 }
 
 impl ConnDeps {
     /// Subscribes to daemon events; done per connection so each client gets its own queue.
     pub fn subscribe_events(&self) -> broadcast::Receiver<Response> {
         self.events.subscribe()
+    }
+
+    pub fn with_local_only_watch(mut self, local_only: bool) -> Self {
+        self.local_only_watch = local_only;
+        self
     }
 }
 
@@ -170,7 +183,7 @@ impl Hub {
         &self,
         sink: Sink,
         pty: Arc<PtyManager>,
-        remote: Option<Arc<RemoteManager>>,
+        remote: Option<Arc<MeshManager>>,
         media: Option<Arc<MediaLibrary>>,
     ) -> ConnDeps {
         ConnDeps {
@@ -180,6 +193,7 @@ impl Hub {
             media,
             status: self.status.subscribe(),
             events: self.events.clone(),
+            local_only_watch: false,
         }
     }
 
@@ -187,7 +201,7 @@ impl Hub {
         &self,
         sink: Sink,
         pty: Arc<PtyManager>,
-        remote: Option<Arc<RemoteManager>>,
+        remote: Option<Arc<MeshManager>>,
         media: Option<Arc<MediaLibrary>>,
     ) {
         let listener = self.listener.lock().ok().and_then(|mut l| l.take());
@@ -252,6 +266,16 @@ async fn read_bounded_line<R: AsyncRead + Unpin>(
     max_bytes: usize,
 ) -> std::io::Result<ReadLineOutcome> {
     out.clear();
+    read_bounded_line_continue(reader, out, max_bytes).await
+}
+
+/// Cancel-safe bounded line reader: preserves partial bytes already accumulated in `out` if
+/// cancelled inside `tokio::select!`. Caller must clear `out` after consuming `Line`/`TooLarge`.
+async fn read_bounded_line_continue<R: AsyncRead + Unpin>(
+    reader: &mut tokio::io::BufReader<R>,
+    out: &mut Vec<u8>,
+    max_bytes: usize,
+) -> std::io::Result<ReadLineOutcome> {
     loop {
         let buf = reader.fill_buf().await?;
         if buf.is_empty() {
@@ -301,6 +325,7 @@ where
         remote,
         media,
         mut status,
+        local_only_watch,
         ..
     } = deps;
     let mut reader = tokio::io::BufReader::new(read);
@@ -382,19 +407,40 @@ where
                 .await;
             }
             Request::Status => {
-                let snap = status.borrow().clone();
+                let mut snap = status.borrow().clone();
+                if local_only_watch {
+                    snap = filter_status_local_only(snap);
+                }
                 write_line(&mut write, &Response::Status(Box::new(snap))).await?;
             }
             Request::Watch => {
-                let snap = status.borrow_and_update().clone();
+                let mut snap = status.borrow_and_update().clone();
+                let mut last_local_only = if local_only_watch {
+                    snap = filter_status_local_only(snap);
+                    Some(local_only_fingerprint(&snap))
+                } else {
+                    None
+                };
                 write_line(&mut write, &Response::Status(Box::new(snap))).await?;
+                let (mux_tx, mut mux_rx) = mpsc::channel::<Response>(MAX_INFLIGHT_MUX_RPCS * 2);
+                let mux_sem = Arc::new(Semaphore::new(MAX_INFLIGHT_MUX_RPCS));
+                let mut watch_line_buf: Vec<u8> = Vec::with_capacity(1024);
+                let mut watch_read_open = true;
                 loop {
                     tokio::select! {
                         res = status.changed() => {
                             if res.is_err() {
                                 return Ok(());
                             }
-                            let now = status.borrow_and_update().clone();
+                            let mut now = status.borrow_and_update().clone();
+                            if local_only_watch {
+                                now = filter_status_local_only(now);
+                                let fp = local_only_fingerprint(&now);
+                                if last_local_only.as_ref() == Some(&fp) {
+                                    continue;
+                                }
+                                last_local_only = Some(fp);
+                            }
                             write_line(&mut write, &Response::Status(Box::new(now))).await?;
                         }
                         ev = events.recv() => {
@@ -404,14 +450,140 @@ where
                                 Err(broadcast::error::RecvError::Closed) => return Ok(()),
                             }
                         }
+                        Some(reply) = mux_rx.recv() => {
+                            write_line(&mut write, &reply).await?;
+                        }
+                        read_res = read_bounded_line_continue(&mut reader, &mut watch_line_buf, IPC_MAX_LINE_BYTES), if watch_read_open => {
+                            match read_res? {
+                                ReadLineOutcome::Eof => {
+                                    // Half-closed write end: keep streaming Watch updates.
+                                    watch_read_open = false;
+                                }
+                                ReadLineOutcome::TooLarge => {
+                                    watch_line_buf.clear();
+                                    write_line(
+                                        &mut write,
+                                        &Response::error(format!(
+                                            "mux request line exceeds max length ({IPC_MAX_LINE_BYTES} bytes)"
+                                        )),
+                                    )
+                                    .await?;
+                                }
+                                ReadLineOutcome::Line => {
+                                    let raw_line = std::mem::take(&mut watch_line_buf);
+                                    let parsed = std::str::from_utf8(&raw_line)
+                                        .map_err(|e| format!("invalid utf-8 request: {e}"))
+                                        .and_then(|s| {
+                                            let trimmed = s.trim();
+                                            if trimmed.is_empty() {
+                                                Ok(None)
+                                            } else {
+                                                serde_json::from_str::<Request>(trimmed)
+                                                    .map(Some)
+                                                    .map_err(|e| format!("invalid request: {e}"))
+                                            }
+                                        });
+                                    match parsed {
+                                        Ok(None) => {}
+                                        Err(msg) => {
+                                            write_line(&mut write, &Response::error(msg)).await?;
+                                        }
+                                        Ok(Some(Request::Mux { req_id, request })) => {
+                                            if let Err(msg) = filter(&request) {
+                                                write_line(
+                                                    &mut write,
+                                                    &Response::MuxReply {
+                                                        req_id,
+                                                        response: Box::new(Response::error(msg)),
+                                                    },
+                                                )
+                                                .await?;
+                                                continue;
+                                            }
+                                            let Ok(permit) = Arc::clone(&mux_sem).try_acquire_owned() else {
+                                                write_line(
+                                                    &mut write,
+                                                    &Response::MuxReply {
+                                                        req_id,
+                                                        response: Box::new(Response::error(
+                                                            "too many concurrent multiplexed requests",
+                                                        )),
+                                                    },
+                                                )
+                                                .await?;
+                                                continue;
+                                            };
+                                            let sink_c = sink.clone();
+                                            let media_c = media.clone();
+                                            let remote_c = remote.clone();
+                                            let status_c = status.clone();
+                                            let tx_c = mux_tx.clone();
+                                            tokio::spawn(async move {
+                                                let _permit = permit;
+                                                let resp = execute_mux_request(
+                                                    *request,
+                                                    sink_c,
+                                                    media_c,
+                                                    remote_c,
+                                                    status_c,
+                                                    local_only_watch,
+                                                )
+                                                .await;
+                                                let _ = tx_c
+                                                    .send(Response::MuxReply {
+                                                        req_id,
+                                                        response: Box::new(resp),
+                                                    })
+                                                    .await;
+                                            });
+                                        }
+                                        Ok(Some(_)) => {
+                                            write_line(
+                                                &mut write,
+                                                &Response::error(
+                                                    "only `mux` requests are allowed on an active `watch` stream",
+                                                ),
+                                            )
+                                            .await?;
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
+            }
+            Request::Mux { req_id, request } => {
+                let resp = execute_mux_request(
+                    *request,
+                    sink.clone(),
+                    media.clone(),
+                    remote.clone(),
+                    status.clone(),
+                    local_only_watch,
+                )
+                .await;
+                write_line(
+                    &mut write,
+                    &Response::MuxReply {
+                        req_id,
+                        response: Box::new(resp),
+                    },
+                )
+                .await?;
             }
             Request::ListMedia {
                 host_id,
                 session_id,
             } => {
-                let resp = list_media(media.as_ref(), &status, host_id.as_deref(), &session_id).await;
+                let resp = list_media(
+                    media.as_ref(),
+                    remote.as_ref(),
+                    &status,
+                    host_id.as_deref(),
+                    &session_id,
+                )
+                .await;
                 write_line(&mut write, &resp).await?;
             }
             Request::GetMedia {
@@ -422,6 +594,7 @@ where
                 send_media(
                     &mut write,
                     media.as_ref(),
+                    remote.as_ref(),
                     &status,
                     host_id.as_deref(),
                     &session_id,
@@ -466,42 +639,213 @@ where
 
 pub const MEDIA_REMOTE_UNSUPPORTED: &str = "media from remote hosts isn't supported yet";
 
-/// Resolves a media request's session to a local session id, or the error to send.
-fn media_target(
+fn filter_status_local_only(mut status: DaemonStatus) -> DaemonStatus {
+    status.hosts.retain(|h| is_local_host(&h.id));
+    status.groups.retain(|g| is_local_host(&g.host_id));
+    status.sessions.retain(|s| is_local_host(s.effective_host()));
+    status
+}
+
+/// Normalizes a filtered local-only snapshot for change detection so remote-only
+/// revision bumps do not echo back to watching Peers in a feedback loop.
+fn local_only_fingerprint(status: &DaemonStatus) -> DaemonStatus {
+    let mut fp = status.clone();
+    fp.revision = 0;
+    fp
+}
+
+async fn execute_mux_request(
+    req: Request,
+    sink: Sink,
+    media: Option<Arc<MediaLibrary>>,
+    remote: Option<Arc<MeshManager>>,
+    mut status: watch::Receiver<DaemonStatus>,
+    local_only_watch: bool,
+) -> Response {
+    match req {
+        Request::Attach { .. } | Request::Watch | Request::Mux { .. } => {
+            Response::error("streaming requests cannot be multiplexed inside `mux`")
+        }
+        Request::Status => {
+            let mut snap = status.borrow().clone();
+            if local_only_watch {
+                snap = filter_status_local_only(snap);
+            }
+            Response::Status(Box::new(snap))
+        }
+        Request::ListMedia {
+            host_id,
+            session_id,
+        } => {
+            list_media(
+                media.as_ref(),
+                remote.as_ref(),
+                &status,
+                host_id.as_deref(),
+                &session_id,
+            )
+            .await
+        }
+        Request::GetMedia {
+            host_id,
+            session_id,
+            id,
+        } => {
+            get_media_inline(
+                media.as_ref(),
+                &status,
+                host_id.as_deref(),
+                &session_id,
+                &id,
+            )
+            .await
+        }
+        Request::WaitSession {
+            host_id,
+            session_id,
+            until,
+            timeout_secs,
+        } => {
+            wait_for_session(
+                &mut status,
+                host_id.as_deref(),
+                &session_id,
+                &until,
+                timeout_secs,
+            )
+            .await
+        }
+        other => {
+            let (tx, rx) = oneshot::channel();
+            if sink.send((other, Reply(Some(tx)))).await.is_err() {
+                return Response::error("veltermd is shutting down");
+            }
+            let (response, ack) = rx
+                .await
+                .unwrap_or_else(|_| (Response::error("veltermd didn't answer"), None));
+            if let Some(ack) = ack {
+                let _ = ack.send(());
+            }
+            response
+        }
+    }
+}
+
+async fn get_media_inline(
     media: Option<&Arc<MediaLibrary>>,
     status: &watch::Receiver<DaemonStatus>,
     host_hint: Option<&str>,
     target: &str,
-) -> std::result::Result<(Arc<MediaLibrary>, String), String> {
-    if host_hint.is_some_and(|h| !h.trim().is_empty() && !is_local_host(h)) {
-        return Err(MEDIA_REMOTE_UNSUPPORTED.to_owned());
+    id: &str,
+) -> Response {
+    if !is_media_id(id) {
+        return Response::error("invalid media id (expected 64 hex digits)");
     }
+    let (media, session_id) = match resolve_media_target(media, status, host_hint, target) {
+        Ok(ResolvedMediaTarget::Local { media, session_id }) => (media, session_id),
+        Ok(ResolvedMediaTarget::Remote { .. }) => {
+            return Response::error(
+                "remote inline media must be requested directly from the owning node",
+            );
+        }
+        Err(msg) => return Response::error(msg),
+    };
+    let (sid, mid) = (session_id.clone(), id.to_owned());
+    let blob = tokio::task::spawn_blocking(move || media.blob(&sid, &mid))
+        .await
+        .ok()
+        .flatten();
+    let Some(blob) = blob else {
+        return Response::error(format!("no media {id} in session {session_id}"));
+    };
+    if blob.bytes > MEDIA_INLINE_MAX_BYTES {
+        return Response::error(format!(
+            "media {id} exceeds inline limit ({} bytes > {MEDIA_INLINE_MAX_BYTES}); use dedicated get_media stream",
+            blob.bytes
+        ));
+    }
+    let bytes = match tokio::fs::read(&blob.path).await {
+        Ok(b) if b.len() as u64 == blob.bytes => b,
+        Ok(_) => return Response::error(format!("cached media {id} is damaged")),
+        Err(e) => return Response::error(format!("media {id} is no longer cached: {e}")),
+    };
+    let data_base64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    Response::MediaInline {
+        session_id,
+        id: id.to_owned(),
+        mime: blob.mime,
+        data_base64,
+    }
+}
+
+enum ResolvedMediaTarget {
+    Local {
+        media: Arc<MediaLibrary>,
+        session_id: String,
+    },
+    Remote {
+        host_id: String,
+        session_id: String,
+    },
+}
+
+/// Resolves a media request's target to either the local `MediaLibrary` or a federated Peer.
+fn resolve_media_target(
+    media: Option<&Arc<MediaLibrary>>,
+    status: &watch::Receiver<DaemonStatus>,
+    host_hint: Option<&str>,
+    target: &str,
+) -> std::result::Result<ResolvedMediaTarget, String> {
     let (host_id, session_id) = {
         let snap = status.borrow();
         let s = snap.resolve_session_target(host_hint, target)?;
         (s.effective_host().to_owned(), s.id.clone())
     };
     if !is_local_host(&host_id) {
-        return Err(MEDIA_REMOTE_UNSUPPORTED.to_owned());
+        return Ok(ResolvedMediaTarget::Remote {
+            host_id,
+            session_id,
+        });
     }
     let media = media.ok_or("media previews are unavailable on this daemon")?;
-    Ok((Arc::clone(media), session_id))
+    Ok(ResolvedMediaTarget::Local {
+        media: Arc::clone(media),
+        session_id,
+    })
 }
 
 async fn list_media(
     media: Option<&Arc<MediaLibrary>>,
+    remote: Option<&Arc<MeshManager>>,
     status: &watch::Receiver<DaemonStatus>,
     host_hint: Option<&str>,
     target: &str,
 ) -> Response {
-    let (media, session_id) = match media_target(media, status, host_hint, target) {
-        Ok(t) => t,
-        Err(msg) => return Response::error(msg),
-    };
-    let sid = session_id.clone();
-    match tokio::task::spawn_blocking(move || media.list(&sid)).await {
-        Ok(items) => Response::Media { session_id, items },
-        Err(e) => Response::error(format!("couldn't read the media index: {e}")),
+    match resolve_media_target(media, status, host_hint, target) {
+        Ok(ResolvedMediaTarget::Local { media, session_id }) => {
+            let sid = session_id.clone();
+            match tokio::task::spawn_blocking(move || media.list(&sid)).await {
+                Ok(items) => Response::Media { session_id, items },
+                Err(e) => Response::error(format!("couldn't read the media index: {e}")),
+            }
+        }
+        Ok(ResolvedMediaTarget::Remote {
+            host_id,
+            session_id,
+        }) => {
+            let Some(mesh) = remote else {
+                return Response::error(MEDIA_REMOTE_UNSUPPORTED);
+            };
+            mesh.forward_rpc(
+                &host_id,
+                Request::ListMedia {
+                    host_id: None,
+                    session_id,
+                },
+            )
+            .await
+        }
+        Err(msg) => Response::error(msg),
     }
 }
 
@@ -511,6 +855,7 @@ async fn list_media(
 async fn send_media<W: AsyncWrite + Unpin>(
     write: &mut W,
     media: Option<&Arc<MediaLibrary>>,
+    remote: Option<&Arc<MeshManager>>,
     status: &watch::Receiver<DaemonStatus>,
     host_hint: Option<&str>,
     target: &str,
@@ -519,8 +864,19 @@ async fn send_media<W: AsyncWrite + Unpin>(
     if !is_media_id(id) {
         return write_line(write, &Response::error("invalid media id (expected 64 hex digits)")).await;
     }
-    let (media, session_id) = match media_target(media, status, host_hint, target) {
-        Ok(t) => t,
+    let (media, session_id) = match resolve_media_target(media, status, host_hint, target) {
+        Ok(ResolvedMediaTarget::Local { media, session_id }) => (media, session_id),
+        Ok(ResolvedMediaTarget::Remote {
+            host_id,
+            session_id,
+        }) => {
+            let Some(mesh) = remote else {
+                return write_line(write, &Response::error(MEDIA_REMOTE_UNSUPPORTED)).await;
+            };
+            return mesh
+                .proxy_get_media(&host_id, &session_id, id, write)
+                .await;
+        }
         Err(msg) => return write_line(write, &Response::error(msg)).await,
     };
     let (sid, mid) = (session_id.clone(), id.to_owned());
@@ -681,7 +1037,7 @@ async fn run_attach_stream<R, W>(
     mut write: W,
     mut in_buf: Vec<u8>,
     pty: Arc<PtyManager>,
-    remote: Option<Arc<RemoteManager>>,
+    remote: Option<Arc<MeshManager>>,
     status: &watch::Receiver<DaemonStatus>,
     host_hint: Option<&str>,
     target: &str,
@@ -2135,11 +2491,12 @@ mod tests {
 
     #[tokio::test]
     async fn ipc_federated_remote_watch_rpc_and_attach_stream() {
-        use crate::remote::{RemoteEvent, RemoteManager};
-        use velterm_core::config::HostConfig;
+        use crate::mesh::{MeshEvent, MeshManager};
+        use velterm_core::config::MeshConfig;
+        use velterm_core::mesh::{ClusterKey, PeerEntry, PeerRole};
         use velterm_core::model::HostConnectionState;
 
-        // Start a mock "remote" veltermd on a temp Unix socket.
+        // Start a mock "remote" veltermd on a temp Unix socket + loopback mTLS mesh listener.
         let remote_server = TestServer::start("fed-remote");
         let mut remote_direct = TestClient::connect(&remote_server.sock_path).await;
         let Response::Session(remote_sess) = remote_direct
@@ -2158,22 +2515,62 @@ mod tests {
             panic!("expected remote Session");
         };
 
-        // Connect a local RemoteManager to the remote daemon using test `unix://` transport.
-        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<RemoteEvent>();
-        let rm = RemoteManager::new(ev_tx);
-        rm.sync_hosts(vec![(
-            HostConfig {
-                name: "linux-box".to_owned(),
-                ssh: format!("unix://{}", remote_server.sock_path.display()),
-                auto_connect: true,
-                remote_bin: None,
-                color: Some("#7aa2f7".to_owned()),
-                ssh_args: Vec::new(),
+        let cluster = ClusterKey::generate();
+        let (remote_ev_tx, _remote_ev_rx) = mpsc::unbounded_channel::<MeshEvent>();
+        let remote_mesh = MeshManager::ephemeral(
+            "linux-box".to_owned(),
+            cluster.clone(),
+            MeshConfig {
+                enabled: true,
+                listen: "127.0.0.1:0".to_owned(),
+                name: Some("linux-box".to_owned()),
+                relay_url: None,
+                relay_token: None,
+                lan_discovery: false,
             },
-            false,
-        )]);
+            remote_ev_tx,
+        )
+        .unwrap();
+        let remote_bound = remote_mesh
+            .start(remote_server.deps.clone())
+            .await
+            .unwrap()
+            .unwrap();
 
-        // Wait until the remote host reaches Connected and reports `remote-sh`.
+        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<MeshEvent>();
+        let rm = MeshManager::ephemeral(
+            "local-box".to_owned(),
+            cluster,
+            MeshConfig {
+                enabled: false,
+                ..MeshConfig::default()
+            },
+            ev_tx,
+        )
+        .unwrap();
+
+        // Bilateral trust pinning between local-box and linux-box.
+        remote_mesh
+            .trust_peer(PeerEntry {
+                name: "local-box".to_owned(),
+                node_id: rm.identity.node_id,
+                role: PeerRole::Peer,
+                endpoints: Vec::new(),
+                color: None,
+                trusted_at: None,
+            })
+            .unwrap();
+        rm.trust_peer(PeerEntry {
+            name: "linux-box".to_owned(),
+            node_id: remote_mesh.identity.node_id,
+            role: PeerRole::Peer,
+            endpoints: vec![remote_bound.to_string()],
+            color: Some("#7aa2f7".to_owned()),
+            trusted_at: None,
+        })
+        .unwrap();
+
+        // Wait until the remote peer reaches Connected and reports `remote-sh`.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
         let mut synced = false;
         while tokio::time::Instant::now() < deadline {
@@ -2187,18 +2584,17 @@ mod tests {
             }
             let _ = tokio::time::timeout(Duration::from_millis(50), ev_rx.recv()).await;
         }
-        assert!(synced, "remote host failed to connect and sync sessions");
+        assert!(synced, "remote peer failed to connect and sync sessions");
 
-        // Forward an RPC (`CreateGroup`) through RemoteManager and confirm host tagging.
+        // Forward an RPC (`CreateGroup`) through MeshManager and confirm host tagging.
         let resp = rm
             .forward_rpc(
                 "linux-box",
                 Request::CreateGroup {
-                    host_id: Some("linux-box".to_owned()),
+                    host_id: None,
                     name: "backend".to_owned(),
                     directory: "/tmp".to_owned(),
                 },
-                None,
             )
             .await;
         let Response::Group(g) = resp else {
@@ -2297,10 +2693,11 @@ mod tests {
         }
         assert!(String::from_utf8_lossy(&collected).contains("federated_echo_ok"));
 
-        // Shutting down local RemoteManager must NOT stop the remote daemon!
+        // Shutting down local MeshManager must NOT stop the remote daemon!
         drop(a_read);
         drop(a_write);
         rm.shutdown_all().await;
+        remote_mesh.shutdown_all().await;
         let Response::Status(still_alive) = remote_direct.send(&Request::Status).await else {
             panic!("remote daemon should remain alive after local hub disconnect");
         };
@@ -2513,7 +2910,7 @@ mod tests {
                 None,
                 "invalid media id",
             ),
-            (items[0].id.clone(), Some("gpu".to_owned()), MEDIA_REMOTE_UNSUPPORTED),
+            (items[0].id.clone(), Some("gpu".to_owned()), "not found"),
         ];
         for (id, host_id, want) in refused {
             let resp = client
@@ -2535,9 +2932,9 @@ mod tests {
             })
             .await
         else {
-            panic!("expected remote ListMedia to be refused");
+            panic!("expected unknown remote host ListMedia to return error");
         };
-        assert_eq!(message, MEDIA_REMOTE_UNSUPPORTED);
+        assert!(message.contains("not found"), "{message}");
         let Response::Error { message } = client
             .send(&Request::ListMedia {
                 host_id: None,
@@ -2557,7 +2954,7 @@ mod tests {
     }
 
     #[test]
-    fn media_target_refuses_sessions_on_remote_hosts() {
+    fn media_target_routes_sessions_on_remote_peers() {
         let mut remote_sess: Session = serde_json::from_str(
             r#"{"id":"r1","name":"far","tool":"shell","directory":"/","host_id":"gpu"}"#,
         )
@@ -2575,9 +2972,60 @@ mod tests {
         let (media, _updates) = MediaLibrary::start(crate::media::MediaPaths::under(
             &std::env::temp_dir().join("velterm-media-target-unused"),
         ));
-        let err = media_target(Some(&media), &rx, None, "far").err();
-        assert_eq!(err.as_deref(), Some(MEDIA_REMOTE_UNSUPPORTED));
-        let err = media_target(Some(&media), &rx, None, "gpu/r1").err();
-        assert_eq!(err.as_deref(), Some(MEDIA_REMOTE_UNSUPPORTED));
+        match resolve_media_target(Some(&media), &rx, None, "far").unwrap() {
+            ResolvedMediaTarget::Remote { host_id, session_id } => {
+                assert_eq!(host_id, "gpu");
+                assert_eq!(session_id, "r1");
+            }
+            ResolvedMediaTarget::Local { .. } => panic!("expected Remote media target"),
+        }
+        match resolve_media_target(Some(&media), &rx, None, "gpu/r1").unwrap() {
+            ResolvedMediaTarget::Remote { host_id, session_id } => {
+                assert_eq!(host_id, "gpu");
+                assert_eq!(session_id, "r1");
+            }
+            ResolvedMediaTarget::Local { .. } => panic!("expected Remote media target"),
+        }
+    }
+
+    #[tokio::test]
+    async fn watch_multiplexes_in_band_rpc_while_streaming_status() {
+        let server = TestServer::start("mux-watch");
+        let mut watcher = TestClient::connect(&server.sock_path).await;
+
+        let Response::Status(initial) = watcher.send(&Request::Watch).await else {
+            panic!("expected initial Watch status");
+        };
+        assert_eq!(initial.revision, 0);
+
+        // Send a multiplexed RPC on the SAME Watch socket without opening a new connection.
+        let reply = watcher
+            .send(&Request::Mux {
+                req_id: "r-42".into(),
+                request: Box::new(Request::Status),
+            })
+            .await;
+        match reply {
+            Response::MuxReply { req_id, response } => {
+                assert_eq!(req_id, "r-42");
+                assert!(matches!(*response, Response::Status(_)));
+            }
+            other => panic!("expected MuxReply, got {other:?}"),
+        }
+
+        // Subsequent daemon status change still streams cleanly over the same Watch socket.
+        server
+            .hub
+            .publish_status(DaemonStatus {
+                revision: 7,
+                ..DaemonStatus::default()
+            });
+        let next = watcher.read_response().await;
+        match next {
+            Response::Status(st) => assert_eq!(st.revision, 7),
+            other => panic!("expected streamed Status rev=7, got {other:?}"),
+        }
+
+        server.shutdown().await;
     }
 }

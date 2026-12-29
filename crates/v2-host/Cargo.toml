@@ -1,0 +1,24 @@
+[package]
+name = "velterm-hostd"
+description = "Standalone pure-Rust Velterm v2 host daemon (P-256 mTLS 1.3, zero mesh, native SDKs, SQLite WAL, hidden-ref checkpoints)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "velterm-hostd"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+dirs.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+velterm-core.workspace = true
+velterm-harness.workspace = true
+velterm-p2p.workspace = true
+
+[lints]
+workspace = true

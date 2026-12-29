@@ -1,0 +1,11 @@
+[package]
+name = "velterm-layout"
+description = "Pure-Rust incremental markdown/code layout, variable-height virtualized list, and multiline composer for Vellum"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

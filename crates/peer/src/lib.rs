@@ -14,7 +14,7 @@ use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
-use axum::routing::get;
+use axum::routing::{get, put};
 use futures_util::{SinkExt, StreamExt};
 use rand::RngCore;
 use std::collections::HashMap;
@@ -28,6 +28,8 @@ use velterm_core::mesh::{
 };
 
 const MAX_DIR_BLOB_B64_BYTES: usize = 64 * 1024;
+const MAX_VAULT_BLOB_BYTES: usize = 256 * 1024;
+const MAX_VAULT_ENTRIES: usize = 1024;
 const MAX_PEERS_PER_ROOM: usize = 64;
 const PAIR_ROOM_TTL: Duration = Duration::from_secs(300);
 const RELAY_SESSION_TTL: Duration = Duration::from_secs(30);
@@ -62,6 +64,7 @@ struct PeerState {
     directories: Mutex<HashMap<String, HashMap<NodeId, DirectoryBlob>>>,
     pair_rooms: Mutex<HashMap<String, PairSlot>>,
     relay_slots: Mutex<HashMap<String, RelaySlot>>,
+    vault_blobs: Mutex<HashMap<String, String>>,
 }
 
 impl PeerState {
@@ -72,6 +75,7 @@ impl PeerState {
             directories: Mutex::new(HashMap::new()),
             pair_rooms: Mutex::new(HashMap::new()),
             relay_slots: Mutex::new(HashMap::new()),
+            vault_blobs: Mutex::new(HashMap::new()),
         });
         let weak = Arc::downgrade(&state);
         tokio::spawn(async move {
@@ -119,6 +123,7 @@ pub fn build_router(config: PeerServerConfig) -> Router {
         .route("/v1/control", get(ws_control))
         .route("/v1/pair/{room_hash}", get(ws_pair))
         .route("/v1/relay/{session_token}", get(ws_relay))
+        .route("/v1/vault/{blob_id}", put(put_vault_blob).get(get_vault_blob))
         .with_state(state)
 }
 
@@ -144,6 +149,48 @@ pub async fn spawn_for_test(
 
 async fn healthz() -> &'static str {
     "ok"
+}
+
+fn valid_blob_id(id: &str) -> bool {
+    (32..=128).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+async fn put_vault_blob(
+    Path(blob_id): Path<String>,
+    headers: HeaderMap,
+    State(state): State<Arc<PeerState>>,
+    body: String,
+) -> impl IntoResponse {
+    if !state.check_admission(&headers) {
+        return StatusCode::UNAUTHORIZED;
+    }
+    if !valid_blob_id(&blob_id) || body.is_empty() || body.len() > MAX_VAULT_BLOB_BYTES {
+        return StatusCode::BAD_REQUEST;
+    }
+    let mut blobs = state.vault_blobs.lock().await;
+    if !blobs.contains_key(&blob_id) && blobs.len() >= MAX_VAULT_ENTRIES {
+        return StatusCode::INSUFFICIENT_STORAGE;
+    }
+    blobs.insert(blob_id, body);
+    StatusCode::NO_CONTENT
+}
+
+async fn get_vault_blob(
+    Path(blob_id): Path<String>,
+    headers: HeaderMap,
+    State(state): State<Arc<PeerState>>,
+) -> impl IntoResponse {
+    if !state.check_admission(&headers) {
+        return (StatusCode::UNAUTHORIZED, String::new());
+    }
+    if !valid_blob_id(&blob_id) {
+        return (StatusCode::BAD_REQUEST, String::new());
+    }
+    let blobs = state.vault_blobs.lock().await;
+    match blobs.get(&blob_id) {
+        Some(b) => (StatusCode::OK, b.clone()),
+        None => (StatusCode::NOT_FOUND, String::new()),
+    }
 }
 
 async fn ws_control(
@@ -898,6 +945,53 @@ mod tests {
                 role: "joiner".into()
             }
         );
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn opaque_vault_blob_put_get_and_admission() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (addr, handle) = spawn_for_test(
+            "127.0.0.1:0".parse().unwrap(),
+            PeerServerConfig {
+                relay_token: Some("vault-secret".to_owned()),
+            },
+        )
+        .await
+        .unwrap();
+        let blob_id = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let payload = "opaque-chacha20poly1305-ciphertext-b64==";
+
+        // PUT with valid bearer token
+        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let req = format!(
+            "PUT /v1/vault/{blob_id} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer vault-secret\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+            payload.len()
+        );
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).await.unwrap();
+        assert!(resp.starts_with("HTTP/1.1 204"), "unexpected PUT resp: {resp}");
+
+        // GET without token -> 401
+        let mut s2 = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let req2 = format!("GET /v1/vault/{blob_id} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+        s2.write_all(req2.as_bytes()).await.unwrap();
+        let mut resp2 = String::new();
+        s2.read_to_string(&mut resp2).await.unwrap();
+        assert!(resp2.starts_with("HTTP/1.1 401"), "expected 401: {resp2}");
+
+        // GET with valid token -> 200 + exact ciphertext
+        let mut s3 = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let req3 = format!(
+            "GET /v1/vault/{blob_id} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer vault-secret\r\nConnection: close\r\n\r\n"
+        );
+        s3.write_all(req3.as_bytes()).await.unwrap();
+        let mut resp3 = String::new();
+        s3.read_to_string(&mut resp3).await.unwrap();
+        assert!(resp3.starts_with("HTTP/1.1 200"), "expected 200: {resp3}");
+        assert!(resp3.ends_with(payload), "payload mismatch: {resp3}");
 
         handle.abort();
     }

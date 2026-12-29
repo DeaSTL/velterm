@@ -158,6 +158,7 @@ pub fn gateway_filter(req: &Request) -> Result<(), &'static str> {
         | Request::ReviveSession { .. }
         | Request::RestartSession { .. }
         | Request::RenameSession { .. }
+        | Request::AiRenameSessions { .. }
         | Request::MoveSession { .. }
         | Request::ReorderSession { .. }
         | Request::GetDiff { .. }

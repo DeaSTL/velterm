@@ -1092,6 +1092,12 @@ impl MeshManager {
             IPC_MAX_LINE_BYTES
         };
 
+        let rpc_timeout = if matches!(req, Request::AiRenameSessions { .. }) {
+            Duration::from_secs(90)
+        } else {
+            DEFAULT_RPC_TIMEOUT
+        };
+
         let fut = async {
             let mut stream = self.dial_peer_stream(node_id).await?;
             let mut line = serde_json::to_vec(&req)?;
@@ -1107,7 +1113,7 @@ impl MeshManager {
             Ok::<Response, anyhow::Error>(resp)
         };
 
-        match tokio::time::timeout(DEFAULT_RPC_TIMEOUT, fut).await {
+        match tokio::time::timeout(rpc_timeout, fut).await {
             Ok(Ok(resp)) => resp,
             Ok(Err(e)) => Response::error(format!("peer '{host_id}': {e}")),
             Err(_) => Response::error(format!("peer '{host_id}' timed out")),
@@ -1417,6 +1423,7 @@ fn tag_response_host(resp: &mut Response, host_id: &str) {
     match resp {
         Response::Session(s) => s.host_id = host_id.to_owned(),
         Response::Group(g) => g.host_id = host_id.to_owned(),
+        Response::AiRenamed { host_id: h, .. } => *h = host_id.to_owned(),
         Response::Status(st) => {
             for g in &mut st.groups {
                 if is_local_host(&g.host_id) {

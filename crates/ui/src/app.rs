@@ -35,15 +35,16 @@ use vellum::event::{
     BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, CursorShape, KEY_0, KEY_1, KEY_2, KEY_3, KEY_4, KEY_5, KEY_6,
     KEY_7, KEY_8, KEY_9, KEY_A, KEY_B, KEY_BACKSPACE, KEY_C, KEY_D, KEY_DELETE, KEY_DOT, KEY_DOWN,
     KEY_E, KEY_END, KEY_ENTER, KEY_ESC, KEY_G, KEY_H, KEY_HOME, KEY_I, KEY_J, KEY_K, KEY_KPENTER,
-    KEY_L, KEY_LEFT, KEY_LEFTBRACE, KEY_N, KEY_P, KEY_PAGEDOWN, KEY_PAGEUP, KEY_Q, KEY_R,
+    KEY_L, KEY_LEFT, KEY_LEFTBRACE, KEY_N, KEY_O, KEY_P, KEY_PAGEDOWN, KEY_PAGEUP, KEY_Q, KEY_R,
     KEY_RIGHT, KEY_RIGHTBRACE, KEY_SEMICOLON, KEY_SLASH, KEY_SPACE, KEY_T, KEY_TAB, KEY_UP, KEY_V,
     KEY_X, KEY_Y, Modifiers, WindowEvent,
 };
 use vellum::widgets::{HitList, ScrollbarGeom, draw_throbber, mix_rgba};
 use velterm_core::model::{
     DaemonStatus, DiffLineKind, ExternalSession, Group, HostConnectionState, HostInfo,
-    ImportSessionItem, LOCAL_HOST_ID, Session, SessionDiff, SessionStatus, ToolInfo, format_age,
-    home_dir_str, is_local_host, normalize_host_id, now_secs, shorten_home,
+    ImportSessionItem, LOCAL_HOST_ID, Session, SessionDiff, SessionSortMode, SessionStatus,
+    ToolInfo, compare_sessions_by_recency, format_age, home_dir_str, is_local_host,
+    normalize_host_id, now_secs, shorten_home,
 };
 use velterm_core::protocol::{Request, Response};
 use velterm_core::tools::find_tool;
@@ -197,6 +198,7 @@ pub enum HitTarget {
     RailNewGroupBtn,
     WelcomeNewGroupBtn,
     RailImportBtn,
+    RailSortBtn,
     WelcomeImportBtn,
     ThemeBtn,
     HelpBtn,
@@ -432,6 +434,7 @@ pub enum UiAction {
     RespawnDaemon,
     SaveTheme(ThemeKind),
     SaveOpacity(OpacityConfig),
+    SaveSortMode(SessionSortMode),
     AttachTerm {
         host_id: Option<String>,
         session_id: String,
@@ -563,6 +566,7 @@ pub struct AppState {
 
     pub focus: FocusMode,
     pub show_rail: bool,
+    pub sort_mode: SessionSortMode,
     pub rail_width_logical: f32,
     pub rail_scroll: f32,
     pub rail_content_h: f32,
@@ -715,6 +719,7 @@ impl AppState {
             auto_detached_at: None,
             focus: FocusMode::Nav,
             show_rail: true,
+            sort_mode: SessionSortMode::Recency,
             rail_width_logical: DEFAULT_RAIL_W,
             rail_scroll: 0.0,
             rail_content_h: 0.0,
@@ -762,6 +767,10 @@ impl AppState {
             let rgb = to_rgb3(self.theme.palette().bg);
             [rgb[0], rgb[1], rgb[2], 1.0]
         }
+    }
+
+    pub fn needs_transparency(&self) -> bool {
+        !self.opacity.is_opaque(self.window_focused)
     }
 
     pub fn set_window_focused(&mut self, focused: bool) {
@@ -878,6 +887,7 @@ impl AppState {
                 | HitTarget::RailNewGroupBtn
                 | HitTarget::WelcomeNewGroupBtn
                 | HitTarget::RailImportBtn
+                | HitTarget::RailSortBtn
                 | HitTarget::WelcomeImportBtn
                 | HitTarget::ThemeBtn
                 | HitTarget::HelpBtn
@@ -1440,6 +1450,36 @@ impl AppState {
             Response::PeerPaired { peer, sas } => {
                 self.notify("Mesh", format!("paired {} (SAS {sas})", peer.name));
             }
+            Response::AiRenamed {
+                renamed,
+                skipped,
+                tool_used,
+                ..
+            } => {
+                if renamed.is_empty() {
+                    self.notify("AI RENAME", format!("no changes ({skipped} skipped)"));
+                } else if renamed.len() == 1 {
+                    let entry = &renamed[0];
+                    self.notify(
+                        "AI RENAME",
+                        format!("{} → {} ({tool_used})", entry.old_name, entry.new_name),
+                    );
+                } else {
+                    let skip_note = if skipped > 0 {
+                        format!(" · {skipped} skipped")
+                    } else {
+                        String::new()
+                    };
+                    self.notify(
+                        "AI RENAME",
+                        format!(
+                            "renamed {} via {tool_used}{skip_note}",
+                            plural(renamed.len(), "session", "sessions")
+                        ),
+                    );
+                }
+                self.dirty = true;
+            }
             Response::Pane { .. }
             | Response::WaitResult { .. }
             | Response::MediaData { .. }
@@ -1479,13 +1519,26 @@ impl AppState {
         self.merged_groups.clear();
 
         // 1. Ungrouped root sessions from visible hosts.
-        for (sess_idx, s) in self.status.sessions.iter().enumerate() {
-            if !s.archived && s.group_id.is_empty() && self.is_host_visible(s.effective_host()) {
-                self.rail_items.push(RailItem::SessionRow {
-                    sess_idx,
-                    indented: false,
-                });
-            }
+        let mut ungrouped: Vec<usize> = self
+            .status
+            .sessions
+            .iter()
+            .enumerate()
+            .filter_map(|(sess_idx, s)| {
+                (!s.archived && s.group_id.is_empty() && self.is_host_visible(s.effective_host()))
+                    .then_some(sess_idx)
+            })
+            .collect();
+        if self.sort_mode == SessionSortMode::Recency {
+            ungrouped.sort_by(|&a, &b| {
+                compare_sessions_by_recency(&self.status.sessions[a], &self.status.sessions[b])
+            });
+        }
+        for sess_idx in ungrouped {
+            self.rail_items.push(RailItem::SessionRow {
+                sess_idx,
+                indented: false,
+            });
         }
 
         // 2. Merge visible hosts' groups by case-insensitive group name (shared workspace!).
@@ -1513,23 +1566,38 @@ impl AppState {
         for merged_idx in 0..self.merged_groups.len() {
             self.rail_items.push(RailItem::GroupHeader { merged_idx });
             if !self.merged_groups[merged_idx].collapsed {
-                for (sess_idx, s) in self.status.sessions.iter().enumerate() {
-                    if s.archived || s.group_id.is_empty() {
-                        continue;
-                    }
-                    let shost = s.effective_host();
-                    if !self.is_host_visible(shost) {
-                        continue;
-                    }
-                    let belongs = self.merged_groups[merged_idx].backing.iter().any(|(h, gid)| {
-                        gid == &s.group_id && h.eq_ignore_ascii_case(shost)
-                    });
-                    if belongs {
-                        self.rail_items.push(RailItem::SessionRow {
-                            sess_idx,
-                            indented: true,
+                let mut members: Vec<usize> = self
+                    .status
+                    .sessions
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(sess_idx, s)| {
+                        if s.archived || s.group_id.is_empty() {
+                            return None;
+                        }
+                        let shost = s.effective_host();
+                        if !self.is_host_visible(shost) {
+                            return None;
+                        }
+                        let belongs = self.merged_groups[merged_idx].backing.iter().any(|(h, gid)| {
+                            gid == &s.group_id && h.eq_ignore_ascii_case(shost)
                         });
-                    }
+                        belongs.then_some(sess_idx)
+                    })
+                    .collect();
+                if self.sort_mode == SessionSortMode::Recency {
+                    members.sort_by(|&a, &b| {
+                        compare_sessions_by_recency(
+                            &self.status.sessions[a],
+                            &self.status.sessions[b],
+                        )
+                    });
+                }
+                for sess_idx in members {
+                    self.rail_items.push(RailItem::SessionRow {
+                        sess_idx,
+                        indented: true,
+                    });
                 }
             }
         }
@@ -1588,10 +1656,18 @@ impl AppState {
         let active_exists = self.active_session().is_some_and(|s| !s.archived);
         if !active_exists {
             let next_active = self
-                .status
-                .sessions
+                .rail_items
                 .iter()
-                .find(|s| !s.archived && self.is_host_visible(s.effective_host()))
+                .find_map(|it| match *it {
+                    RailItem::SessionRow { sess_idx, .. } => self.status.sessions.get(sess_idx),
+                    RailItem::GroupHeader { .. } => None,
+                })
+                .or_else(|| {
+                    self.status
+                        .sessions
+                        .iter()
+                        .find(|s| !s.archived && self.is_host_visible(s.effective_host()))
+                })
                 .or_else(|| self.status.sessions.iter().find(|s| !s.archived))
                 .map(|s| (s.effective_host().to_owned(), s.id.clone()));
             if let Some((h, sid)) = next_active {
@@ -2318,6 +2394,22 @@ impl AppState {
                 }
             };
 
+        // If dragging to manually reorder within the same group while sorted by recency,
+        // switch to Manual sort so the user's explicit drag order is immediately visible.
+        if self.sort_mode == SessionSortMode::Recency
+            && target_group_name.is_none()
+            && self.status.sessions.iter().any(|s| {
+                s.id == drag.sess_id
+                    && s.effective_host().eq_ignore_ascii_case(&drag.sess_host)
+                    && s.group_id == target_group_id
+            })
+        {
+            self.sort_mode = SessionSortMode::Manual;
+            self.actions.push(UiAction::SaveSortMode(SessionSortMode::Manual));
+            self.rebuild_rail();
+            self.notify("SORT", "switched to manual order (o to toggle)");
+        }
+
         self.actions.push(UiAction::Rpc(Request::ReorderSession {
             host_id: host_opt,
             session_id: drag.sess_id.clone(),
@@ -2383,6 +2475,7 @@ impl AppState {
                 self.open_new_group_modal();
             }
             HitTarget::RailImportBtn | HitTarget::WelcomeImportBtn => self.open_import_modal(),
+            HitTarget::RailSortBtn => self.toggle_sort_mode(),
             HitTarget::ThemeBtn => self.cycle_theme(),
             HitTarget::HelpBtn => {
                 self.overlay = if matches!(self.overlay, Overlay::Help { .. }) {
@@ -3015,6 +3108,8 @@ impl AppState {
             KEY_SPACE => self.toggle_mark_selected_and_step(),
             KEY_N => self.open_new_session_modal(None),
             KEY_G => self.open_new_group_modal(),
+            KEY_O if !mods.shift && !mods.alt => self.toggle_sort_mode(),
+            KEY_A if mods.shift => self.request_ai_rename(None, false, false, true),
             KEY_T if mods.shift => self.spawn_quick_shell(),
             KEY_T => self.cycle_theme(),
             KEY_SLASH if mods.shift => {
@@ -4481,6 +4576,20 @@ impl AppState {
                         }
                     }
                 },
+                ExAction::AiRename {
+                    target,
+                    all,
+                    only_default_names,
+                    force,
+                } => {
+                    self.request_ai_rename(target, all, only_default_names, force);
+                }
+                ExAction::SetSortMode(mode) => {
+                    match mode {
+                        Some(m) => self.set_sort_mode(m),
+                        None => self.toggle_sort_mode(),
+                    }
+                }
                 ExAction::ToggleRail => {
                     self.show_rail = !self.show_rail;
                     self.recompute_layout_metrics();
@@ -4499,6 +4608,102 @@ impl AppState {
             }
             }
         }
+    }
+
+    pub fn set_sort_mode(&mut self, mode: SessionSortMode) {
+        if self.sort_mode == mode {
+            self.notify("SORT", format!("already {}", mode.as_str()));
+            return;
+        }
+        self.sort_mode = mode;
+        self.rebuild_rail();
+        self.actions.push(UiAction::SaveSortMode(mode));
+        self.notify("SORT", format!("sessions sorted by {}", mode.as_str()));
+        self.dirty = true;
+    }
+
+    pub fn toggle_sort_mode(&mut self) {
+        self.set_sort_mode(self.sort_mode.toggle());
+    }
+
+    fn request_ai_rename(
+        &mut self,
+        target: Option<String>,
+        all: bool,
+        only_default_names: bool,
+        force: bool,
+    ) {
+        let mut used_marks = false;
+        let targets: Vec<Session> = if let Some(t) = target.as_deref() {
+            if let Some((h, id)) = self.resolve_session_ref(t)
+                && let Some(s) = self
+                    .status
+                    .sessions
+                    .iter()
+                    .find(|s| s.id == id && s.effective_host().eq_ignore_ascii_case(&h))
+                    .cloned()
+            {
+                vec![s]
+            } else {
+                self.notify("AI RENAME", format!("session not found: {t}"));
+                return;
+            }
+        } else if all {
+            self.status
+                .sessions
+                .iter()
+                .filter(|s| {
+                    !s.archived
+                        && self.is_host_visible(s.effective_host())
+                        && (!only_default_names || s.has_default_name())
+                })
+                .cloned()
+                .collect()
+        } else {
+            let marked = self.visible_marked_sessions();
+            if !marked.is_empty() {
+                used_marks = true;
+                marked
+            } else if let Some(s) = self.active_session().cloned() {
+                vec![s]
+            } else {
+                self.notify("AI RENAME", "no session selected");
+                return;
+            }
+        };
+
+        if targets.is_empty() {
+            self.notify("AI RENAME", "no matching sessions to rename");
+            return;
+        }
+
+        // Batch per host so each Node runs a single throwaway CLI call for all its sessions.
+        let mut by_host: Vec<(String, Vec<String>)> = Vec::new();
+        for s in &targets {
+            let h = s.effective_host().to_owned();
+            if let Some((_, ids)) = by_host.iter_mut().find(|(eh, _)| eh.eq_ignore_ascii_case(&h)) {
+                ids.push(s.id.clone());
+            } else {
+                by_host.push((h, vec![s.id.clone()]));
+            }
+        }
+
+        let total = targets.len();
+        for (host, session_ids) in by_host {
+            self.actions.push(UiAction::Rpc(Request::AiRenameSessions {
+                host_id: Self::host_id_opt(&host),
+                session_ids,
+                only_default_names,
+                force,
+            }));
+        }
+        if used_marks {
+            self.clear_marks();
+        }
+        self.notify(
+            "AI RENAME",
+            format!("naming {}…", plural(total, "session", "sessions")),
+        );
     }
 
     fn resolve_session_ref(&self, key: &str) -> Option<(String, String)> {
@@ -6781,7 +6986,7 @@ impl AppState {
             brand_px,
             32.0 * s,
             baseline_center(0.0, header_h, brand_px),
-            (rail_w - 115.0 * s).max(20.0 * s),
+            (rail_w - 154.0 * s).max(20.0 * s),
             to_u32(pal.fg),
             "velterm",
         );
@@ -6822,6 +7027,51 @@ impl AppState {
             self.hits.push(rect, target);
             bx -= btn_sz + 2.0 * s;
         }
+
+        // Compact REC / MAN sort toggle pill in the rail header.
+        let sort_xs = TEXT_XS * s;
+        let sort_label = self.sort_mode.short_label();
+        let sort_w = (text.measure(FontFace::MonoBold, sort_xs, sort_label) + 10.0 * s).round();
+        let sort_h = (20.0 * s).round();
+        let sort_x = bx + btn_sz - sort_w - 2.0 * s;
+        let sort_y = ((header_h - sort_h) * 0.5).round();
+        let sort_rect = [sort_x, sort_y, sort_w, sort_h];
+        let sort_hov = matches!(self.hovered, Some(HitTarget::RailSortBtn));
+        let is_recency = self.sort_mode == SessionSortMode::Recency;
+        let sort_fill = zone_tint_u32(if sort_hov { pal.hov } else { pal.bg }, rail_a);
+        let sort_border = if is_recency {
+            to_u32(with_alpha(pal.acc, 0.55))
+        } else {
+            to_u32(pal.bdr)
+        };
+        let sort_fg = if sort_hov {
+            to_u32(pal.fg)
+        } else if is_recency {
+            to_u32(pal.acc)
+        } else {
+            to_u32(pal.mut_fg)
+        };
+        dl.rect_bordered(
+            sort_rect[0],
+            sort_rect[1],
+            sort_rect[2],
+            sort_rect[3],
+            R_CTRL * s,
+            sort_fill,
+            bdr,
+            sort_border,
+        );
+        text.draw_line(
+            dl,
+            FontFace::MonoBold,
+            sort_xs,
+            sort_x + 5.0 * s,
+            baseline_center(sort_y, sort_h, sort_xs),
+            sort_w - 8.0 * s,
+            sort_fg,
+            sort_label,
+        );
+        self.hits.push(sort_rect, HitTarget::RailSortBtn);
 
         // Machine Filter Bar at top of left rail (hidden / 0px when single-machine).
         let mut filter_h = 0.0f32;
@@ -8885,6 +9135,8 @@ impl AppState {
                     ("Ctrl+Click rail row", "Toggle mark on session or group"),
                     (">", "Send prompt to marked or active session"),
                     ("n / Shift+T / g / Shift+I", "New session / shell / group / import"),
+                    ("o / :sort", "Toggle recency / manual session sort"),
+                    ("Shift+A / :rename-ai", "AI-rename active, marked, or all sessions"),
                     ("Drag rail row", "Reorder sessions or move across groups"),
                     (":x / :v / :R / :rm / :mv / :rn", "Kill / revive / restart / delete / move / rename"),
                     ("Drag / Ctrl+Shift+C", "Select terminal text / copy selection"),
@@ -13319,5 +13571,84 @@ mod tests {
         );
         // 1600x900 keeps its aspect ratio in each pane.
         assert!((stages[0][2] / stages[0][3] - 16.0 / 9.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn rail_sorts_by_recency_within_root_and_groups_and_toggles_manual() {
+        let mut app = AppState::new(ThemeKind::Monolith, 1200, 800, 1.0, None);
+        let mk = |id: &str, name: &str, gid: &str, updated_at: u64| Session {
+            id: id.into(),
+            name: name.into(),
+            tool: "claude".into(),
+            group_id: gid.into(),
+            directory: "/tmp/repo".into(),
+            agent_session_id: None,
+            worktree_branch: None,
+            worktree_repo: None,
+            status: SessionStatus::Idle,
+            summary: String::new(),
+            archived: false,
+            created_at: updated_at,
+            updated_at,
+            host_id: String::new(),
+            media_count: 0,
+            media_revision: 0,
+        };
+        app.status.groups = vec![Group {
+            id: "g1".into(),
+            name: "work".into(),
+            directory: "/tmp/repo".into(),
+            collapsed: false,
+            host_id: String::new(),
+        }];
+        app.status.sessions = vec![
+            mk("r1", "root-old", "", 10),
+            mk("r2", "root-new", "", 50),
+            mk("g_old", "grp-old", "g1", 20),
+            mk("g_new", "grp-new", "g1", 90),
+        ];
+        app.rebuild_rail();
+
+        let ids_in_rail = |app: &AppState| -> Vec<String> {
+            app.rail_items
+                .iter()
+                .filter_map(|it| match *it {
+                    RailItem::SessionRow { sess_idx, .. } => {
+                        Some(app.status.sessions[sess_idx].id.clone())
+                    }
+                    RailItem::GroupHeader { .. } => None,
+                })
+                .collect()
+        };
+
+        // Default is Recency: newest first within root and within g1.
+        assert_eq!(app.sort_mode, SessionSortMode::Recency);
+        assert_eq!(ids_in_rail(&app), vec!["r2", "r1", "g_new", "g_old"]);
+
+        // Pressing `o` toggles to Manual: insertion order restored.
+        app.handle_key(KEY_O, Modifiers::default(), Some('o'));
+        assert_eq!(app.sort_mode, SessionSortMode::Manual);
+        assert_eq!(ids_in_rail(&app), vec!["r1", "r2", "g_old", "g_new"]);
+
+        // Marking two sessions and pressing Shift+A emits a single batched AiRenameSessions RPC.
+        app.take_actions();
+        app.toggle_mark_session(LOCAL_HOST_ID, "r1");
+        app.toggle_mark_session(LOCAL_HOST_ID, "g_new");
+        app.handle_key(
+            KEY_A,
+            Modifiers {
+                shift: true,
+                ..Modifiers::default()
+            },
+            Some('A'),
+        );
+        let actions = app.take_actions();
+        let req = actions.iter().find_map(|a| match a {
+            UiAction::Rpc(Request::AiRenameSessions { session_ids, force, .. }) => {
+                Some((session_ids.clone(), *force))
+            }
+            _ => None,
+        });
+        assert_eq!(req, Some((vec!["r1".into(), "g_new".into()], true)));
     }
 }

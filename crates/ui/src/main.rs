@@ -28,6 +28,7 @@ use vellum::event::{
 };
 use vellum::gpu::{GLYPH_STAGING_ROWS, MAX_PRIMS, Renderer};
 use vellum::opacity::save_opacity;
+use velterm_core::config::{load_config, save_sort_mode};
 use vellum::prim::DrawList;
 use vellum::reactor::{INTEREST_READ, INTEREST_WRITE, Reactor, ReactorEvent};
 use vellum::stage::{StageEvent, StageLoader};
@@ -391,6 +392,11 @@ fn dispatch_actions(
                     app.notify_error("OPACITY", format!("save failed: {e}"));
                 }
             }
+            UiAction::SaveSortMode(mode) => {
+                if let Err(e) = save_sort_mode(mode) {
+                    eprintln!("velterm: failed to save sort_mode config: {e}");
+                }
+            }
             UiAction::AttachTerm {
                 host_id,
                 session_id,
@@ -627,12 +633,22 @@ fn main() -> Result<(), String> {
     let mut window = Window::connect("velterm", "velterm")?;
     let (pw, ph) = window.phys_size();
     let bench_mode = cli.bench_frames.is_some();
-    let mut vk = Renderer::new(c"veltermui", &window, bench_mode, true)?;
-    let gpu_name = vk.gpu_name().to_owned();
 
     let mut text = TextEngine::new();
     let mut dl = DrawList::new(MAX_PRIMS);
     let mut app = AppState::new(theme, pw, ph, window.scale(), cli.initial_session);
+    app.sort_mode = load_config().sort_mode;
+
+    // On macOS, keep NSWindow + CAMetalLayer opaque when solid so WindowServer uses its
+    // fast-path compositor & static shadow, and toggle transparency dynamically on demand.
+    // On Linux/Wayland, keep a PRE_MULTIPLIED swapchain so live `:opacity` works without recreation.
+    let initial_transparent = if cfg!(target_os = "macos") {
+        app.needs_transparency()
+    } else {
+        true
+    };
+    let mut vk = Renderer::new(c"veltermui", &window, bench_mode, initial_transparent)?;
+    let gpu_name = vk.gpu_name().to_owned();
 
     if let Some(n) = cli.bench_frames {
         app.populate_bench_data();
@@ -872,6 +888,7 @@ fn main() -> Result<(), String> {
             }
 
             let tf = Instant::now();
+            vk.set_transparent(&window, app.needs_transparency());
             pty_coalesce.clear();
             text.maybe_reset_atlas();
             app.prepare_media_tiles(&mut rig.thumbs);

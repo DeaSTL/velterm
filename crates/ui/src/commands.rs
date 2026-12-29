@@ -8,7 +8,7 @@ use vellum::prim::rgba;
 use vellum::theme::{Palette, ThemeKind, complete_theme_args, is_monochrome_palette, to_u32};
 use velterm_core::config::discover_ssh_config_hosts;
 use velterm_core::model::{
-    DaemonStatus, SessionStatus, expand_path, format_age, home_dir, is_local_host,
+    DaemonStatus, SessionSortMode, SessionStatus, expand_path, format_age, home_dir, is_local_host,
     normalize_host_id, now_secs, shorten_home,
 };
 use velterm_core::tools::find_tool;
@@ -149,8 +149,22 @@ const EX_COMMANDS: &[ExSpec] = &[
     ExSpec {
         name: "rename",
         aliases: &["rn"],
-        arg_hint: "[new-name]",
+        arg_hint: "[new-name|--ai]",
         desc: "Rename session or group",
+        takes_args: false,
+    },
+    ExSpec {
+        name: "rename-ai",
+        aliases: &["airename", "rn-ai", "ai-rename"],
+        arg_hint: "[all|default|<session>]",
+        desc: "AI-rename session(s) with throwaway call",
+        takes_args: false,
+    },
+    ExSpec {
+        name: "sort",
+        aliases: &["order"],
+        arg_hint: "[recency|manual|toggle]",
+        desc: "Toggle or set session sort order",
         takes_args: false,
     },
     ExSpec {
@@ -384,7 +398,7 @@ fn build_jump_suggestions(input: &str, status: &DaemonStatus, pal: &Palette) -> 
     };
     let multi = status.is_multi_host();
     let now = now_secs();
-    let mut out = Vec::new();
+    let mut ranked: Vec<(Suggestion, u64)> = Vec::new();
 
     for s in &status.sessions {
         if s.archived {
@@ -440,7 +454,7 @@ fn build_jump_suggestions(input: &str, status: &DaemonStatus, pal: &Palette) -> 
         sug.badge_color = Some(status_color(s.status, pal));
         sug.match_indices = indices;
         sug.score = score;
-        out.push(sug);
+        ranked.push((sug, s.updated_at));
     }
 
     let mut seen_groups = std::collections::HashSet::new();
@@ -475,11 +489,16 @@ fn build_jump_suggestions(input: &str, status: &DaemonStatus, pal: &Palette) -> 
         sug.badge_color = Some(to_u32(pal.mut_fg));
         sug.match_indices = indices;
         sug.score = score - 5;
-        out.push(sug);
+        ranked.push((sug, 0));
     }
 
-    out.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.label.cmp(&b.label)));
-    out
+    ranked.sort_by(|(a, a_ts), (b, b_ts)| {
+        b.score
+            .cmp(&a.score)
+            .then_with(|| b_ts.cmp(a_ts))
+            .then_with(|| a.label.cmp(&b.label))
+    });
+    ranked.into_iter().map(|(s, _)| s).collect()
 }
 
 fn build_prompt_suggestions(input: &str, status: &DaemonStatus) -> Vec<Suggestion> {
@@ -1012,6 +1031,64 @@ fn build_arg_suggestions(
                 }
             }
         }
+        "sort" => {
+            let q = rest.trim();
+            for (name, desc) in [
+                ("recency", "Most recently active sessions first"),
+                ("manual", "Custom drag-and-drop order"),
+                ("toggle", "Switch between recency and manual"),
+            ] {
+                let Some((score, indices)) = fuzzy_match(q, name) else {
+                    continue;
+                };
+                let cmd = format!("{typed_verb} {name}");
+                let mut sug = Suggestion::new(name, cmd.clone(), desc);
+                sug.submit_text = Some(cmd);
+                sug.match_indices = indices;
+                sug.score = score;
+                out.push(sug);
+            }
+        }
+        "rename-ai" => {
+            let q = rest.trim();
+            for (name, desc, bonus) in [
+                ("default", "Rename all default-named sessions in one batch", 12),
+                ("all", "Rename all active sessions in one batch", 10),
+            ] {
+                if let Some((score, indices)) = fuzzy_match(q, name) {
+                    let cmd = format!("{typed_verb} {name}");
+                    let mut sug = Suggestion::new(name, cmd.clone(), desc);
+                    sug.submit_text = Some(cmd);
+                    sug.match_indices = indices;
+                    sug.score = score + bonus;
+                    out.push(sug);
+                }
+            }
+            for s in &status.sessions {
+                if s.archived {
+                    continue;
+                }
+                let Some((score, indices)) = fuzzy_match(q, &s.name)
+                    .or_else(|| fuzzy_match(q, &s.id).map(|(sc, _)| (sc, Vec::new())))
+                else {
+                    continue;
+                };
+                let shost = s.effective_host();
+                let target = if s.is_local() {
+                    s.id.clone()
+                } else {
+                    format!("{shost}/{}", s.id)
+                };
+                let cmd = format!("{typed_verb} {target}");
+                let mut sug = Suggestion::new(&s.name, cmd.clone(), format!("{} · {}", s.id, s.status.short_label()));
+                sug.submit_text = Some(cmd);
+                sug.badge = Some(tool_badge(&s.tool).to_owned());
+                sug.badge_color = Some(status_color(s.status, pal));
+                sug.match_indices = indices;
+                sug.score = score;
+                out.push(sug);
+            }
+        }
         "import" => {
             let q = rest.trim();
             for (name, desc) in [
@@ -1125,6 +1202,13 @@ pub enum ExAction {
     Revive(Option<String>),
     Restart(Option<String>),
     Rename(Option<String>),
+    AiRename {
+        target: Option<String>,
+        all: bool,
+        only_default_names: bool,
+        force: bool,
+    },
+    SetSortMode(Option<SessionSortMode>),
     MoveToGroup(String),
     CreateGroup {
         host_id: Option<String>,
@@ -1336,7 +1420,28 @@ pub fn parse_ex_command(raw: &str, base_dir: &Path) -> ExAction {
         "kill" => ExAction::Kill((!rest.is_empty()).then(|| rest.to_owned())),
         "revive" => ExAction::Revive((!rest.is_empty()).then(|| rest.to_owned())),
         "restart" => ExAction::Restart((!rest.is_empty()).then(|| rest.to_owned())),
-        "rename" => ExAction::Rename((!rest.is_empty()).then(|| rest.to_owned())),
+        "rename" => {
+            let parts = split_shell_tokens(rest);
+            if parts.first().is_some_and(|p| p == "--ai") {
+                parse_ai_rename_args(&parts[1..])
+            } else {
+                ExAction::Rename((!rest.is_empty()).then(|| rest.to_owned()))
+            }
+        }
+        "rename-ai" => {
+            let parts = split_shell_tokens(rest);
+            parse_ai_rename_args(&parts)
+        }
+        "sort" => {
+            let arg = rest.trim().to_ascii_lowercase();
+            if arg.is_empty() || arg == "toggle" {
+                ExAction::SetSortMode(None)
+            } else if let Some(mode) = SessionSortMode::from_name(&arg) {
+                ExAction::SetSortMode(Some(mode))
+            } else {
+                ExAction::Error("usage: :sort [recency|manual|toggle]".into())
+            }
+        }
         "move" => {
             if rest.is_empty() {
                 ExAction::Error("usage: :move <group|root>".into())
@@ -1412,6 +1517,36 @@ pub fn parse_ex_command(raw: &str, base_dir: &Path) -> ExAction {
         "qa" => ExAction::QuitDaemon,
         "reconnect" => ExAction::Reconnect,
         _ => ExAction::Error(format!("unhandled command :{verb_raw}")),
+    }
+}
+
+fn parse_ai_rename_args(parts: &[String]) -> ExAction {
+    let mut all = false;
+    let mut only_default_names = false;
+    let mut force = false;
+    let mut target: Option<String> = None;
+
+    for tok in parts {
+        match tok.to_ascii_lowercase().as_str() {
+            "all" | "--all" | "-a" => all = true,
+            "default" | "defaults" | "untitled" | "--default" | "--default-only" => {
+                all = true;
+                only_default_names = true;
+            }
+            "--force" | "-f" => force = true,
+            _ if target.is_none() => target = Some(tok.clone()),
+            _ => {}
+        }
+    }
+    // Single-target / marked manual invocation always forces a fresh title unless bulk `all` was requested without `--force`.
+    if !all {
+        force = true;
+    }
+    ExAction::AiRename {
+        target,
+        all,
+        only_default_names,
+        force,
     }
 }
 
@@ -1960,5 +2095,51 @@ mod tests {
         // Presets don't offer arg 2 value stops.
         let no_stops = build_suggestions(CmdMode::Ex, "op frosted ", &status, &base, &pal);
         assert!(no_stops.is_empty());
+    }
+
+    #[test]
+    fn parses_sort_and_ai_rename_commands() {
+        let base = std::env::temp_dir();
+        assert_eq!(parse_ex_command(":sort", &base), ExAction::SetSortMode(None));
+        assert_eq!(
+            parse_ex_command(":sort recency", &base),
+            ExAction::SetSortMode(Some(SessionSortMode::Recency))
+        );
+        assert_eq!(
+            parse_ex_command(":order manual", &base),
+            ExAction::SetSortMode(Some(SessionSortMode::Manual))
+        );
+        assert!(matches!(
+            parse_ex_command(":sort bogus", &base),
+            ExAction::Error(_)
+        ));
+
+        assert_eq!(
+            parse_ex_command(":rename-ai", &base),
+            ExAction::AiRename {
+                target: None,
+                all: false,
+                only_default_names: false,
+                force: true,
+            }
+        );
+        assert_eq!(
+            parse_ex_command(":rename --ai default", &base),
+            ExAction::AiRename {
+                target: None,
+                all: true,
+                only_default_names: true,
+                force: false,
+            }
+        );
+        assert_eq!(
+            parse_ex_command(":rn-ai all --force", &base),
+            ExAction::AiRename {
+                target: None,
+                all: true,
+                only_default_names: false,
+                force: true,
+            }
+        );
     }
 }

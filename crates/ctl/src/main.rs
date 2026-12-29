@@ -6,9 +6,9 @@
 mod mcp;
 
 use velterm_core::model::{
-    DaemonStatus, ExternalSession, ImportSessionItem, Session, SessionStatus, expand_path,
-    format_age, is_local_host, normalize_host_id, now_secs, short_id_prefix, shorten_home,
-    sibling_binary,
+    DaemonStatus, ExternalSession, ImportSessionItem, Session, SessionStatus,
+    compare_sessions_by_recency, expand_path, format_age, is_local_host, normalize_host_id,
+    now_secs, short_id_prefix, shorten_home, sibling_binary,
 };
 use velterm_core::protocol::{
     BoundedLine, IPC_MAX_LINE_BYTES, PTY_FRAME_DATA, PTY_FRAME_ERROR, PTY_FRAME_EXITED, Request,
@@ -84,7 +84,7 @@ enum Command {
     Status,
     /// Stream live daemon status events until interrupted.
     Watch,
-    /// List sessions.
+    /// List sessions (sorted by recency by default).
     #[command(alias = "sessions")]
     Ls {
         #[arg(short = 'a', long)]
@@ -92,6 +92,9 @@ enum Command {
         /// Filter sessions to a project group ID, group name, or `root` for ungrouped.
         #[arg(short = 'g', long)]
         group: Option<String>,
+        /// Preserve manual/insertion order instead of sorting by recency.
+        #[arg(long)]
+        manual: bool,
     },
     /// Spawn a new agent or shell session.
     Spawn {
@@ -171,12 +174,36 @@ enum Command {
     Revive { session: String },
     /// Restart a session on a fresh conversation.
     Restart { session: String },
-    /// Rename a session (defaults to $VELTERM_SESSION_ID if only NEW_NAME is given).
+    /// Rename a session (defaults to $VELTERM_SESSION_ID if only NEW_NAME is given, or use `--ai`).
     Rename {
         #[arg(value_name = "SESSION_OR_NAME")]
-        first: String,
+        first: Option<String>,
         #[arg(value_name = "NEW_NAME")]
         second: Option<String>,
+        /// Generate a concise title via a token-efficient throwaway AI CLI call.
+        #[arg(long)]
+        ai: bool,
+        /// With `--ai`, rename all active sessions in a single batch.
+        #[arg(long)]
+        all: bool,
+        /// With `--ai`, only rename sessions that still have an auto-generated default name.
+        #[arg(long)]
+        default_only: bool,
+        /// With `--ai`, regenerate even if the session digest has not changed.
+        #[arg(short = 'f', long)]
+        force: bool,
+    },
+    /// Generate short human titles for one or more sessions via a token-efficient throwaway AI call.
+    #[command(name = "ai-rename")]
+    AiRename {
+        /// Session IDs or names to rename (omit to rename all active sessions on the target host).
+        sessions: Vec<String>,
+        /// Only rename sessions that still have an auto-generated default name.
+        #[arg(long)]
+        default_only: bool,
+        /// Regenerate even if the session digest has not changed.
+        #[arg(short = 'f', long)]
+        force: bool,
     },
     /// Move a session into another group (`root` or empty string = ungrouped root).
     Move { session: String, group: String },
@@ -499,12 +526,19 @@ fn run(cli: Cli) -> Result<ExitCode> {
             attach_native_pty(target_host, &sid)?;
             Ok(ExitCode::SUCCESS)
         }
-        Command::Ls { archived, group } => {
+        Command::Ls {
+            archived,
+            group,
+            manual,
+        } => {
             let mut conn = connect_or_spawn()?;
             let resp = send_request(&mut conn, &Request::Status)?;
             if let Response::Status(st) = resp {
-                let visible =
+                let mut visible =
                     filter_sessions(&st, archived, group.as_deref(), host_opt.as_deref());
+                if !manual {
+                    visible.sort_by(|a, b| compare_sessions_by_recency(a, b));
+                }
                 if json_mode {
                     println!("{}", serde_json::to_string(&visible)?);
                 } else if quiet {
@@ -906,30 +940,86 @@ fn build_rpc_request(
             },
             None,
         ),
-        Command::Rename { first, second } => match second {
-            Some(new_name) => (
-                Request::RenameSession {
-                    host_id,
-                    session_id: first,
-                    name: new_name,
-                },
-                None,
-            ),
-            None => {
-                let sid = std::env::var("VELTERM_SESSION_ID")
-                    .ok()
-                    .filter(|s| !s.trim().is_empty())
-                    .context("provide <SESSION_OR_NAME> <NEW_NAME> or run inside a velterm session")?;
+        Command::Rename {
+            first,
+            second,
+            ai,
+            all,
+            default_only,
+            force,
+        } => {
+            if ai || all || default_only {
+                let session_ids = if all || (default_only && first.is_none()) {
+                    Vec::new()
+                } else if let Some(target) = first {
+                    let mut ids = vec![target];
+                    if let Some(extra) = second {
+                        ids.push(extra);
+                    }
+                    ids
+                } else if let Ok(sid) = std::env::var("VELTERM_SESSION_ID")
+                    && !sid.trim().is_empty()
+                {
+                    vec![sid]
+                } else {
+                    Vec::new()
+                };
+                let effective_force = force || (!all && !default_only && !session_ids.is_empty());
                 (
-                    Request::RenameSession {
+                    Request::AiRenameSessions {
                         host_id,
-                        session_id: sid,
-                        name: first,
+                        session_ids,
+                        only_default_names: default_only,
+                        force: effective_force,
                     },
-                    None,
+                    Some(Duration::from_secs(90)),
                 )
+            } else {
+                let Some(first) = first else {
+                    bail!("usage: velterm rename <SESSION> <NEW_NAME> (or `velterm rename --ai`)");
+                };
+                match second {
+                    Some(new_name) => (
+                        Request::RenameSession {
+                            host_id,
+                            session_id: first,
+                            name: new_name,
+                        },
+                        None,
+                    ),
+                    None => {
+                        let sid = std::env::var("VELTERM_SESSION_ID")
+                            .ok()
+                            .filter(|s| !s.trim().is_empty())
+                            .context("provide <SESSION_OR_NAME> <NEW_NAME> or run inside a velterm session")?;
+                        (
+                            Request::RenameSession {
+                                host_id,
+                                session_id: sid,
+                                name: first,
+                            },
+                            None,
+                        )
+                    }
+                }
             }
-        },
+        }
+        Command::AiRename {
+            sessions,
+            default_only,
+            force,
+        } => {
+            let effective_force = force || (!default_only && !sessions.is_empty());
+            (
+                Request::AiRenameSessions {
+                    host_id,
+                    session_ids: sessions,
+                    only_default_names: default_only,
+                    force: effective_force,
+                },
+                Some(Duration::from_secs(90)),
+            )
+        }
         Command::Move { session, group } => (
             Request::MoveSession {
                 host_id,
@@ -1492,6 +1582,37 @@ fn print_response(resp: &Response, as_json: bool, quiet: bool) {
                 peer.role.as_str(),
                 sas
             );
+        }
+        Response::AiRenamed {
+            renamed,
+            skipped,
+            tool_used,
+            ..
+        } => {
+            if quiet {
+                for r in renamed {
+                    println!("{}\t{}", r.session_id, r.new_name);
+                }
+                return;
+            }
+            if renamed.is_empty() {
+                println!("no sessions renamed ({skipped} skipped)");
+                return;
+            }
+            let via = if tool_used.is_empty() {
+                String::new()
+            } else {
+                format!(" via {tool_used}")
+            };
+            let skip_str = if *skipped > 0 {
+                format!(" ({skipped} skipped)")
+            } else {
+                String::new()
+            };
+            println!("renamed {} session(s){via}{skip_str}:", renamed.len());
+            for r in renamed {
+                println!("  [{}] {} -> {}", r.session_id, r.old_name, r.new_name);
+            }
         }
         Response::MediaInline {
             id,

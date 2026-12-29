@@ -14,7 +14,8 @@
 //! port = 7681
 //! ```
 
-use crate::store::uid_tmp_dir;
+use crate::model::SessionSortMode;
+use crate::store::{atomic_write_private, uid_tmp_dir};
 use crate::tools::normalize_tool_id;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -93,11 +94,27 @@ impl Default for MeshConfig {
     }
 }
 
+/// `[ai_rename]`: token-efficient throwaway AI session naming settings.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AiRenameConfig {
+    /// Automatically name default-named sessions once after their first completed turn.
+    pub auto: bool,
+    /// Override which CLI runs the throwaway naming call (`claude`, `agy`, `gemini`).
+    /// When `None`, auto-selects the fastest installed CLI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool: Option<String>,
+    /// Optional model override passed to the throwaway CLI (e.g. `haiku`, `gemini-2.5-flash`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserConfig {
     pub notifications: bool,
     pub auto_mcp: bool,
     pub default_tool: Option<String>,
+    #[serde(default)]
+    pub sort_mode: SessionSortMode,
     pub prompts: Vec<SavedPrompt>,
     #[serde(default)]
     pub hosts: Vec<HostConfig>,
@@ -105,6 +122,8 @@ pub struct UserConfig {
     pub gateway: GatewayConfig,
     #[serde(default)]
     pub mesh: MeshConfig,
+    #[serde(default)]
+    pub ai_rename: AiRenameConfig,
 }
 
 impl Default for UserConfig {
@@ -113,12 +132,49 @@ impl Default for UserConfig {
             notifications: true,
             auto_mcp: true,
             default_tool: None,
+            sort_mode: SessionSortMode::Recency,
             prompts: Vec::new(),
             hosts: Vec::new(),
             gateway: GatewayConfig::default(),
             mesh: MeshConfig::default(),
+            ai_rename: AiRenameConfig::default(),
         }
     }
+}
+
+pub fn save_sort_mode(mode: SessionSortMode) -> std::io::Result<()> {
+    save_sort_mode_to(&config_path(), mode)
+}
+
+pub fn save_sort_mode_to(path: &Path, mode: SessionSortMode) -> std::io::Result<()> {
+    let existing = std::fs::read_to_string(path).unwrap_or_default();
+    let line_val = format!("sort_mode = \"{}\"", mode.as_str());
+    let mut lines: Vec<String> = existing.lines().map(str::to_owned).collect();
+    let mut replaced = false;
+    let mut first_section_idx = lines.len();
+    for (idx, raw) in lines.iter_mut().enumerate() {
+        let trimmed = raw.trim();
+        let header = strip_inline_comment(trimmed).trim();
+        if header.starts_with('[') && header.ends_with(']') {
+            first_section_idx = idx;
+            break;
+        }
+        if let Some((k, _)) = trimmed.split_once('=')
+            && k.trim() == "sort_mode"
+        {
+            *raw = line_val.clone();
+            replaced = true;
+            break;
+        }
+    }
+    if !replaced {
+        lines.insert(first_section_idx, line_val);
+    }
+    let mut out = lines.join("\n");
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    atomic_write_private(path, out.as_bytes())
 }
 
 pub fn config_path() -> PathBuf {
@@ -150,6 +206,7 @@ pub fn parse_config(text: &str) -> UserConfig {
         Opacity,
         Gateway,
         Mesh,
+        AiRename,
         Other,
     }
     let mut sec = Section::Root;
@@ -233,6 +290,7 @@ pub fn parse_config(text: &str) -> UserConfig {
                 "[opacity]" => Section::Opacity,
                 "[gateway]" => Section::Gateway,
                 "[mesh]" => Section::Mesh,
+                "[ai_rename]" | "[ai-rename]" => Section::AiRename,
                 _ => Section::Other,
             };
             continue;
@@ -280,6 +338,13 @@ pub fn parse_config(text: &str) -> UserConfig {
                     let norm = normalize_tool_id(&value);
                     if !norm.is_empty() {
                         cfg.default_tool = Some(norm.to_owned());
+                    }
+                }
+                "sort_mode" => {
+                    if let Some(m) = SessionSortMode::from_name(&value) {
+                        cfg.sort_mode = m;
+                    } else {
+                        eprintln!("velterm: config.toml: invalid `sort_mode`: {value:?}");
                     }
                 }
                 "theme" => {
@@ -391,6 +456,28 @@ pub fn parse_config(text: &str) -> UserConfig {
                 }
                 _ => {
                     eprintln!("velterm: config.toml: unknown [mesh] key `{key}`");
+                }
+            },
+            Section::AiRename => match key {
+                "auto" | "enabled" => {
+                    if let Some(b) = parse_bool(&value) {
+                        cfg.ai_rename.auto = b;
+                    } else {
+                        eprintln!(
+                            "velterm: config.toml: invalid boolean for `ai_rename.auto`: {value:?}"
+                        );
+                    }
+                }
+                "tool" | "cli" => {
+                    let norm = normalize_tool_id(&value);
+                    cfg.ai_rename.tool = (!norm.is_empty()).then(|| norm.to_owned());
+                }
+                "model" => {
+                    let s = value.trim();
+                    cfg.ai_rename.model = (!s.is_empty()).then(|| s.to_owned());
+                }
+                _ => {
+                    eprintln!("velterm: config.toml: unknown [ai_rename] key `{key}`");
                 }
             },
             // `[opacity]` is managed directly by `vellum::opacity::load_opacity` / `save_opacity`.
@@ -940,5 +1027,34 @@ body = "still parsed"
         // A quoted port is accepted like other quoted scalars in this parser.
         let cfg = parse_config("[gateway]\nport = \"8123\"\n");
         assert_eq!(cfg.gateway.port, 8123);
+    }
+
+    #[test]
+    fn parses_sort_mode_and_ai_rename_section() {
+        let src = r#"
+sort_mode = "manual"
+
+[ai_rename]
+auto = true
+tool = "antigravity"
+model = "gemini-4-hydrogen-low"
+"#;
+        let cfg = parse_config(src);
+        assert_eq!(cfg.sort_mode, SessionSortMode::Manual);
+        assert!(cfg.ai_rename.auto);
+        assert_eq!(cfg.ai_rename.tool.as_deref(), Some("agy"));
+        assert_eq!(
+            cfg.ai_rename.model.as_deref(),
+            Some("gemini-4-hydrogen-low")
+        );
+
+        let dir = std::env::temp_dir().join(format!("velterm-cfg-sort-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("config.toml");
+        save_sort_mode_to(&path, SessionSortMode::Manual).unwrap();
+        assert_eq!(load_config_from(&path).sort_mode, SessionSortMode::Manual);
+        save_sort_mode_to(&path, SessionSortMode::Recency).unwrap();
+        assert_eq!(load_config_from(&path).sort_mode, SessionSortMode::Recency);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

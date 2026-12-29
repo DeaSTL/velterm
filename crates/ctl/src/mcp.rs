@@ -1276,7 +1276,7 @@ fn execute_tool_plan(plan: ToolPlan) -> std::result::Result<(String, bool), RpcE
                         ids
                     }
                 });
-                let filtered: Vec<_> = st
+                let mut filtered: Vec<_> = st
                     .sessions
                     .iter()
                     .filter(|s| include_archived || !s.archived)
@@ -1292,6 +1292,7 @@ fn execute_tool_plan(plan: ToolPlan) -> std::result::Result<(String, bool), RpcE
                             .is_none_or(|gids| gids.contains(&s.group_id))
                     })
                     .collect();
+                filtered.sort_by(|a, b| velterm_core::model::compare_sessions_by_recency(a, b));
                 let val = serde_json::to_string(&filtered).unwrap_or_else(|_| "[]".into());
                 Ok((val, false))
             }

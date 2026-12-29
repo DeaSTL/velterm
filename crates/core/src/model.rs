@@ -263,6 +263,64 @@ pub struct Session {
     pub media_revision: u64,
 }
 
+/// Ordering mode for sessions in the rail and CLI listings.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionSortMode {
+    /// Most recently active sessions first (within root and within each group).
+    #[default]
+    Recency,
+    /// User-defined drag-and-drop / creation order.
+    Manual,
+}
+
+impl SessionSortMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Recency => "recency",
+            Self::Manual => "manual",
+        }
+    }
+
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::Recency => "REC",
+            Self::Manual => "MAN",
+        }
+    }
+
+    pub const fn toggle(self) -> Self {
+        match self {
+            Self::Recency => Self::Manual,
+            Self::Manual => Self::Recency,
+        }
+    }
+
+    pub fn from_name(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "recency" | "recent" | "rec" | "activity" | "updated" => Some(Self::Recency),
+            "manual" | "man" | "custom" | "fixed" => Some(Self::Manual),
+            _ => None,
+        }
+    }
+}
+
+/// Orders sessions most-recent first (`updated_at DESC`, then `created_at DESC`).
+/// Pair with a stable sort so ties preserve existing relative order.
+pub fn compare_sessions_by_recency(a: &Session, b: &Session) -> std::cmp::Ordering {
+    b.updated_at
+        .cmp(&a.updated_at)
+        .then_with(|| b.created_at.cmp(&a.created_at))
+}
+
+/// One renamed session returned by `Request::AiRenameSessions`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AiRenameEntry {
+    pub session_id: String,
+    pub old_name: String,
+    pub new_name: String,
+}
+
 fn is_zero_u32(v: &u32) -> bool {
     *v == 0
 }
@@ -319,6 +377,25 @@ impl Session {
 
     pub fn is_local(&self) -> bool {
         is_local_host(&self.host_id)
+    }
+
+    /// Returns true if the session still has an auto-generated fallback name
+    /// (`<dir-basename>-<id4>` or `<tool>-<ext8>`).
+    pub fn has_default_name(&self) -> bool {
+        let short4: String = self.id.chars().take(4).collect();
+        if !short4.is_empty() {
+            let spawn_default = format!("{}-{short4}", basename(&self.directory));
+            if self.name == spawn_default {
+                return true;
+            }
+        }
+        if let Some(ext) = self.agent_session_id.as_deref() {
+            let ext8 = short_id_prefix(ext);
+            if !ext8.is_empty() && self.name == format!("{}-{ext8}", self.tool) {
+                return true;
+            }
+        }
+        false
     }
 }
 
@@ -809,6 +886,29 @@ mod tests {
         assert_eq!(
             st.shorten_path_for_host("linux-box", "/home/deastl/work"),
             "/home/deastl/work"
+        );
+    }
+
+    #[test]
+    fn default_name_detection_and_recency_sorting() {
+        let mut s_default = mk_session("abcd9999", "repo-abcd", "");
+        s_default.updated_at = 100;
+        assert!(s_default.has_default_name());
+
+        let mut s_custom = mk_session("ef019999", "Fix PTY scrollback", "");
+        s_custom.updated_at = 300;
+        assert!(!s_custom.has_default_name());
+
+        let mut s_imp = mk_session("12349999", "claude-deadbeef", "");
+        s_imp.agent_session_id = Some("deadbeef-1111-2222-3333-444455556666".into());
+        s_imp.updated_at = 200;
+        assert!(s_imp.has_default_name());
+
+        let mut list = [s_default, s_imp, s_custom];
+        list.sort_by(compare_sessions_by_recency);
+        assert_eq!(
+            list.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            vec!["ef019999", "12349999", "abcd9999"]
         );
     }
 }

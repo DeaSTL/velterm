@@ -2,8 +2,8 @@
 
 use crate::mesh::{NodeId, PeerEntry, PeerRole, PendingPeer};
 use crate::model::{
-    DaemonStatus, ExternalSession, Group, ImportSessionItem, MediaItem, Session, SessionDiff,
-    SessionStatus,
+    AiRenameEntry, DaemonStatus, ExternalSession, Group, ImportSessionItem, MediaItem, Session,
+    SessionDiff, SessionStatus,
 };
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -328,6 +328,18 @@ pub enum Request {
         session_id: String,
         name: String,
     },
+    /// Generate short human titles for one or more sessions via a token-efficient throwaway CLI call.
+    /// Empty `session_ids` targets all non-archived sessions on the host (filtered by `only_default_names`).
+    AiRenameSessions {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host_id: Option<String>,
+        #[serde(default)]
+        session_ids: Vec<String>,
+        #[serde(default)]
+        only_default_names: bool,
+        #[serde(default)]
+        force: bool,
+    },
     /// Move a session into another group (`""` = root).
     MoveSession {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -526,6 +538,7 @@ impl Request {
             | Self::ReviveSession { host_id, .. }
             | Self::RestartSession { host_id, .. }
             | Self::RenameSession { host_id, .. }
+            | Self::AiRenameSessions { host_id, .. }
             | Self::MoveSession { host_id, .. }
             | Self::ReorderSession { host_id, .. }
             | Self::GetDiff { host_id, .. }
@@ -572,6 +585,7 @@ impl Request {
             | Self::ReviveSession { host_id, .. }
             | Self::RestartSession { host_id, .. }
             | Self::RenameSession { host_id, .. }
+            | Self::AiRenameSessions { host_id, .. }
             | Self::MoveSession { host_id, .. }
             | Self::ReorderSession { host_id, .. }
             | Self::GetDiff { host_id, .. }
@@ -702,6 +716,14 @@ pub enum Response {
     PeerPaired {
         peer: PeerEntry,
         sas: String,
+    },
+    /// Result of `Request::AiRenameSessions`.
+    AiRenamed {
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        host_id: String,
+        renamed: Vec<AiRenameEntry>,
+        skipped: usize,
+        tool_used: String,
     },
 }
 

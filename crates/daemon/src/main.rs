@@ -2,6 +2,7 @@
 //! event-driven status classification, git worktrees, diff review, auto-MCP wiring,
 //! desktop notifications, saved prompts, atomic JSON persistence, and Unix IPC.
 
+mod ai_rename;
 mod gateway;
 mod git;
 mod import;
@@ -15,9 +16,9 @@ mod pty;
 use velterm_core::config::{HostConfig, UserConfig, config_path, load_config};
 use velterm_core::mesh::{NodeId, PeerEntry};
 use velterm_core::model::{
-    DaemonStatus, Group, HostConnectionState, HostInfo, LOCAL_HOST_ID, Session, SessionStatus,
-    ToolInfo, basename, expand_path, generate_id, home_dir, home_dir_str, is_local_host,
-    normalize_host_id, now_secs, short_id_prefix, shorten_home, sibling_binary,
+    AiRenameEntry, DaemonStatus, Group, HostConnectionState, HostInfo, LOCAL_HOST_ID, Session,
+    SessionStatus, ToolInfo, basename, expand_path, generate_id, home_dir, home_dir_str,
+    is_local_host, normalize_host_id, now_secs, short_id_prefix, shorten_home, sibling_binary,
 };
 use velterm_core::protocol::{PROTOCOL_VERSION, Request, Response, socket_path};
 use velterm_core::status::{classify_pane_detailed, extract_summary, strip_ansi};
@@ -79,6 +80,13 @@ fn run_daemon() -> Result<()> {
     let Claim::Ours(hub) = ipc::claim()? else {
         return Ok(());
     };
+    // GUI launchers hand us a bare system PATH; adopt the user's shell PATH so tool
+    // discovery and spawned agent PTYs find CLIs in ~/.local/bin etc.
+    let user_path = velterm_core::tools::resolve_user_path();
+    // SAFETY: still single-threaded here: no Tokio runtime, persister, or IPC threads yet.
+    unsafe {
+        std::env::set_var("PATH", &user_path);
+    }
     let state = DaemonState::load()?;
 
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -212,6 +220,9 @@ struct RuntimeMeta {
     stable_polls: u8,
     last_notified_at: Option<Instant>,
     last_conv_probe_at: Option<Instant>,
+    ever_worked: bool,
+    auto_rename_attempted: bool,
+    last_rename_digest_hash: Option<u64>,
 }
 
 impl RuntimeMeta {
@@ -222,6 +233,7 @@ impl RuntimeMeta {
         self.starting_since = None;
         self.stable_polls = 0;
         self.last_conv_probe_at = None;
+        self.ever_worked = false;
     }
 }
 
@@ -525,22 +537,24 @@ impl DaemonState {
     }
 
     /// Classifies dirty and active sessions in-memory straight from `PtyManager` (0 forks).
-    /// Returns `(changed_any, status_changed)`.
+    /// Returns `(changed_any, status_changed, auto_rename_session_ids)`.
     fn classify_sessions(
         &mut self,
         pty: &PtyManager,
         dirty: &mut HashSet<String>,
         remote: &Arc<MeshManager>,
         media: &MediaLibrary,
-    ) -> (bool, bool) {
+    ) -> (bool, bool, Vec<String>) {
         if self.refresh_config_if_modified() {
             remote.sync_peers();
         }
         let mut changed_any = false;
         let mut status_changed = false;
+        let mut auto_rename_ids: Vec<String> = Vec::new();
         let now_epoch = now_secs();
         let now_inst = Instant::now();
         let notify_enabled = self.config.notifications;
+        let auto_rename_enabled = self.config.ai_rename.auto;
 
         for sess in &mut self.sessions {
             if !sess.status.is_alive() {
@@ -637,11 +651,31 @@ impl DaemonState {
                 media.scan_transcript(&sess.id, agent_id, &sess.directory);
             }
 
+            if next_status == SessionStatus::Working || prev_status == SessionStatus::Working {
+                meta.ever_worked = true;
+            }
+
             if next_status != prev_status {
                 sess.status = next_status;
                 sess.updated_at = now_epoch;
                 changed_any = true;
                 status_changed = true;
+
+                if auto_rename_enabled
+                    && !sess.archived
+                    && sess.tool != "shell"
+                    && sess.has_default_name()
+                    && meta.ever_worked
+                    && !meta.auto_rename_attempted
+                    && prev_status == SessionStatus::Working
+                    && matches!(
+                        next_status,
+                        SessionStatus::Finished | SessionStatus::Waiting | SessionStatus::Idle
+                    )
+                {
+                    meta.auto_rename_attempted = true;
+                    auto_rename_ids.push(sess.id.clone());
+                }
 
                 // Fire desktop notification on meaningful attention transitions (debounced 5s),
                 // suppressed while a client is actively attached to this session.
@@ -663,7 +697,7 @@ impl DaemonState {
             }
         }
         dirty.clear();
-        (changed_any, status_changed)
+        (changed_any, status_changed, auto_rename_ids)
     }
 }
 
@@ -677,6 +711,12 @@ struct PendingSessionCreate {
     wiring: McpWiring,
     plan: LaunchPlan,
     sock: String,
+}
+
+struct AiRenameBatchResult {
+    entries: Vec<(String, String, u64)>,
+    skipped: usize,
+    tool_used: String,
 }
 
 enum InternalEvent {
@@ -693,6 +733,11 @@ enum InternalEvent {
     RestartReady {
         session_id: String,
         reply: ipc::Reply,
+    },
+    AiRenameDone {
+        results: std::result::Result<AiRenameBatchResult, String>,
+        only_default_names: bool,
+        reply: Option<ipc::Reply>,
     },
 }
 
@@ -889,6 +934,63 @@ async fn event_loop(hub: Arc<Hub>, mut state: DaemonState) {
                     InternalEvent::RestartReady { session_id, reply } => {
                         finish_restart_session(&mut state, &hub, &remote, &pty, &session_id, reply);
                     }
+                    InternalEvent::AiRenameDone {
+                        results,
+                        only_default_names,
+                        reply,
+                    } => {
+                        match results {
+                            Ok(AiRenameBatchResult {
+                                entries,
+                                mut skipped,
+                                tool_used,
+                            }) => {
+                                let mut renamed = Vec::new();
+                                for (sid, new_name, digest_hash) in entries {
+                                    let Some(idx) = state.find_session_idx(&sid) else {
+                                        skipped += 1;
+                                        continue;
+                                    };
+                                    if only_default_names && !state.sessions[idx].has_default_name() {
+                                        skipped += 1;
+                                        continue;
+                                    }
+                                    let meta = state.runtime.entry(sid.clone()).or_default();
+                                    meta.last_rename_digest_hash = Some(digest_hash);
+                                    meta.auto_rename_attempted = true;
+                                    if state.sessions[idx].name == new_name {
+                                        skipped += 1;
+                                        continue;
+                                    }
+                                    let old_name =
+                                        std::mem::replace(&mut state.sessions[idx].name, new_name.clone());
+                                    renamed.push(AiRenameEntry {
+                                        session_id: sid,
+                                        old_name,
+                                        new_name,
+                                    });
+                                }
+                                if !renamed.is_empty() {
+                                    state.publish(&hub, &remote, true);
+                                }
+                                if let Some(reply) = reply {
+                                    reply.send(Response::AiRenamed {
+                                        host_id: LOCAL_HOST_ID.to_owned(),
+                                        renamed,
+                                        skipped,
+                                        tool_used,
+                                    });
+                                }
+                            }
+                            Err(msg) => {
+                                if let Some(reply) = reply {
+                                    reply.send(Response::error(msg));
+                                } else {
+                                    eprintln!("veltermd: background ai-rename failed: {msg}");
+                                }
+                            }
+                        }
+                    }
                 }
             }
             Some(up) = media_rx.recv() => {
@@ -908,10 +1010,21 @@ async fn event_loop(hub: Arc<Hub>, mut state: DaemonState) {
             _ = sleep_until_or_pending(classify_at) => {
                 classify_at = None;
                 let _ = pty.take_dirty_into(&mut dirty_sessions);
-                let (changed, status_changed) =
+                let (changed, status_changed, auto_rename_ids) =
                     state.classify_sessions(&pty, &mut dirty_sessions, &remote, &media);
                 if changed {
                     state.publish(&hub, &remote, status_changed);
+                }
+                if !auto_rename_ids.is_empty() {
+                    spawn_ai_rename_job(
+                        &state,
+                        &pty,
+                        &internal_tx,
+                        auto_rename_ids,
+                        true,
+                        false,
+                        None,
+                    );
                 }
                 if !state.has_active_sessions() && pty.is_empty() {
                     trim_allocator();
@@ -1098,6 +1211,125 @@ fn sync_all_live_agy_ids(state: &mut DaemonState, pty: &PtyManager) {
     }
 }
 
+fn spawn_ai_rename_job(
+    state: &DaemonState,
+    pty: &Arc<PtyManager>,
+    internal_tx: &mpsc::UnboundedSender<InternalEvent>,
+    target_ids: Vec<String>,
+    only_default_names: bool,
+    force: bool,
+    reply: Option<ipc::Reply>,
+) {
+    let mut items: Vec<(ai_rename::SessionDigestInput, Option<u64>)> =
+        Vec::with_capacity(target_ids.len());
+    for sid in target_ids {
+        let Some(sess) = state.sessions.iter().find(|s| s.id == sid) else {
+            continue;
+        };
+        let pane_plain = if sess.status.is_alive() {
+            pty.capture_pane(&sess.id, 120, false).ok()
+        } else {
+            None
+        };
+        let prev_hash = state
+            .runtime
+            .get(&sess.id)
+            .and_then(|m| m.last_rename_digest_hash);
+        items.push((
+            ai_rename::SessionDigestInput {
+                id: sess.id.clone(),
+                tool: sess.tool.clone(),
+                directory: sess.directory.clone(),
+                agent_session_id: sess.agent_session_id.clone(),
+                worktree_branch: sess.worktree_branch.clone(),
+                summary: sess.summary.clone(),
+                pane_plain,
+            },
+            prev_hash,
+        ));
+    }
+
+    let cfg = state.config.ai_rename.clone();
+    let tx = internal_tx.clone();
+
+    tokio::spawn(async move {
+        let inputs: Vec<ai_rename::SessionDigestInput> =
+            items.iter().map(|(inp, _)| inp.clone()).collect();
+        let prev_hashes: HashMap<String, Option<u64>> = items
+            .iter()
+            .map(|(inp, h)| (inp.id.clone(), *h))
+            .collect();
+
+        let prepared = match tokio::task::spawn_blocking(move || {
+            ai_rename::extract_digests(&inputs)
+        })
+        .await
+        {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = tx.send(InternalEvent::AiRenameDone {
+                    results: Err(format!("digest extraction task failed: {e}")),
+                    only_default_names,
+                    reply,
+                });
+                return;
+            }
+        };
+
+        let mut skipped = 0usize;
+        let mut to_send = Vec::new();
+        let mut hashes: HashMap<String, u64> = HashMap::new();
+        for prep in prepared {
+            let prev = prev_hashes.get(&prep.digest.id).copied().flatten();
+            if !prep.has_signal() || (!force && prev == Some(prep.hash)) {
+                skipped += 1;
+                continue;
+            }
+            hashes.insert(prep.digest.id.clone(), prep.hash);
+            to_send.push(prep.digest);
+        }
+
+        if to_send.is_empty() {
+            let _ = tx.send(InternalEvent::AiRenameDone {
+                results: Ok(AiRenameBatchResult {
+                    entries: Vec::new(),
+                    skipped,
+                    tool_used: String::new(),
+                }),
+                only_default_names,
+                reply,
+            });
+            return;
+        }
+
+        let results = match ai_rename::generate_names(&to_send, &cfg).await {
+            Ok((names, tool_used)) => {
+                let mut entries = Vec::with_capacity(names.len());
+                for d in &to_send {
+                    if let Some(new_name) = names.get(&d.id) {
+                        let h = hashes.get(&d.id).copied().unwrap_or(0);
+                        entries.push((d.id.clone(), new_name.clone(), h));
+                    } else {
+                        skipped += 1;
+                    }
+                }
+                Ok(AiRenameBatchResult {
+                    entries,
+                    skipped,
+                    tool_used,
+                })
+            }
+            Err(e) => Err(format!("{e:#}")),
+        };
+
+        let _ = tx.send(InternalEvent::AiRenameDone {
+            results,
+            only_default_names,
+            reply,
+        });
+    });
+}
+
 fn find_live_conversation_owner<'a>(
     sessions: &'a [Session],
     excluding_session_id: &str,
@@ -1230,6 +1462,9 @@ fn route_request(state: &DaemonState, remote: &MeshManager, req: Request) -> Rou
         | Request::ArchiveSession { session_id, .. }
         | Request::AcknowledgeSession { session_id, .. }
         | Request::DeleteSession { session_id, .. } => Some(session_id.as_str()),
+        Request::AiRenameSessions { session_ids, .. } if session_ids.len() == 1 => {
+            Some(session_ids[0].as_str())
+        }
         _ => None,
     };
     if let Some(raw_key) = session_target {
@@ -1310,6 +1545,9 @@ fn rewrite_session_id(mut req: Request, new_id: String) -> Request {
         | Request::AcknowledgeSession { session_id, .. }
         | Request::DeleteSession { session_id, .. } => {
             *session_id = new_id;
+        }
+        Request::AiRenameSessions { session_ids, .. } if session_ids.len() == 1 => {
+            session_ids[0] = new_id;
         }
         _ => {}
     }
@@ -2010,10 +2248,64 @@ async fn handle_local_request(
                 reply.send(Response::error(format!("session not found: {session_id}")));
                 return false;
             };
+            let sid = state.sessions[idx].id.clone();
             state.sessions[idx].name = clean.to_owned();
+            state.runtime.entry(sid).or_default().auto_rename_attempted = true;
             let updated = state.sessions[idx].clone();
             state.publish(hub, remote, true);
             reply.send(Response::Session(Box::new(updated)));
+        }
+        Request::AiRenameSessions {
+            session_ids,
+            only_default_names,
+            force,
+            ..
+        } => {
+            if state.refresh_config_if_modified() {
+                remote.sync_peers();
+            }
+            let target_ids: Vec<String> = if session_ids.is_empty() {
+                state
+                    .sessions
+                    .iter()
+                    .filter(|s| !s.archived && (!only_default_names || s.has_default_name()))
+                    .map(|s| s.id.clone())
+                    .collect()
+            } else {
+                let mut resolved = Vec::with_capacity(session_ids.len());
+                for key in &session_ids {
+                    if let Some(idx) = state.find_session_idx(key) {
+                        let s = &state.sessions[idx];
+                        if (!only_default_names || s.has_default_name())
+                            && !resolved.contains(&s.id)
+                        {
+                            resolved.push(s.id.clone());
+                        }
+                    } else if session_ids.len() == 1 {
+                        reply.send(Response::error(format!("session not found: {key}")));
+                        return false;
+                    }
+                }
+                resolved
+            };
+            if target_ids.is_empty() {
+                reply.send(Response::AiRenamed {
+                    host_id: LOCAL_HOST_ID.to_owned(),
+                    renamed: Vec::new(),
+                    skipped: 0,
+                    tool_used: String::new(),
+                });
+                return false;
+            }
+            spawn_ai_rename_job(
+                state,
+                pty,
+                internal_tx,
+                target_ids,
+                only_default_names,
+                force,
+                Some(reply),
+            );
         }
         Request::MoveSession {
             session_id,

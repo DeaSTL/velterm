@@ -159,6 +159,114 @@ pub fn is_binary_on_path(bin: &str) -> bool {
     std::env::split_paths(&paths).any(|dir| is_executable_file(&dir.join(bin)))
 }
 
+const LOGIN_PATH_MARKER: &str = "__VELTERM_PATH__=";
+const LOGIN_SHELL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Ask the user's login + interactive shell for its `$PATH`.
+///
+/// GUI launchers (desktop entries, launchd, systemd user units) start processes with
+/// a bare system `PATH` that omits `~/.local/bin` and friends, which hides agent CLIs.
+/// The output is fenced by a marker so rc-file noise (banners, prompts) is ignored.
+fn login_shell_path() -> Option<String> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+
+    let shell = std::env::var("SHELL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "/bin/sh".to_owned());
+    let script = format!("printf '\\n{LOGIN_PATH_MARKER}%s\\n' \"$PATH\"");
+    let mut child = Command::new(&shell)
+        .args(["-l", "-i", "-c", &script])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+
+    let deadline = std::time::Instant::now() + LOGIN_SHELL_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+    let mut out = String::new();
+    child.stdout.take()?.read_to_string(&mut out).ok()?;
+    out.lines()
+        .rev()
+        .find_map(|l| l.strip_prefix(LOGIN_PATH_MARKER))
+        .map(str::to_owned)
+        .filter(|p| !p.trim().is_empty())
+}
+
+/// User-level bin directories agent CLIs commonly install into.
+fn well_known_user_bin_dirs(home: &Path) -> Vec<std::path::PathBuf> {
+    let mut dirs: Vec<std::path::PathBuf> = [
+        ".local/bin",
+        "bin",
+        ".cargo/bin",
+        ".npm-global/bin",
+        ".bun/bin",
+        ".opencode/bin",
+    ]
+    .iter()
+    .map(|d| home.join(d))
+    .collect();
+    dirs.extend(
+        ["/opt/homebrew/bin", "/usr/local/bin"]
+            .iter()
+            .map(std::path::PathBuf::from),
+    );
+    dirs
+}
+
+/// Merge PATH sources in priority order, dropping empty and duplicate entries.
+/// `fallback` dirs are only added when they exist, so PATH is not padded with junk.
+fn merge_paths(
+    sources: &[std::ffi::OsString],
+    fallback: &[std::path::PathBuf],
+) -> std::ffi::OsString {
+    let mut seen = std::collections::HashSet::new();
+    let mut merged: Vec<std::path::PathBuf> = Vec::new();
+    for src in sources {
+        for dir in std::env::split_paths(src) {
+            if !dir.as_os_str().is_empty() && seen.insert(dir.clone()) {
+                merged.push(dir);
+            }
+        }
+    }
+    for dir in fallback {
+        if dir.is_dir() && seen.insert(dir.clone()) {
+            merged.push(dir.clone());
+        }
+    }
+    std::env::join_paths(merged).unwrap_or_else(|_| sources.first().cloned().unwrap_or_default())
+}
+
+/// Compute a `PATH` that sees the same CLIs the user's terminal does: the login shell's
+/// `PATH` first, then the inherited one, then well-known user bin dirs that exist.
+pub fn resolve_user_path() -> std::ffi::OsString {
+    let mut sources = Vec::new();
+    if let Some(p) = login_shell_path() {
+        sources.push(std::ffi::OsString::from(p));
+    }
+    if let Some(p) = std::env::var_os("PATH") {
+        sources.push(p);
+    }
+    let fallback = dirs::home_dir()
+        .map(|h| well_known_user_bin_dirs(&h))
+        .unwrap_or_default();
+    merge_paths(&sources, &fallback)
+}
+
 pub fn discover_tools() -> Vec<ToolInfo> {
     BUILTIN_TOOLS
         .iter()
@@ -356,6 +464,24 @@ pub fn build_revive_command_with_flags(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn merge_paths_orders_dedups_and_skips_missing_fallbacks() {
+        let tmp = std::env::temp_dir().join(format!("velterm-path-test-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let merged = merge_paths(
+            &[
+                std::ffi::OsString::from("/a:/b::/a"),
+                std::ffi::OsString::from("/usr/bin:/b"),
+            ],
+            &[tmp.clone(), std::path::PathBuf::from("/definitely/not/here"), "/a".into()],
+        );
+        let got: Vec<_> = std::env::split_paths(&merged).collect();
+        let want: Vec<std::path::PathBuf> =
+            vec!["/a".into(), "/b".into(), "/usr/bin".into(), tmp.clone()];
+        assert_eq!(got, want);
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
     use super::*;
 
     #[test]

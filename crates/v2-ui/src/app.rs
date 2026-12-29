@@ -11,7 +11,7 @@ use crate::runtime::{HostStatus, HydratedThread, RuntimeCmd, RuntimeEvent, SdkRu
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
-use vellum::clipboard::read_clipboard;
+use vellum::clipboard::{read_clipboard, write_clipboard};
 use vellum::cmdbar::{CommandBar, CommandBarEvent, Suggestion};
 use vellum::event::{
     BTN_LEFT, KEY_A, KEY_B, KEY_BACKSPACE, KEY_D, KEY_DELETE, KEY_DOWN, KEY_END, KEY_ENTER,
@@ -187,6 +187,11 @@ enum HitTarget {
     PickAccount(String),
     ToggleModelPopover,
     PickModel(Option<String>),
+    ToggleHostsPopover,
+    ReconnectHost(String),
+    CopyLocalNodeId,
+    OpenPairCmd,
+    SyncVaultNow,
     PickSlash(usize),
     LoginAccount(String, String),
     LogoutAccount(String, String),
@@ -225,9 +230,12 @@ pub struct App {
     pub pty_open: bool,
     pub acct_popover_open: bool,
     pub model_popover_open: bool,
+    pub hosts_popover_open: bool,
     pub model_scroll_y: f32,
     pub model_search: String,
     pub model_sel_idx: usize,
+    pub local_node_id: String,
+    pub local_cluster_room: String,
     pub host_filter: String,
     pub perm_mode: PermissionMode,
     pub hosts: Vec<HostStatus>,
@@ -336,9 +344,13 @@ impl App {
         let local_host = HostStatus {
             host_id: "local".to_owned(),
             label: "local".to_owned(),
+            node_id: String::new(),
             route_label: "Local".to_owned(),
+            endpoint: Some("in-process".to_owned()),
             rtt_ms: 0.0,
             online: true,
+            reconnecting: false,
+            reconnects: 0,
             accent_rgba: 0x4ade_80ff,
         };
 
@@ -356,9 +368,12 @@ impl App {
             pty_open: false,
             acct_popover_open: false,
             model_popover_open: false,
+            hosts_popover_open: false,
             model_scroll_y: 0.0,
             model_search: String::new(),
             model_sel_idx: 0,
+            local_node_id: String::new(),
+            local_cluster_room: String::new(),
             host_filter: "all".to_owned(),
             perm_mode: PermissionMode::Ask,
             hosts: vec![local_host],
@@ -427,6 +442,16 @@ impl App {
     pub fn handle_runtime_event(&mut self, ev: RuntimeEvent, rt: &SdkRuntime) {
         self.dirty = true;
         match ev {
+            RuntimeEvent::LocalIdentity {
+                node_id,
+                cluster_room,
+            } => {
+                self.local_node_id = node_id.clone();
+                self.local_cluster_room = cluster_room;
+                if let Some(lh) = self.hosts.iter_mut().find(|h| h.host_id == "local") {
+                    lh.node_id = node_id;
+                }
+            }
             RuntimeEvent::AccountsReady(list) => {
                 if !list.is_empty() {
                     let first_id = list[0].account_id.clone();
@@ -517,15 +542,23 @@ impl App {
                 }
             }
             RuntimeEvent::HostRouteStatus(status) => {
+                let prev_online = self
+                    .hosts
+                    .iter()
+                    .find(|h| h.host_id == status.host_id)
+                    .map(|h| h.online);
+                let state_changed = prev_online != Some(status.online);
                 let msg = if status.online {
                     format!(
                         "Host `{}` connected via {} ({:.1}ms)",
                         status.label, status.route_label, status.rtt_ms
                     )
+                } else if status.reconnecting {
+                    format!("Reconnecting host `{}`...", status.label)
                 } else {
-                    format!("Host `{}` unreachable on all P2P routes", status.label)
+                    format!("Host `{}` offline — retrying in background", status.label)
                 };
-                let is_err = !status.online;
+                let is_err = !status.online && !status.reconnecting;
                 if let Some(existing) = self
                     .hosts
                     .iter_mut()
@@ -535,7 +568,9 @@ impl App {
                 } else {
                     self.hosts.push(status);
                 }
-                self.set_toast(msg, is_err);
+                if state_changed {
+                    self.set_toast(msg, is_err);
+                }
             }
             RuntimeEvent::HarnessEvent { thread_id, event } => {
                 let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) else {
@@ -1049,9 +1084,10 @@ impl App {
 
     fn handle_click(&mut self, x: f32, y: f32, rt: &SdkRuntime) {
         let Some(hit) = self.hits.hit_at(x, y).cloned() else {
-            if self.acct_popover_open || self.model_popover_open {
+            if self.acct_popover_open || self.model_popover_open || self.hosts_popover_open {
                 self.acct_popover_open = false;
                 self.model_popover_open = false;
+                self.hosts_popover_open = false;
                 if self.mode == UiMode::ModelSearch {
                     self.mode = UiMode::Compose;
                 }
@@ -1119,6 +1155,7 @@ impl App {
             HitTarget::ToggleAcctPopover => {
                 self.acct_popover_open = !self.acct_popover_open;
                 self.model_popover_open = false;
+                self.hosts_popover_open = false;
                 if self.mode == UiMode::ModelSearch {
                     self.mode = UiMode::Compose;
                 }
@@ -1126,6 +1163,7 @@ impl App {
             HitTarget::ToggleModelPopover => {
                 self.model_popover_open = !self.model_popover_open;
                 self.acct_popover_open = false;
+                self.hosts_popover_open = false;
                 self.model_scroll_y = 0.0;
                 self.model_search.clear();
                 self.model_sel_idx = 0;
@@ -1134,6 +1172,34 @@ impl App {
                 } else {
                     UiMode::Compose
                 };
+            }
+            HitTarget::ToggleHostsPopover => {
+                self.hosts_popover_open = !self.hosts_popover_open;
+                self.acct_popover_open = false;
+                self.model_popover_open = false;
+            }
+            HitTarget::ReconnectHost(hid) => {
+                rt.send(RuntimeCmd::ReconnectHost { host_id: hid });
+            }
+            HitTarget::CopyLocalNodeId => {
+                if !self.local_node_id.is_empty() {
+                    write_clipboard(&self.local_node_id);
+                    self.set_toast("Copied local P-256 NodeId to clipboard", false);
+                }
+            }
+            HitTarget::OpenPairCmd => {
+                self.hosts_popover_open = false;
+                self.mode = UiMode::Cmd;
+                self.cmdbar.open(
+                    ':',
+                    "CMD",
+                    "pair <code> <ws://relay-host:7680>",
+                    "pair ",
+                );
+                self.cmdbar.set_suggestions(command_suggestions("pair"));
+            }
+            HitTarget::SyncVaultNow => {
+                rt.send(RuntimeCmd::SyncVault);
             }
             HitTarget::PickModel(model_opt) => {
                 self.apply_model_choice(model_opt, rt);
@@ -1630,9 +1696,13 @@ impl App {
                 if kc == KEY_ESC {
                     if !slash_items.is_empty() {
                         self.slash_dismissed = true;
-                    } else if self.acct_popover_open || self.model_popover_open {
+                    } else if self.acct_popover_open
+                        || self.model_popover_open
+                        || self.hosts_popover_open
+                    {
                         self.acct_popover_open = false;
                         self.model_popover_open = false;
+                        self.hosts_popover_open = false;
                     } else {
                         self.mode = UiMode::Nav;
                     }
@@ -1750,6 +1820,7 @@ impl App {
                 if kc == KEY_ESC {
                     self.acct_popover_open = false;
                     self.model_popover_open = false;
+                    self.hosts_popover_open = false;
                     if self.diff_open && self.diff_modal {
                         self.diff_open = false;
                     }
@@ -1873,6 +1944,11 @@ impl App {
                 } else {
                     self.set_toast("Usage: :pair <code> <ws://relay-host:7680>", true);
                 }
+            }
+            "hosts" | "network" => {
+                self.hosts_popover_open = !self.hosts_popover_open;
+                self.acct_popover_open = false;
+                self.model_popover_open = false;
             }
             "rail" => self.rail_open = !self.rail_open,
             "account" | "accounts" => {
@@ -2145,6 +2221,17 @@ impl App {
                 &pal,
                 center_x + 16.0 * s,
                 work_y + tl_h - 8.0 * s,
+                s,
+                bdr,
+            );
+        }
+        if self.hosts_popover_open {
+            self.draw_hosts_popover(
+                dl,
+                text,
+                &pal,
+                center_x + 16.0 * s,
+                hdr_h + 6.0 * s,
                 s,
                 bdr,
             );
@@ -2622,16 +2709,28 @@ impl App {
             .map(|h| format!("{} {:.1}ms", h.route_label, h.rtt_ms))
             .unwrap_or_else(|| "Local".to_owned());
         let meta = format!("{} · {} · {route_str}", th.host_id, th.branch);
-        text.draw_elided(
+        let meta_x = lx + tw + 12.0 * s;
+        let meta_max_w = (hw - (lx - hx) - tw - right_reserve - 16.0 * s).max(0.0);
+        let meta_w = text.draw_elided(
             dl,
             FontFace::Mono,
             FONT_META * s,
-            lx + tw + 12.0 * s,
+            meta_x,
             baseline_center(hy, hh, FONT_META * s),
-            (hw - (lx - hx) - tw - right_reserve - 16.0 * s).max(0.0),
-            to_u32(pal.mut_fg),
+            meta_max_w,
+            to_u32(if self.is_hovered(&HitTarget::ToggleHostsPopover) {
+                pal.fg
+            } else {
+                pal.mut_fg
+            }),
             &meta,
         );
+        if meta_w > 0.0 {
+            self.hits.push(
+                [meta_x - 4.0 * s, hy + 6.0 * s, meta_w + 8.0 * s, hh - 12.0 * s],
+                HitTarget::ToggleHostsPopover,
+            );
+        }
 
         // Right 3-button workspace control with crisp SDF icons (Shell, Diff, Turn)
         let mut rx = hx + hw - 14.0 * s;
@@ -4539,6 +4638,227 @@ impl App {
         }
     }
 
+    fn draw_hosts_popover(
+        &mut self,
+        dl: &mut DrawList,
+        text: &mut TextEngine,
+        pal: &Palette,
+        x: f32,
+        y: f32,
+        s: f32,
+        bdr: f32,
+    ) {
+        let pw = 468.0 * s;
+        let hdr_h = 34.0 * s;
+        let id_h = 34.0 * s;
+        let row_h = 52.0 * s;
+        let ph = hdr_h + id_h + (self.hosts.len().max(1) as f32) * row_h + 10.0 * s;
+
+        draw_modal_card(dl, x, y, pw, ph, s, pal, 1.0);
+        text.draw_line(
+            dl,
+            FontFace::UiSemiBold,
+            FONT_META * s,
+            x + 12.0 * s,
+            baseline_center(y, hdr_h, FONT_META * s),
+            pw - 180.0 * s,
+            to_u32(pal.fg),
+            "1:N P2P Network & Hosts",
+        );
+
+        let vault_r = [x + pw - 148.0 * s, y + 5.0 * s, 72.0 * s, 24.0 * s];
+        let pair_r = [x + pw - 70.0 * s, y + 5.0 * s, 60.0 * s, 24.0 * s];
+        dl.rect_bordered(
+            vault_r[0],
+            vault_r[1],
+            vault_r[2],
+            vault_r[3],
+            R_SM * s,
+            to_u32(if self.is_hovered(&HitTarget::SyncVaultNow) {
+                pal.hov
+            } else {
+                pal.bg
+            }),
+            bdr,
+            to_u32(pal.bdr),
+        );
+        text.draw_line(
+            dl,
+            FontFace::UiRegular,
+            FONT_MICRO * s,
+            vault_r[0] + 8.0 * s,
+            baseline_center(vault_r[1], vault_r[3], FONT_MICRO * s),
+            60.0 * s,
+            to_u32(pal.mut_fg),
+            "Vault Sync",
+        );
+        self.hits.push(vault_r, HitTarget::SyncVaultNow);
+
+        dl.rect_bordered(
+            pair_r[0],
+            pair_r[1],
+            pair_r[2],
+            pair_r[3],
+            R_SM * s,
+            to_u32(if self.is_hovered(&HitTarget::OpenPairCmd) {
+                pal.hov
+            } else {
+                pal.bg
+            }),
+            bdr,
+            to_u32(pal.acc),
+        );
+        text.draw_line(
+            dl,
+            FontFace::UiSemiBold,
+            FONT_MICRO * s,
+            pair_r[0] + 10.0 * s,
+            baseline_center(pair_r[1], pair_r[3], FONT_MICRO * s),
+            44.0 * s,
+            to_u32(pal.fg),
+            "+ Pair",
+        );
+        self.hits.push(pair_r, HitTarget::OpenPairCmd);
+
+        dl.rect(x, y + hdr_h, pw, bdr, R_NONE, to_u32(pal.bdr));
+
+        // Local P-256 identity & LAN beacon strip
+        let id_y = y + hdr_h + bdr;
+        dl.rect(x + bdr, id_y, pw - bdr * 2.0, id_h, R_NONE, to_u32(pal.bg));
+        let short_nid: String = if self.local_node_id.len() > 22 {
+            format!("{}…", &self.local_node_id[..22])
+        } else {
+            self.local_node_id.clone()
+        };
+        let short_room: String = self.local_cluster_room.chars().take(10).collect();
+        let id_lbl = format!("This Mac: {short_nid} · room {short_room} · LAN beacon on");
+        text.draw_elided(
+            dl,
+            FontFace::Mono,
+            FONT_MICRO * s,
+            x + 12.0 * s,
+            baseline_center(id_y, id_h, FONT_MICRO * s),
+            pw - 86.0 * s,
+            to_u32(pal.mut_fg),
+            &id_lbl,
+        );
+        let cp_r = [x + pw - 68.0 * s, id_y + 6.0 * s, 58.0 * s, 22.0 * s];
+        dl.rect_bordered(
+            cp_r[0],
+            cp_r[1],
+            cp_r[2],
+            cp_r[3],
+            R_SM * s,
+            to_u32(if self.is_hovered(&HitTarget::CopyLocalNodeId) {
+                pal.hov
+            } else {
+                pal.sec
+            }),
+            bdr,
+            to_u32(pal.bdr),
+        );
+        text.draw_line(
+            dl,
+            FontFace::UiRegular,
+            FONT_MICRO * s,
+            cp_r[0] + 10.0 * s,
+            baseline_center(cp_r[1], cp_r[3], FONT_MICRO * s),
+            44.0 * s,
+            to_u32(pal.fg),
+            "Copy ID",
+        );
+        self.hits.push(cp_r, HitTarget::CopyLocalNodeId);
+        dl.rect(x, id_y + id_h, pw, bdr, R_NONE, to_u32(pal.bdr));
+
+        // Host rows
+        let mut ry = id_y + id_h + 4.0 * s;
+        for h in &self.hosts {
+            let rr = [x + 6.0 * s, ry, pw - 12.0 * s, row_h - 4.0 * s];
+            let dot_col = if h.online {
+                to_u32(pal.ok)
+            } else if h.reconnecting {
+                rgba(234, 179, 84, 255)
+            } else {
+                to_u32(pal.err)
+            };
+            dl.rect(rr[0] + 8.0 * s, rr[1] + 11.0 * s, 6.0 * s, 6.0 * s, 3.0 * s, dot_col);
+            text.draw_elided(
+                dl,
+                FontFace::UiSemiBold,
+                FONT_BODY * s,
+                rr[0] + 20.0 * s,
+                rr[1] + 18.0 * s,
+                160.0 * s,
+                to_u32(pal.fg),
+                &h.label,
+            );
+            let tier = if h.online {
+                format!("{} · {:.1}ms", h.route_label, h.rtt_ms)
+            } else {
+                h.route_label.clone()
+            };
+            text.draw_elided(
+                dl,
+                FontFace::Mono,
+                FONT_MICRO * s,
+                rr[0] + 184.0 * s,
+                rr[1] + 18.0 * s,
+                rr[2] - 270.0 * s,
+                dot_col,
+                &tier,
+            );
+
+            let ep_txt = h.endpoint.as_deref().unwrap_or("no active route");
+            let rc_suffix = if h.reconnects > 0 {
+                format!(" · {} reconnects", h.reconnects)
+            } else {
+                String::new()
+            };
+            let sub = format!("{ep_txt}{rc_suffix}");
+            text.draw_elided(
+                dl,
+                FontFace::Mono,
+                FONT_MICRO * s,
+                rr[0] + 20.0 * s,
+                rr[1] + 36.0 * s,
+                rr[2] - 106.0 * s,
+                to_u32(pal.mut_fg),
+                &sub,
+            );
+
+            if h.host_id != "local" {
+                let rec_r = [rr[0] + rr[2] - 74.0 * s, rr[1] + 12.0 * s, 68.0 * s, 24.0 * s];
+                let rtgt = HitTarget::ReconnectHost(h.host_id.clone());
+                dl.rect_bordered(
+                    rec_r[0],
+                    rec_r[1],
+                    rec_r[2],
+                    rec_r[3],
+                    R_SM * s,
+                    to_u32(if self.is_hovered(&rtgt) {
+                        pal.hov
+                    } else {
+                        pal.bg
+                    }),
+                    bdr,
+                    to_u32(pal.bdr),
+                );
+                text.draw_line(
+                    dl,
+                    FontFace::UiRegular,
+                    FONT_MICRO * s,
+                    rec_r[0] + 8.0 * s,
+                    baseline_center(rec_r[1], rec_r[3], FONT_MICRO * s),
+                    56.0 * s,
+                    to_u32(pal.fg),
+                    "Reconnect",
+                );
+                self.hits.push(rec_r, rtgt);
+            }
+            ry += row_h;
+        }
+    }
+
     fn draw_diff_pane(
         &mut self,
         dl: &mut DrawList,
@@ -5221,6 +5541,8 @@ fn is_workspace_slash_cmd(cmd: &str) -> bool {
             | "rewind"
             | "ship"
             | "pair"
+            | "hosts"
+            | "network"
             | "add-host"
             | "oauth"
             | "vault-sync"
@@ -5255,6 +5577,7 @@ fn command_suggestions(query: &str) -> Vec<Suggestion> {
         ("rewind", "Rewind isolated worktree to latest checkpoint"),
         ("ship", "Push current branch and create GitHub PR"),
         ("pair ", "Pair remote velterm-hostd via SPAKE2 (<code> <ws://relay>)"),
+        ("hosts", "Open 1:N P2P Network & Hosts Inspector"),
         ("add-host ", "Pin standalone velterm-hostd (<label> <host:port> <sha256:...>)"),
         ("oauth", "Start local 127.0.0.1 OAuth callback capture"),
         ("vault-sync", "Seal E2EE Account Vault (persistent cluster.key) & sync"),

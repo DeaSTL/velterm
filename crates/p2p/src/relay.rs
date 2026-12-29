@@ -5,6 +5,7 @@
 
 use crate::tls::DeviceIdentity;
 use anyhow::{Context, Result, bail};
+use base64::Engine;
 use futures_util::{SinkExt, StreamExt};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
@@ -12,7 +13,8 @@ use tokio_tungstenite::tungstenite::Message as WsMsg;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 use velterm_core::mesh::{
-    NodeId, RelayControlClientMsg, RelayControlServerMsg, sign_relay_challenge,
+    ClusterKey, EndpointRecord, NodeId, PeerRole, RelayControlClientMsg, RelayControlServerMsg,
+    SignedEndpointRecord, sign_relay_challenge,
 };
 
 const DUPLEX_BUF_BYTES: usize = 256 * 1024;
@@ -181,14 +183,99 @@ pub async fn dial_blind_relay(
     Ok(bridge_ws_to_duplex(ws))
 }
 
+/// Publishes a P-256 signed, `ClusterKey`-AEAD-encrypted [`EndpointRecord`] to `velterm-peer`'s
+/// Tier 1 directory over an already-authenticated `/v1/control` WebSocket.
+pub fn seal_host_endpoint_record(
+    identity: &DeviceIdentity,
+    cluster_key: &ClusterKey,
+    host_name: &str,
+    addrs: Vec<String>,
+) -> Result<String> {
+    let sk = identity.signing_key()?;
+    let pubkey_hex = identity.pubkey_sec1_hex()?;
+    let rec = EndpointRecord {
+        node_id: identity.node_id,
+        name: host_name.to_owned(),
+        role: PeerRole::Peer,
+        addrs,
+        timestamp_secs: velterm_core::model::now_secs(),
+        pubkey_hex,
+    };
+    let signed = SignedEndpointRecord::sign(&rec, &sk).map_err(anyhow::Error::msg)?;
+    let pt = serde_json::to_vec(&signed)?;
+    let sealed = cluster_key
+        .seal_directory_blob(&pt)
+        .map_err(anyhow::Error::msg)?;
+    Ok(base64::engine::general_purpose::STANDARD.encode(sealed))
+}
+
+/// Fetches, AEAD-decrypts, and P-256 verifies all host [`EndpointRecord`]s stored in the
+/// `velterm-peer` Tier 1 directory for `cluster_key.room_id()`.
+pub async fn fetch_relay_directory(
+    relay_base_ws: &str,
+    bearer_token: Option<&str>,
+    identity: &DeviceIdentity,
+    cluster_key: &ClusterKey,
+    timeout: Duration,
+) -> Result<Vec<EndpointRecord>> {
+    let room = cluster_key.room_id();
+    let mut ctrl = tokio::time::timeout(
+        timeout,
+        authenticate_control(relay_base_ws, bearer_token, identity, &room),
+    )
+    .await
+    .context("timed out authenticating for directory fetch")??;
+
+    ctrl.send(WsMsg::Text(
+        serde_json::to_string(&RelayControlClientMsg::GetDirectory)?.into(),
+    ))
+    .await?;
+
+    let blobs = tokio::time::timeout(timeout, async {
+        while let Some(Ok(WsMsg::Text(t))) = ctrl.next().await {
+            match serde_json::from_str::<RelayControlServerMsg>(&t)? {
+                RelayControlServerMsg::Directory { entries } => return Ok(entries),
+                RelayControlServerMsg::Error { message } => bail!("directory error: {message}"),
+                _ => {}
+            }
+        }
+        bail!("relay closed before Directory response")
+    })
+    .await
+    .context("timed out waiting for Directory response")??;
+
+    let _ = ctrl.close(None).await;
+
+    let mut out = Vec::new();
+    for blob in blobs {
+        let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(&blob.ciphertext_b64) else {
+            continue;
+        };
+        let Ok(pt) = cluster_key.open_directory_blob(&raw) else {
+            continue;
+        };
+        let Ok(signed) = serde_json::from_slice::<SignedEndpointRecord>(&pt) else {
+            continue;
+        };
+        if let Ok(rec) = signed.verify()
+            && rec.node_id == blob.node_id
+        {
+            out.push(rec);
+        }
+    }
+    Ok(out)
+}
+
 /// Host-side Tier 2 blind relay listener for `velterm-hostd`: registers on `velterm-peer`,
-/// waits for `RelayInvite` frames, and invokes `on_stream` with each incoming `DuplexStream`
-/// ready for `tokio_rustls::TlsAcceptor::accept`.
+/// optionally publishes encrypted direct LAN/Tailscale endpoints to Tier 1 directory,
+/// waits for `RelayInvite` frames, and invokes `on_stream` with each incoming `DuplexStream`.
+#[allow(clippy::too_many_arguments)]
 pub async fn run_host_relay_listener<F>(
     relay_base_ws: String,
     bearer_token: Option<String>,
     identity: std::sync::Arc<DeviceIdentity>,
     cluster_room_id: String,
+    publish_directory_b64: Option<String>,
     on_stream: F,
 ) -> Result<()>
 where
@@ -202,6 +289,13 @@ where
         &cluster_room_id,
     )
     .await?;
+
+    if let Some(ciphertext_b64) = publish_directory_b64 {
+        let msg = RelayControlClientMsg::PublishEndpoints { ciphertext_b64 };
+        let _ = ctrl
+            .send(WsMsg::Text(serde_json::to_string(&msg)?.into()))
+            .await;
+    }
 
     let base = relay_base_ws.trim_end_matches('/').to_owned();
     while let Some(Ok(msg)) = ctrl.next().await {
@@ -252,7 +346,6 @@ mod tests {
         ));
         let host_id = Arc::new(DeviceIdentity::load_or_generate(&dir.join("host"), "natted-host").unwrap());
         let client_id = DeviceIdentity::load_or_generate(&dir.join("cli"), "mac-client").unwrap();
-        let room_id = "0123456789abcdef0123456789abcdef";
 
         let mut pinned_clients = HashSet::new();
         pinned_clients.insert(client_id.node_id);
@@ -262,12 +355,23 @@ mod tests {
         // Start hostd blind-relay acceptor
         let host_id_bg = Arc::clone(&host_id);
         let relay_url_bg = relay_url.clone();
+        let ck = ClusterKey::generate();
+        let room_id = ck.room_id();
+        let pub_b64 = seal_host_endpoint_record(
+            &host_id,
+            &ck,
+            "natted-gpu-box",
+            vec!["100.88.1.9:7682".to_owned(), "192.168.1.44:7682".to_owned()],
+        )
+        .unwrap();
+        let room_bg = room_id.clone();
         let host_task = tokio::spawn(async move {
             let _ = run_host_relay_listener(
                 relay_url_bg,
                 Some("e2e-relay-tok".to_owned()),
                 host_id_bg,
-                room_id.to_owned(),
+                room_bg,
+                Some(pub_b64),
                 move |duplex| {
                     let acc = acceptor.clone();
                     tokio::spawn(async move {
@@ -293,15 +397,32 @@ mod tests {
             .await;
         });
 
-        // Wait briefly for host to finish /v1/control challenge auth
+        // Wait briefly for host to finish /v1/control challenge auth & publish encrypted directory
         tokio::time::sleep(Duration::from_millis(80)).await;
+
+        // Verify encrypted Tier 1 directory fetch + AEAD decrypt + P-256 signature verification
+        let dir_entries = fetch_relay_directory(
+            &relay_url,
+            Some("e2e-relay-tok"),
+            &client_id,
+            &ck,
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+        assert_eq!(dir_entries.len(), 1);
+        assert_eq!(dir_entries[0].name, "natted-gpu-box");
+        assert_eq!(
+            dir_entries[0].addrs,
+            vec!["100.88.1.9:7682".to_owned(), "192.168.1.44:7682".to_owned()]
+        );
 
         // Client dials blind relay pipe and completes end-to-end P-256 mTLS 1.3 inside it!
         let duplex = dial_blind_relay(
             &relay_url,
             Some("e2e-relay-tok"),
             &client_id,
-            room_id,
+            &room_id,
             host_id.node_id,
             Duration::from_secs(3),
         )

@@ -73,6 +73,7 @@ fn builtin_slash_commands() -> Vec<SlashItem> {
         ("/rename", "/rename ", "Rename active thread"),
         ("/delete", "/delete", "Delete active thread"),
         ("/pair", "/pair ", "Pair remote velterm-hostd via SPAKE2"),
+        ("/hosts", "/hosts", "Open P2P Network & Hosts Inspector"),
         ("/add-host", "/add-host ", "Pin remote velterm-hostd (<label> <addr> <node_id>)"),
         ("/vault-sync", "/vault-sync", "Seal & sync E2EE Account Vault across hosts"),
         ("/stop", "/stop", "Interrupt active SDK turn"),

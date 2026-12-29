@@ -6,7 +6,7 @@
 
 use anyhow::{Context, Result};
 use clap::Parser;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
@@ -27,9 +27,12 @@ use velterm_harness::models::discover_account_models;
 use velterm_harness::quota::poll_account_quotas;
 use velterm_harness::store::VeltermStore;
 use velterm_harness::{HarnessSession, NormalizedEvent, TurnRequest, open_session_for_account};
+use velterm_p2p::lan::{
+    default_discovery_port, detect_local_routes, run_lan_beacon_broadcaster,
+};
 use velterm_p2p::pair::run_spake2_pairing;
-use velterm_p2p::relay::run_host_relay_listener;
-use velterm_p2p::tls::{DeviceIdentity, build_server_config};
+use velterm_p2p::relay::{run_host_relay_listener, seal_host_endpoint_record};
+use velterm_p2p::tls::{DeviceIdentity, PinnedClientStore, build_server_config_live};
 use velterm_p2p::vault::load_or_generate_cluster_key;
 use velterm_p2p::{DEFAULT_HOST_PORT, HostRequest, HostResponse};
 
@@ -51,9 +54,12 @@ struct Args {
     /// Optional `VELTERM_RELAY_TOKEN` bearer token for the blind fallback relay.
     #[arg(long)]
     relay_token: Option<String>,
-    /// Cluster room ID (32..=128 hex chars) shared with pinned clients when using `--relay`.
-    #[arg(long, default_value = "0123456789abcdef0123456789abcdef")]
-    cluster_room: String,
+    /// Optional explicit cluster room ID; defaults to `cluster_key.room_id()`.
+    #[arg(long)]
+    cluster_room: Option<String>,
+    /// Disable UDP multicast LAN discovery beacons (`239.255.76.82:7683`).
+    #[arg(long, default_value_t = false)]
+    no_lan_beacon: bool,
     /// Open a one-time SPAKE2 pairing room on `--relay` and print pairing code + QR URI.
     #[arg(long, default_value_t = false)]
     pair: bool,
@@ -83,17 +89,32 @@ async fn run(args: Args) -> Result<()> {
         .unwrap_or_else(std::env::temp_dir)
         .join("velterm-v2");
     let identity = Arc::new(DeviceIdentity::load_or_generate(&state_dir, &args.host_id)?);
-    let mut pinned = HashSet::new();
+    let cluster_key = Arc::new(load_or_generate_cluster_key(&state_dir)?);
+    let room_id = args
+        .cluster_room
+        .clone()
+        .unwrap_or_else(|| cluster_key.room_id());
+
+    let mut cli_pinned = Vec::new();
     for raw in &args.allow_clients {
         let nid = NodeId::from_str(raw).map_err(anyhow::Error::msg)?;
-        pinned.insert(nid);
+        cli_pinned.push(nid);
     }
+    let pinned_store =
+        PinnedClientStore::load_or_init(state_dir.join("allowed_clients.json"), &cli_pinned);
 
-    let tls_cfg = build_server_config(&identity, pinned)?;
+    let tls_cfg = build_server_config_live(&identity, &pinned_store)?;
     let acceptor = TlsAcceptor::from(tls_cfg);
     let listener = TcpListener::bind(&args.listen)
         .await
         .with_context(|| format!("bind mTLS listener on {}", args.listen))?;
+    let actual_port = listener.local_addr()?.port();
+    let local_routes = detect_local_routes(actual_port);
+    let advert_addrs: Vec<String> = if local_routes.is_empty() {
+        vec![format!("127.0.0.1:{actual_port}")]
+    } else {
+        local_routes.iter().map(|r| r.endpoint.clone()).collect()
+    };
 
     let db_path = state_dir.join("hostd.sqlite");
     let store = VeltermStore::open(&db_path)?;
@@ -105,12 +126,31 @@ async fn run(args: Args) -> Result<()> {
         .collect();
 
     println!(
-        "velterm-hostd listening on {} | host_id={} | node_id={} | accounts={}",
+        "velterm-hostd listening on {} | host_id={} | node_id={} | room={} | pinned_clients={} | accounts={}",
         args.listen,
         args.host_id,
         identity.node_id.to_canonical(),
+        &room_id[..12],
+        pinned_store.len(),
         acct_count
     );
+
+    // Broadcast ClusterKey-blinded LAN discovery beacons unless disabled
+    if !args.no_lan_beacon {
+        let ck_b = Arc::clone(&cluster_key);
+        let nid_b = identity.node_id;
+        let hname_b = args.host_id.clone();
+        tokio::spawn(async move {
+            let _ = run_lan_beacon_broadcaster(
+                ck_b,
+                nid_b,
+                hname_b,
+                actual_port,
+                default_discovery_port(),
+            )
+            .await;
+        });
+    }
 
     let state = Arc::new(HostState {
         host_id: args.host_id.clone(),
@@ -120,18 +160,16 @@ async fn run(args: Args) -> Result<()> {
         vault_blob: Mutex::new(None),
     });
 
-    // Optional one-shot SPAKE2 pairing room (--pair --relay ws://...)
+    // Optional one-shot SPAKE2 pairing room (--pair --relay ws://...) with live client pinning
     if args.pair {
         if let Some(ref relay_url) = args.relay {
-            let ck = load_or_generate_cluster_key(&state_dir)?;
             let code = generate_pairing_code();
-            let addrs = vec![args.listen.clone()];
             let qr_uri = build_pairing_qr_uri(
                 &identity.node_id,
                 &args.host_id,
                 &code,
                 Some(relay_url),
-                &addrs,
+                &advert_addrs,
             );
             println!("=== Velterm SPAKE2 Pairing Ready ===");
             println!("Code:   {code}");
@@ -141,13 +179,14 @@ async fn run(args: Args) -> Result<()> {
                 node_id: identity.node_id,
                 name: args.host_id.clone(),
                 role: PeerRole::Peer,
-                addrs,
-                cluster_key_hex: Some(ck.to_hex()),
+                addrs: advert_addrs.clone(),
+                cluster_key_hex: Some(cluster_key.to_hex()),
                 relay_url: Some(relay_url.clone()),
                 relay_token: args.relay_token.clone(),
             };
             let r_url = relay_url.clone();
             let r_tok = args.relay_token.clone();
+            let pinned_pair = pinned_store.clone();
             tokio::spawn(async move {
                 match run_spake2_pairing(
                     &r_url,
@@ -159,11 +198,14 @@ async fn run(args: Args) -> Result<()> {
                 )
                 .await
                 {
-                    Ok(peer) => println!(
-                        "Paired client `{}` ({}) successfully!",
-                        peer.name,
-                        peer.node_id.to_canonical()
-                    ),
+                    Ok(peer) => {
+                        let _ = pinned_pair.pin(peer.node_id);
+                        println!(
+                            "Paired & live-pinned client `{}` ({}) successfully!",
+                            peer.name,
+                            peer.node_id.to_canonical()
+                        );
+                    }
                     Err(e) => eprintln!("SPAKE2 pairing ended: {e}"),
                 }
             });
@@ -172,13 +214,20 @@ async fn run(args: Args) -> Result<()> {
         }
     }
 
-    // Optional blind fallback relay listener (for NATted/headless workstations)
+    // Optional blind fallback relay listener + encrypted Tier 1 endpoint directory publication
     if let Some(relay_url) = args.relay {
         let acc_relay = acceptor.clone();
         let st_relay = Arc::clone(&state);
         let id_relay = Arc::clone(&identity);
         let tok_relay = args.relay_token.clone();
-        let room = args.cluster_room.clone();
+        let room = room_id.clone();
+        let dir_blob = seal_host_endpoint_record(
+            &identity,
+            &cluster_key,
+            &args.host_id,
+            advert_addrs.clone(),
+        )
+        .ok();
         println!("velterm-hostd registering blind fallback relay at {relay_url}");
         tokio::spawn(async move {
             loop {
@@ -189,6 +238,7 @@ async fn run(args: Args) -> Result<()> {
                     tok_relay.clone(),
                     Arc::clone(&id_relay),
                     room.clone(),
+                    dir_blob.clone(),
                     move |duplex| {
                         let acc_c = acc.clone();
                         let st_c = Arc::clone(&st);

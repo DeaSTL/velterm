@@ -2,6 +2,8 @@
 //! E2EE Account Vault sync, and remote OAuth callback forwarding for Velterm v2.
 
 pub mod client;
+pub mod lan;
+pub mod manager;
 pub mod oauth_capture;
 pub mod pair;
 pub mod racer;

@@ -1,15 +1,15 @@
-//! Off-thread Tokio SDK + Multi-Account Auth/Quota/CRUD + Git checkpoint + SQLite WAL
-//! + 1:N P2P/Blind-Relay worker bridged to Vellum's `Reactor` via `WakerSender` (0.0 idle wakeups).
+//! Off-thread Tokio SDK, multi-account auth/quota/CRUD, Git checkpoints, SQLite WAL,
+//! resilient 1:N P2P/blind-relay `HostConnectionManager`, and LAN auto-discovery worker
+//! bridged to Vellum's `Reactor` via `WakerSender` (0.0 idle wakeups/sec).
 
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::str::FromStr;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 use tokio::sync::mpsc as tokio_mpsc;
 use vellum::waker::WakerSender;
-use velterm_core::mesh::{ClusterKey, NodeId, PairingBundle, PeerRole};
+use velterm_core::mesh::{ClusterKey, PairingBundle, PeerRole};
 use velterm_core::model::DiffFile;
 use velterm_harness::accounts::{
     IsolatedAccount, accounts_config_path, add_isolated_account_at, isolated_accounts_root,
@@ -28,11 +28,14 @@ use velterm_harness::{
     QuotaWindow, RuntimeReply, SwitchStrategy, TurnOutcome, TurnRequest, open_session_for_account,
     plan_account_switch,
 };
-use velterm_p2p::client::{HostClient, RemoteHostHandle};
+use velterm_p2p::lan::{
+    classify_endpoint, default_discovery_port, run_lan_beacon_listener, DiscoveredLanHost,
+};
+use velterm_p2p::manager::{
+    ConnPhase, HostManagerEvent, ManagedHostHandle, spawn_host_manager,
+};
 use velterm_p2p::oauth_capture::{bind_local_callback, wait_for_callback};
 use velterm_p2p::pair::run_spake2_pairing;
-use velterm_p2p::racer::race_routes;
-use velterm_p2p::relay::dial_blind_relay;
 use velterm_p2p::tls::DeviceIdentity;
 use velterm_p2p::vault::{
     AccountVault, build_vault_from_specs, load_or_generate_cluster_key, merge_vault_into_registry,
@@ -41,8 +44,6 @@ use velterm_p2p::{
     HostProfile, HostRequest, HostResponse, HostRoute, RouteKind, hosts_config_path, load_hosts,
     save_hosts,
 };
-
-const DEFAULT_CLUSTER_ROOM: &str = "0123456789abcdef0123456789abcdef";
 
 #[derive(Debug, Clone)]
 pub struct HydratedThread {
@@ -55,9 +56,13 @@ pub struct HydratedThread {
 pub struct HostStatus {
     pub host_id: String,
     pub label: String,
+    pub node_id: String,
     pub route_label: String,
+    pub endpoint: Option<String>,
     pub rtt_ms: f32,
     pub online: bool,
+    pub reconnecting: bool,
+    pub reconnects: u32,
     pub accent_rgba: u32,
 }
 
@@ -154,6 +159,9 @@ pub enum RuntimeCmd {
         endpoint: String,
         node_id: String,
     },
+    ReconnectHost {
+        host_id: String,
+    },
     PairHost {
         code: String,
         relay_url: String,
@@ -173,6 +181,10 @@ pub enum RuntimeCmd {
 /// Events delivered back to the UI thread, always followed by `WakerSender::wake()`.
 #[derive(Debug)]
 pub enum RuntimeEvent {
+    LocalIdentity {
+        node_id: String,
+        cluster_room: String,
+    },
     AccountsReady(Vec<AccountDescriptor>),
     AccountAuthUpdated {
         account_id: String,
@@ -222,7 +234,7 @@ pub enum RuntimeEvent {
     },
 }
 
-type RemoteMap = Arc<tokio::sync::Mutex<HashMap<String, RemoteHostHandle>>>;
+type RemoteMap = Arc<tokio::sync::Mutex<HashMap<String, ManagedHostHandle>>>;
 type LocalAccountsMap = Arc<tokio::sync::Mutex<HashMap<String, IsolatedAccount>>>;
 
 pub struct SdkRuntime {
@@ -268,6 +280,13 @@ impl SdkRuntime {
                         load_or_generate_cluster_key(&state_dir)
                             .unwrap_or_else(|_| ClusterKey::generate()),
                     );
+                    if let Some(ref dev_id) = *identity {
+                        emit(RuntimeEvent::LocalIdentity {
+                            node_id: dev_id.node_id.to_canonical(),
+                            cluster_room: cluster_key.room_id(),
+                        });
+                    }
+
                     let remote_hosts: RemoteMap = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
 
                     // 1. Hydrate persisted SQLite WAL threads + replayed events + checkpoints
@@ -291,7 +310,7 @@ impl SdkRuntime {
                         }
                     }
 
-                    // 2. Load persistent ~/.config/velterm-v2/accounts.json & run REAL auth + quota probes
+                    // 2. Load persistent ~/.config/velterm-v2/accounts.json & run REAL auth + quota + model probes
                     let accounts_vec = load_or_init_accounts("local");
                     let accounts: LocalAccountsMap = Arc::new(tokio::sync::Mutex::new(
                         accounts_vec
@@ -304,22 +323,140 @@ impl SdkRuntime {
                     ));
                     spawn_account_probes(accounts_vec, ev_tx.clone(), waker.clone());
 
-                    // 3. Load pinned 1:N P2P hosts from ~/.config/velterm-v2/hosts.json & connect
+                    // 3. Central HostConnectionManager event bridge
+                    let (mgr_ev_tx, mut mgr_ev_rx) =
+                        tokio_mpsc::unbounded_channel::<HostManagerEvent>();
+                    {
+                        let ev_tx_m = ev_tx.clone();
+                        let w_m = waker.clone();
+                        let ck_m = Arc::clone(&cluster_key);
+                        let la_m = Arc::clone(&accounts);
+                        tokio::spawn(async move {
+                            let mut last_thread_by_host: HashMap<String, String> = HashMap::new();
+                            while let Some(mev) = mgr_ev_rx.recv().await {
+                                match mev {
+                                    HostManagerEvent::LinkChanged(st) => {
+                                        let online = st.phase == ConnPhase::Connected;
+                                        let reconnecting = matches!(
+                                            st.phase,
+                                            ConnPhase::Connecting | ConnPhase::Reconnecting { .. }
+                                        );
+                                        let _ = ev_tx_m.send(RuntimeEvent::HostRouteStatus(
+                                            HostStatus {
+                                                host_id: st.host_id,
+                                                label: st.label,
+                                                node_id: st.node_id,
+                                                route_label: st.route_label,
+                                                endpoint: st.endpoint,
+                                                rtt_ms: st.rtt_ms,
+                                                online,
+                                                reconnecting,
+                                                reconnects: st.reconnects,
+                                                accent_rgba: st.accent_rgba,
+                                            },
+                                        ));
+                                        w_m.wake();
+                                    }
+                                    HostManagerEvent::Response { host_id, response } => {
+                                        handle_remote_host_response(
+                                            &host_id,
+                                            response,
+                                            &mut last_thread_by_host,
+                                            &ck_m,
+                                            &la_m,
+                                            &ev_tx_m,
+                                            &w_m,
+                                        )
+                                        .await;
+                                    }
+                                }
+                            }
+                        });
+                    }
+
+                    // 4. Load pinned 1:N P2P hosts from ~/.config/velterm-v2/hosts.json & start resilient managers
                     let hosts_cfg_path = hosts_config_path();
                     let hosts_list = Arc::new(tokio::sync::Mutex::new(load_hosts(&hosts_cfg_path)));
-                    {
+                    if let Some(ref dev_id) = *identity {
+                        let dev_arc = Arc::new(DeviceIdentity {
+                            node_id: dev_id.node_id,
+                            cert_der: dev_id.cert_der.clone(),
+                            key_der_bytes: dev_id.key_der_bytes.clone(),
+                        });
                         let initial_hosts = hosts_list.lock().await.clone();
                         for hp in initial_hosts {
-                            spawn_host_connector(
-                                hp,
-                                Arc::clone(&identity),
+                            let h = spawn_host_manager(
+                                hp.clone(),
+                                Arc::clone(&dev_arc),
                                 Arc::clone(&cluster_key),
-                                Arc::clone(&accounts),
-                                Arc::clone(&remote_hosts),
-                                ev_tx.clone(),
-                                waker.clone(),
+                                None,
+                                mgr_ev_tx.clone(),
                             );
+                            remote_hosts.lock().await.insert(hp.host_id, h);
                         }
+
+                        // 5. Auto-discover ClusterKey-authenticated LAN hosts via UDP multicast beacons
+                        let (lan_tx, mut lan_rx) =
+                            tokio_mpsc::unbounded_channel::<DiscoveredLanHost>();
+                        let ck_lan = Arc::clone(&cluster_key);
+                        let self_nid = dev_arc.node_id;
+                        tokio::spawn(async move {
+                            let _ = run_lan_beacon_listener(
+                                ck_lan,
+                                self_nid,
+                                default_discovery_port(),
+                                lan_tx,
+                            )
+                            .await;
+                        });
+                        let remotes_lan = Arc::clone(&remote_hosts);
+                        let hosts_lan = Arc::clone(&hosts_list);
+                        let dev_lan = Arc::clone(&dev_arc);
+                        let ck_lan2 = Arc::clone(&cluster_key);
+                        let mgr_tx_lan = mgr_ev_tx.clone();
+                        let ev_tx_lan = ev_tx.clone();
+                        let w_lan = waker.clone();
+                        tokio::spawn(async move {
+                            while let Some(disc) = lan_rx.recv().await {
+                                let route = HostRoute {
+                                    kind: disc.route_kind,
+                                    endpoint: disc.endpoint.clone(),
+                                };
+                                if let Some(existing) =
+                                    remotes_lan.lock().await.get(&disc.host_id).cloned()
+                                {
+                                    existing.add_routes(vec![route]);
+                                    continue;
+                                }
+                                let hp = HostProfile {
+                                    host_id: disc.host_id.clone(),
+                                    label: disc.host_id.clone(),
+                                    node_id: disc.node_id.to_canonical(),
+                                    routes: vec![route],
+                                    accent_rgba: 0x4ade_80ff,
+                                };
+                                hosts_lan.lock().await.push(hp.clone());
+                                let handle = spawn_host_manager(
+                                    hp,
+                                    Arc::clone(&dev_lan),
+                                    Arc::clone(&ck_lan2),
+                                    None,
+                                    mgr_tx_lan.clone(),
+                                );
+                                remotes_lan
+                                    .lock()
+                                    .await
+                                    .insert(disc.host_id.clone(), handle);
+                                let _ = ev_tx_lan.send(RuntimeEvent::Notice {
+                                    text: format!(
+                                        "Auto-discovered LAN host `{}` ({})",
+                                        disc.host_id, disc.endpoint
+                                    ),
+                                    is_error: false,
+                                });
+                                w_lan.wake();
+                            }
+                        });
                     }
 
                     type SessionMap = Arc<
@@ -353,6 +490,15 @@ impl SdkRuntime {
                                     && let Ok(guard) = db.lock()
                                 {
                                     let _ = guard.rename_thread(&thread_id, &title);
+                                }
+                            }
+                            RuntimeCmd::ReconnectHost { host_id } => {
+                                if let Some(h) = remote_hosts.lock().await.get(&host_id).cloned() {
+                                    h.force_reconnect();
+                                    emit(RuntimeEvent::Notice {
+                                        text: format!("Reconnecting `{host_id}`..."),
+                                        is_error: false,
+                                    });
                                 }
                             }
                             RuntimeCmd::CreateAccount {
@@ -583,7 +729,7 @@ impl SdkRuntime {
                                 let list: Vec<IsolatedAccount> =
                                     accounts.lock().await.values().cloned().collect();
                                 spawn_account_probes(list, ev_tx.clone(), waker.clone());
-                                let remotes: Vec<RemoteHostHandle> =
+                                let remotes: Vec<ManagedHostHandle> =
                                     remote_hosts.lock().await.values().cloned().collect();
                                 for h in remotes {
                                     let _ = h.send(HostRequest::ListAccounts);
@@ -604,7 +750,6 @@ impl SdkRuntime {
                                 permission_mode,
                                 resume_native_id,
                             } => {
-                                // Persist user prompt in SQLite WAL for complete hydration
                                 if let Some(ref db) = store
                                     && let Ok(guard) = db.lock()
                                 {
@@ -1034,23 +1179,7 @@ impl SdkRuntime {
                                 endpoint,
                                 node_id,
                             } => {
-                                let kind = if endpoint.starts_with("ws://")
-                                    || endpoint.starts_with("wss://")
-                                {
-                                    RouteKind::BlindRelay
-                                } else if endpoint.starts_with("127.0.0.1")
-                                    || endpoint.starts_with("localhost")
-                                {
-                                    RouteKind::Loopback
-                                } else if endpoint.starts_with("100.") {
-                                    RouteKind::TailscaleMtls
-                                } else if endpoint.starts_with("192.168.")
-                                    || endpoint.starts_with("10.")
-                                {
-                                    RouteKind::LanMtls
-                                } else {
-                                    RouteKind::PublicMtls
-                                };
+                                let kind = classify_endpoint(&endpoint);
                                 let host_id = label.to_ascii_lowercase().replace(' ', "-");
                                 let hp = HostProfile {
                                     host_id: host_id.clone(),
@@ -1064,27 +1193,36 @@ impl SdkRuntime {
                                 list.push(hp.clone());
                                 let _ = save_hosts(&hosts_cfg_path, &list);
                                 drop(list);
+                                if let Some(old) = remote_hosts.lock().await.remove(&host_id) {
+                                    old.shutdown();
+                                }
+                                if let Some(ref dev_id) = *identity {
+                                    let dev_arc = Arc::new(DeviceIdentity {
+                                        node_id: dev_id.node_id,
+                                        cert_der: dev_id.cert_der.clone(),
+                                        key_der_bytes: dev_id.key_der_bytes.clone(),
+                                    });
+                                    let h = spawn_host_manager(
+                                        hp,
+                                        dev_arc,
+                                        Arc::clone(&cluster_key),
+                                        None,
+                                        mgr_ev_tx.clone(),
+                                    );
+                                    remote_hosts.lock().await.insert(host_id, h);
+                                }
                                 emit(RuntimeEvent::Notice {
                                     text: format!("Pinned P2P host `{label}` — racing routes..."),
                                     is_error: false,
                                 });
-                                spawn_host_connector(
-                                    hp,
-                                    Arc::clone(&identity),
-                                    Arc::clone(&cluster_key),
-                                    Arc::clone(&accounts),
-                                    Arc::clone(&remote_hosts),
-                                    ev_tx.clone(),
-                                    waker.clone(),
-                                );
                             }
                             RuntimeCmd::PairHost { code, relay_url } => {
                                 let id_opt = Arc::clone(&identity);
                                 let hosts_list_p = Arc::clone(&hosts_list);
                                 let hosts_cfg_p = hosts_cfg_path.clone();
                                 let state_dir_p = state_dir.clone();
-                                let accts_p = Arc::clone(&accounts);
                                 let remotes_p = Arc::clone(&remote_hosts);
+                                let mgr_tx_p = mgr_ev_tx.clone();
                                 let ck_p = Arc::clone(&cluster_key);
                                 let ev_tx_p = ev_tx.clone();
                                 let w_p = waker.clone();
@@ -1116,29 +1254,24 @@ impl SdkRuntime {
                                     .await
                                     {
                                         Ok(peer) => {
-                                            if let Some(ref ck_hex) = peer.cluster_key_hex
-                                                && ClusterKey::from_hex(ck_hex).is_ok()
+                                            let active_ck = if let Some(ref ck_hex) =
+                                                peer.cluster_key_hex
+                                                && let Ok(parsed) = ClusterKey::from_hex(ck_hex)
                                             {
                                                 let ck_path = state_dir_p.join("cluster.key");
-                                                let _ = std::fs::write(&ck_path, format!("{ck_hex}\n"));
-                                            }
+                                                let _ = std::fs::write(
+                                                    &ck_path,
+                                                    format!("{ck_hex}\n"),
+                                                );
+                                                Arc::new(parsed)
+                                            } else {
+                                                ck_p
+                                            };
                                             let mut routes: Vec<HostRoute> = peer
                                                 .addrs
                                                 .iter()
                                                 .map(|ep| HostRoute {
-                                                    kind: if ep.starts_with("127.0.0.1")
-                                                        || ep.starts_with("localhost")
-                                                    {
-                                                        RouteKind::Loopback
-                                                    } else if ep.starts_with("100.") {
-                                                        RouteKind::TailscaleMtls
-                                                    } else if ep.starts_with("192.168.")
-                                                        || ep.starts_with("10.")
-                                                    {
-                                                        RouteKind::LanMtls
-                                                    } else {
-                                                        RouteKind::PublicMtls
-                                                    },
+                                                    kind: classify_endpoint(ep),
                                                     endpoint: ep.clone(),
                                                 })
                                                 .collect();
@@ -1161,6 +1294,22 @@ impl SdkRuntime {
                                                 list.push(hp.clone());
                                                 let _ = save_hosts(&hosts_cfg_p, &list);
                                             }
+                                            if let Some(old) = remotes_p.lock().await.remove(&hid) {
+                                                old.shutdown();
+                                            }
+                                            let dev_arc = Arc::new(DeviceIdentity {
+                                                node_id: dev_id.node_id,
+                                                cert_der: dev_id.cert_der.clone(),
+                                                key_der_bytes: dev_id.key_der_bytes.clone(),
+                                            });
+                                            let h = spawn_host_manager(
+                                                hp,
+                                                dev_arc,
+                                                active_ck,
+                                                peer.relay_token,
+                                                mgr_tx_p,
+                                            );
+                                            remotes_p.lock().await.insert(hid, h);
                                             let _ = ev_tx_p.send(RuntimeEvent::Notice {
                                                 text: format!(
                                                     "Paired host `{}` via SPAKE2 — connecting mTLS...",
@@ -1169,15 +1318,6 @@ impl SdkRuntime {
                                                 is_error: false,
                                             });
                                             w_p.wake();
-                                            spawn_host_connector(
-                                                hp,
-                                                id_opt,
-                                                ck_p,
-                                                accts_p,
-                                                remotes_p,
-                                                ev_tx_p,
-                                                w_p,
-                                            );
                                         }
                                         Err(e) => {
                                             let _ = ev_tx_p.send(RuntimeEvent::Notice {
@@ -1282,7 +1422,7 @@ impl SdkRuntime {
                                         waker.wake();
                                         return;
                                     };
-                                    let handles: Vec<RemoteHostHandle> =
+                                    let handles: Vec<ManagedHostHandle> =
                                         remote_hosts.lock().await.values().cloned().collect();
                                     let mut pushed = 0usize;
                                     for h in &handles {
@@ -1396,6 +1536,104 @@ impl SdkRuntime {
     }
 }
 
+async fn handle_remote_host_response(
+    hid: &str,
+    resp: HostResponse,
+    last_thread_by_host: &mut HashMap<String, String>,
+    ck: &Arc<ClusterKey>,
+    local_accounts: &LocalAccountsMap,
+    ev_tx: &mpsc::Sender<RuntimeEvent>,
+    waker: &WakerSender,
+) {
+    match resp {
+        HostResponse::Accounts { accounts } => {
+            let _ = ev_tx.send(RuntimeEvent::RemoteAccountsReady {
+                host_id: hid.to_owned(),
+                accounts,
+            });
+            waker.wake();
+        }
+        HostResponse::Threads { threads, .. } => {
+            let _ = ev_tx.send(RuntimeEvent::RemoteThreadsReady {
+                host_id: hid.to_owned(),
+                threads,
+            });
+            waker.wake();
+        }
+        HostResponse::EventDelta {
+            thread_id, event, ..
+        } => {
+            last_thread_by_host.insert(hid.to_owned(), thread_id.clone());
+            let _ = ev_tx.send(RuntimeEvent::HarnessEvent { thread_id, event });
+            waker.wake();
+        }
+        HostResponse::Checkpoint { thread_id, record } => {
+            let _ = ev_tx.send(RuntimeEvent::CheckpointCaptured { thread_id, record });
+            waker.wake();
+        }
+        HostResponse::Diff { files } => {
+            if let Some(tid) = last_thread_by_host.get(hid).cloned() {
+                let _ = ev_tx.send(RuntimeEvent::DiffLoaded {
+                    thread_id: tid,
+                    files,
+                });
+                waker.wake();
+            }
+        }
+        HostResponse::VaultBlob {
+            ciphertext_b64: Some(ct),
+        } => {
+            if let Ok(vault) = AccountVault::open_b64(&ct, ck)
+                && let Ok(added) = merge_vault_into_registry(
+                    &vault,
+                    "local",
+                    &accounts_config_path(),
+                    &isolated_accounts_root(),
+                )
+                && added > 0
+            {
+                let reloaded = load_or_init_accounts("local");
+                let mut g = local_accounts.lock().await;
+                g.clear();
+                for a in &reloaded {
+                    g.insert(a.descriptor.account_id.clone(), a.clone());
+                }
+                drop(g);
+                let _ = ev_tx.send(RuntimeEvent::AccountsReady(
+                    reloaded.iter().map(|a| a.descriptor.clone()).collect(),
+                ));
+                let _ = ev_tx.send(RuntimeEvent::Notice {
+                    text: format!("Merged {added} new account(s) from E2EE Vault"),
+                    is_error: false,
+                });
+                waker.wake();
+                spawn_account_probes(reloaded, ev_tx.clone(), waker.clone());
+            }
+        }
+        HostResponse::Ok { message } => {
+            if message.contains("Signed") || message.contains("Cleared") {
+                let _ = ev_tx.send(RuntimeEvent::Notice {
+                    text: format!("[{hid}] {message}"),
+                    is_error: false,
+                });
+                waker.wake();
+            }
+        }
+        HostResponse::Error { message } => {
+            let _ = ev_tx.send(RuntimeEvent::Notice {
+                text: format!("[{hid}] {message}"),
+                is_error: true,
+            });
+            waker.wake();
+        }
+        HostResponse::Pong { .. }
+        | HostResponse::VaultBlob {
+            ciphertext_b64: None,
+        }
+        | HostResponse::SnapshotRequired { .. } => {}
+    }
+}
+
 fn spawn_account_probes(
     list: Vec<IsolatedAccount>,
     ev_tx: mpsc::Sender<RuntimeEvent>,
@@ -1433,194 +1671,4 @@ fn spawn_account_probes(
             }
         });
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn spawn_host_connector(
-    hp: HostProfile,
-    identity: Arc<Option<DeviceIdentity>>,
-    cluster_key: Arc<ClusterKey>,
-    local_accounts: LocalAccountsMap,
-    remote_hosts: RemoteMap,
-    ev_tx: mpsc::Sender<RuntimeEvent>,
-    waker: WakerSender,
-) {
-    tokio::spawn(async move {
-        let won = race_routes(&hp.routes).await;
-        let Some(w) = won else {
-            let _ = ev_tx.send(RuntimeEvent::HostRouteStatus(HostStatus {
-                host_id: hp.host_id,
-                label: hp.label,
-                route_label: "Offline".to_owned(),
-                rtt_ms: 0.0,
-                online: false,
-                accent_rgba: hp.accent_rgba,
-            }));
-            waker.wake();
-            return;
-        };
-
-        let mut verified_label = w.route.kind.short_label().to_owned();
-        if let Some(ref id) = *identity {
-            let session_opt: Option<(
-                RemoteHostHandle,
-                tokio_mpsc::UnboundedReceiver<HostResponse>,
-            )> = if w.route.kind == RouteKind::BlindRelay {
-                if let Ok(target_nid) = NodeId::from_str(&hp.node_id)
-                    && let Ok(duplex) = dial_blind_relay(
-                        &w.route.endpoint,
-                        None,
-                        id,
-                        DEFAULT_CLUSTER_ROOM,
-                        target_nid,
-                        Duration::from_secs(4),
-                    )
-                    .await
-                    && let Ok(cli) = HostClient::connect_over_io(
-                        duplex,
-                        &hp.node_id,
-                        id,
-                        Duration::from_secs(4),
-                    )
-                    .await
-                {
-                    Some(cli.into_session())
-                } else {
-                    None
-                }
-            } else {
-                HostClient::connect(&w.route.endpoint, &hp.node_id, id, Duration::from_secs(3))
-                    .await
-                    .ok()
-                    .map(HostClient::into_session)
-            };
-
-            if let Some((handle, mut resp_rx)) = session_opt {
-                verified_label = format!("{} (mTLS)", w.route.kind.short_label());
-                remote_hosts
-                    .lock()
-                    .await
-                    .insert(hp.host_id.clone(), handle.clone());
-                let _ = handle.send(HostRequest::Ping);
-                let _ = handle.send(HostRequest::ListAccounts);
-                let _ = handle.send(HostRequest::ListThreads);
-
-                let hid = hp.host_id.clone();
-                let ev_tx_s = ev_tx.clone();
-                let w_s = waker.clone();
-                let ck_s = Arc::clone(&cluster_key);
-                let la_s = Arc::clone(&local_accounts);
-                tokio::spawn(async move {
-                    let mut last_thread_id = String::new();
-                    while let Some(resp) = resp_rx.recv().await {
-                        match resp {
-                            HostResponse::Accounts { accounts } => {
-                                let _ = ev_tx_s.send(RuntimeEvent::RemoteAccountsReady {
-                                    host_id: hid.clone(),
-                                    accounts,
-                                });
-                                w_s.wake();
-                            }
-                            HostResponse::Threads { threads, .. } => {
-                                let _ = ev_tx_s.send(RuntimeEvent::RemoteThreadsReady {
-                                    host_id: hid.clone(),
-                                    threads,
-                                });
-                                w_s.wake();
-                            }
-                            HostResponse::EventDelta {
-                                thread_id, event, ..
-                            } => {
-                                last_thread_id = thread_id.clone();
-                                let _ = ev_tx_s.send(RuntimeEvent::HarnessEvent {
-                                    thread_id,
-                                    event,
-                                });
-                                w_s.wake();
-                            }
-                            HostResponse::Checkpoint { thread_id, record } => {
-                                let _ = ev_tx_s.send(RuntimeEvent::CheckpointCaptured {
-                                    thread_id,
-                                    record,
-                                });
-                                w_s.wake();
-                            }
-                            HostResponse::Diff { files } => {
-                                if !last_thread_id.is_empty() {
-                                    let _ = ev_tx_s.send(RuntimeEvent::DiffLoaded {
-                                        thread_id: last_thread_id.clone(),
-                                        files,
-                                    });
-                                    w_s.wake();
-                                }
-                            }
-                            HostResponse::VaultBlob {
-                                ciphertext_b64: Some(ct),
-                            } => {
-                                if let Ok(vault) = AccountVault::open_b64(&ct, &ck_s)
-                                    && let Ok(added) = merge_vault_into_registry(
-                                        &vault,
-                                        "local",
-                                        &accounts_config_path(),
-                                        &isolated_accounts_root(),
-                                    )
-                                    && added > 0
-                                {
-                                    let reloaded = load_or_init_accounts("local");
-                                    let mut g = la_s.lock().await;
-                                    g.clear();
-                                    for a in &reloaded {
-                                        g.insert(a.descriptor.account_id.clone(), a.clone());
-                                    }
-                                    drop(g);
-                                    let _ = ev_tx_s.send(RuntimeEvent::AccountsReady(
-                                        reloaded.iter().map(|a| a.descriptor.clone()).collect(),
-                                    ));
-                                    let _ = ev_tx_s.send(RuntimeEvent::Notice {
-                                        text: format!(
-                                            "Merged {added} new account(s) from E2EE Vault"
-                                        ),
-                                        is_error: false,
-                                    });
-                                    w_s.wake();
-                                    spawn_account_probes(reloaded, ev_tx_s.clone(), w_s.clone());
-                                }
-                            }
-                            HostResponse::Ok { message } => {
-                                if message.contains("Signed") || message.contains("Cleared") {
-                                    let _ = ev_tx_s.send(RuntimeEvent::Notice {
-                                        text: format!("[{hid}] {message}"),
-                                        is_error: false,
-                                    });
-                                    w_s.wake();
-                                }
-                            }
-                            HostResponse::Error { message } => {
-                                let _ = ev_tx_s.send(RuntimeEvent::Notice {
-                                    text: format!("[{hid}] {message}"),
-                                    is_error: true,
-                                });
-                                w_s.wake();
-                            }
-                            HostResponse::Pong { .. }
-                            | HostResponse::VaultBlob {
-                                ciphertext_b64: None,
-                            }
-                            | HostResponse::SnapshotRequired { .. } => {}
-                        }
-                    }
-                });
-            }
-        }
-
-        let _ = ev_tx.send(RuntimeEvent::HostRouteStatus(HostStatus {
-            host_id: hp.host_id,
-            label: hp.label,
-            route_label: verified_label,
-            rtt_ms: w.rtt_ms,
-            online: true,
-            accent_rgba: hp.accent_rgba,
-        }));
-        waker.wake();
-    });
 }

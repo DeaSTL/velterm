@@ -45,14 +45,28 @@ impl Dimensions for PtyDims {
 
 struct SharedTerm {
     term: Term<VoidListener>,
+    proc: Processor<StdSyncHandler>,
     cols: u16,
     rows: u16,
     exited: bool,
 }
 
+type RemoteInputFn = Box<dyn Fn(&[u8])>;
+type RemoteResizeFn = Box<dyn Fn(u16, u16)>;
+
+enum PtyBackend {
+    Local {
+        master_fd: RawFd,
+        child_pid: libc::pid_t,
+    },
+    Remote {
+        on_input: RemoteInputFn,
+        on_resize: RemoteResizeFn,
+    },
+}
+
 pub struct EmbeddedPty {
-    master_fd: RawFd,
-    child_pid: libc::pid_t,
+    backend: PtyBackend,
     shared: Arc<Mutex<SharedTerm>>,
 }
 
@@ -148,6 +162,7 @@ impl EmbeddedPty {
         let term = Term::new(cfg, &dims, VoidListener);
         let shared = Arc::new(Mutex::new(SharedTerm {
             term,
+            proc: Processor::new(),
             cols,
             rows,
             exited: false,
@@ -157,7 +172,6 @@ impl EmbeddedPty {
         let _ = std::thread::Builder::new()
             .name("velterm-v2-pty".to_owned())
             .spawn(move || {
-                let mut proc: Processor<StdSyncHandler> = Processor::new();
                 let mut buf = [0u8; 16 * 1024];
                 loop {
                     let n = unsafe {
@@ -171,29 +185,81 @@ impl EmbeddedPty {
                         break;
                     }
                     if let Ok(mut g) = shared_bg.lock() {
-                        proc.advance(&mut g.term, &buf[..n as usize]);
+                        let SharedTerm { term, proc, .. } = &mut *g;
+                        proc.advance(term, &buf[..n as usize]);
                     }
                     waker.wake();
                 }
             });
 
         Ok(Self {
-            master_fd: master,
-            child_pid: pid,
+            backend: PtyBackend::Local {
+                master_fd: master,
+                child_pid: pid,
+            },
             shared,
         })
+    }
+
+    /// Creates a remote VT100 terminal backed by a `velterm-hostd` mTLS PTY stream.
+    pub fn new_remote<FI, FR>(cols: u16, rows: u16, on_input: FI, on_resize: FR) -> Self
+    where
+        FI: Fn(&[u8]) + 'static,
+        FR: Fn(u16, u16) + 'static,
+    {
+        let cols = cols.max(20);
+        let rows = rows.max(4);
+        let cfg = Config {
+            scrolling_history: SCROLLBACK_LINES,
+            ..Config::default()
+        };
+        let dims = PtyDims {
+            cols: cols as usize,
+            rows: rows as usize,
+        };
+        let term = Term::new(cfg, &dims, VoidListener);
+        Self {
+            backend: PtyBackend::Remote {
+                on_input: Box::new(on_input),
+                on_resize: Box::new(on_resize),
+            },
+            shared: Arc::new(Mutex::new(SharedTerm {
+                term,
+                proc: Processor::new(),
+                cols,
+                rows,
+                exited: false,
+            })),
+        }
+    }
+
+    /// Feeds raw VT100 output bytes received from a remote `velterm-hostd` PTY.
+    pub fn feed_remote_bytes(&self, bytes: &[u8]) {
+        if let Ok(mut g) = self.shared.lock() {
+            let SharedTerm { term, proc, .. } = &mut *g;
+            proc.advance(term, bytes);
+        }
+    }
+
+    pub fn mark_remote_exited(&self) {
+        if let Ok(mut g) = self.shared.lock() {
+            g.exited = true;
+        }
     }
 
     pub fn write_bytes(&self, data: &[u8]) {
         if data.is_empty() {
             return;
         }
-        unsafe {
-            let _ = libc::write(
-                self.master_fd,
-                data.as_ptr().cast::<libc::c_void>(),
-                data.len(),
-            );
+        match &self.backend {
+            PtyBackend::Local { master_fd, .. } => unsafe {
+                let _ = libc::write(
+                    *master_fd,
+                    data.as_ptr().cast::<libc::c_void>(),
+                    data.len(),
+                );
+            },
+            PtyBackend::Remote { on_input, .. } => on_input(data),
         }
     }
 
@@ -247,17 +313,22 @@ impl EmbeddedPty {
                 rows: rows as usize,
             });
         }
-        let ws = libc::winsize {
-            ws_row: rows,
-            ws_col: cols,
-            ws_xpixel: 0,
-            ws_ypixel: 0,
-        };
-        unsafe {
-            #[cfg(target_os = "macos")]
-            libc::ioctl(self.master_fd, libc::TIOCSWINSZ as libc::c_ulong, &ws);
-            #[cfg(not(target_os = "macos"))]
-            libc::ioctl(self.master_fd, libc::TIOCSWINSZ, &ws);
+        match &self.backend {
+            PtyBackend::Local { master_fd, .. } => {
+                let ws = libc::winsize {
+                    ws_row: rows,
+                    ws_col: cols,
+                    ws_xpixel: 0,
+                    ws_ypixel: 0,
+                };
+                unsafe {
+                    #[cfg(target_os = "macos")]
+                    libc::ioctl(*master_fd, libc::TIOCSWINSZ as libc::c_ulong, &ws);
+                    #[cfg(not(target_os = "macos"))]
+                    libc::ioctl(*master_fd, libc::TIOCSWINSZ, &ws);
+                }
+            }
+            PtyBackend::Remote { on_resize, .. } => on_resize(cols, rows),
         }
     }
 
@@ -354,12 +425,18 @@ impl EmbeddedPty {
 
 impl Drop for EmbeddedPty {
     fn drop(&mut self) {
-        unsafe {
-            if self.child_pid > 0 {
-                libc::kill(self.child_pid, libc::SIGHUP);
-            }
-            if self.master_fd >= 0 {
-                libc::close(self.master_fd);
+        if let PtyBackend::Local {
+            master_fd,
+            child_pid,
+        } = self.backend
+        {
+            unsafe {
+                if child_pid > 0 {
+                    libc::kill(child_pid, libc::SIGHUP);
+                }
+                if master_fd >= 0 {
+                    libc::close(master_fd);
+                }
             }
         }
     }

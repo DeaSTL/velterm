@@ -4,8 +4,14 @@
 //! zero-trust `velterm-peer` Tier 2 blind WebSocket relay pipes (carrying identical inner
 //! end-to-end TLS 1.3 mTLS) from Vellum desktop (`velterm-v2`) and native iOS (`veltermapp`).
 
+mod pty;
+mod service;
+
 use anyhow::{Context, Result};
-use clap::Parser;
+use base64::Engine;
+use clap::{Parser, Subcommand};
+use pty::RemotePty;
+use service::{ServiceSpec, install_service, print_status, uninstall_service};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::str::FromStr;
@@ -63,6 +69,19 @@ struct Args {
     /// Open a one-time SPAKE2 pairing room on `--relay` and print pairing code + QR URI.
     #[arg(long, default_value_t = false)]
     pair: bool,
+    /// Optional service management subcommand (`install`, `uninstall`, `status`).
+    #[command(subcommand)]
+    command: Option<HostCmd>,
+}
+
+#[derive(Subcommand, Debug)]
+enum HostCmd {
+    /// Install & start `velterm-hostd` as a background user service (launchd on macOS, systemd on Linux).
+    Install,
+    /// Stop and remove the background user service.
+    Uninstall,
+    /// Print local P-256 NodeId, cluster room, pinned clients, service state, and LAN/Tailscale routes.
+    Status,
 }
 
 type SessionMap = Arc<tokio::sync::Mutex<HashMap<String, Arc<Box<dyn HarnessSession>>>>>;
@@ -77,6 +96,39 @@ struct HostState {
 
 fn main() -> Result<()> {
     let args = Args::parse();
+    let state_dir = dirs::state_dir()
+        .or_else(dirs::data_local_dir)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("velterm-v2");
+
+    if let Some(ref cmd) = args.command {
+        return match cmd {
+            HostCmd::Install => {
+                let bin_path = std::env::current_exe().context("resolve velterm-hostd path")?;
+                let spec = ServiceSpec {
+                    bin_path,
+                    listen: args.listen.clone(),
+                    host_id: args.host_id.clone(),
+                    relay: args.relay.clone(),
+                    relay_token: args.relay_token.clone(),
+                    log_path: state_dir.join("hostd.log"),
+                };
+                let path = install_service(&spec)?;
+                println!("Installed velterm-hostd service at {}", path.display());
+                Ok(())
+            }
+            HostCmd::Uninstall => {
+                if uninstall_service()? {
+                    println!("Uninstalled velterm-hostd service.");
+                } else {
+                    println!("velterm-hostd service was not installed.");
+                }
+                Ok(())
+            }
+            HostCmd::Status => print_status(&state_dir),
+        };
+    }
+
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -281,6 +333,7 @@ where
     let (read_half, write_half) = tokio::io::split(stream);
     let writer = Arc::new(tokio::sync::Mutex::new(write_half));
     let mut lines = BufReader::new(read_half).lines();
+    let mut client_ptys: HashMap<String, RemotePty> = HashMap::new();
 
     while let Ok(Some(line)) = lines.next_line().await {
         let trimmed = line.trim();
@@ -691,6 +744,91 @@ where
             HostRequest::ForwardOAuthCallback { account_id, .. } => HostResponse::Ok {
                 message: format!("received forwarded OAuth callback for {account_id}"),
             },
+            HostRequest::PtyOpen {
+                thread_id,
+                cwd,
+                cols,
+                rows,
+            } => {
+                let dir = PathBuf::from(&cwd);
+                let spawn_dir = if dir.is_dir() {
+                    dir
+                } else {
+                    dirs::home_dir().unwrap_or_else(|| PathBuf::from("."))
+                };
+                match RemotePty::spawn(&spawn_dir, cols, rows) {
+                    Ok((pty, mut rx)) => {
+                        client_ptys.insert(thread_id.clone(), pty);
+                        let w_pty = Arc::clone(&writer);
+                        let tid_pty = thread_id.clone();
+                        tokio::spawn(async move {
+                            while let Some(chunk_opt) = rx.recv().await {
+                                match chunk_opt {
+                                    Some(bytes) => {
+                                        let data_b64 = base64::engine::general_purpose::STANDARD
+                                            .encode(&bytes);
+                                        if write_resp(
+                                            &w_pty,
+                                            &HostResponse::PtyData {
+                                                thread_id: tid_pty.clone(),
+                                                data_b64,
+                                            },
+                                        )
+                                        .await
+                                        .is_err()
+                                        {
+                                            break;
+                                        }
+                                    }
+                                    None => {
+                                        let _ = write_resp(
+                                            &w_pty,
+                                            &HostResponse::PtyExited {
+                                                thread_id: tid_pty.clone(),
+                                            },
+                                        )
+                                        .await;
+                                        break;
+                                    }
+                                }
+                            }
+                        });
+                        HostResponse::Ok {
+                            message: format!("pty opened for {thread_id}"),
+                        }
+                    }
+                    Err(e) => HostResponse::Error {
+                        message: format!("pty open failed: {e}"),
+                    },
+                }
+            }
+            HostRequest::PtyInput {
+                thread_id,
+                data_b64,
+            } => {
+                if let Some(pty) = client_ptys.get(&thread_id)
+                    && let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(&data_b64)
+                {
+                    pty.write(&bytes);
+                }
+                continue;
+            }
+            HostRequest::PtyResize {
+                thread_id,
+                cols,
+                rows,
+            } => {
+                if let Some(pty) = client_ptys.get(&thread_id) {
+                    pty.resize(cols, rows);
+                }
+                continue;
+            }
+            HostRequest::PtyClose { thread_id } => {
+                client_ptys.remove(&thread_id);
+                HostResponse::Ok {
+                    message: format!("pty closed for {thread_id}"),
+                }
+            }
         };
 
         write_resp(&writer, &resp).await?;

@@ -2,6 +2,7 @@
 //! resilient 1:N P2P/blind-relay `HostConnectionManager`, and LAN auto-discovery worker
 //! bridged to Vellum's `Reactor` via `WakerSender` (0.0 idle wakeups/sec).
 
+use base64::Engine;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -39,6 +40,7 @@ use velterm_p2p::pair::run_spake2_pairing;
 use velterm_p2p::tls::DeviceIdentity;
 use velterm_p2p::vault::{
     AccountVault, build_vault_from_specs, load_or_generate_cluster_key, merge_vault_into_registry,
+    pull_vault_from_peer_http, push_vault_to_peer_http,
 };
 use velterm_p2p::{
     HostProfile, HostRequest, HostResponse, HostRoute, RouteKind, hosts_config_path, load_hosts,
@@ -171,6 +173,28 @@ pub enum RuntimeCmd {
         account_id: String,
     },
     SyncVault,
+    PtyOpen {
+        host_id: String,
+        thread_id: String,
+        cwd: PathBuf,
+        cols: u16,
+        rows: u16,
+    },
+    PtyInput {
+        host_id: String,
+        thread_id: String,
+        data: Vec<u8>,
+    },
+    PtyResize {
+        host_id: String,
+        thread_id: String,
+        cols: u16,
+        rows: u16,
+    },
+    PtyClose {
+        host_id: String,
+        thread_id: String,
+    },
     ShipBranch {
         cwd: PathBuf,
         branch: String,
@@ -227,6 +251,13 @@ pub enum RuntimeEvent {
         in_place: bool,
         handoff_prompt: Option<String>,
         note: String,
+    },
+    RemotePtyData {
+        thread_id: String,
+        bytes: Vec<u8>,
+    },
+    RemotePtyExited {
+        thread_id: String,
     },
     Notice {
         text: String,
@@ -1406,11 +1437,63 @@ impl SdkRuntime {
                                     }
                                 });
                             }
+                            RuntimeCmd::PtyOpen {
+                                host_id,
+                                thread_id,
+                                cwd,
+                                cols,
+                                rows,
+                            } => {
+                                if let Some(h) = remote_hosts.lock().await.get(&host_id).cloned() {
+                                    let _ = h.send(HostRequest::PtyOpen {
+                                        thread_id,
+                                        cwd: cwd.to_string_lossy().into_owned(),
+                                        cols,
+                                        rows,
+                                    });
+                                }
+                            }
+                            RuntimeCmd::PtyInput {
+                                host_id,
+                                thread_id,
+                                data,
+                            } => {
+                                if let Some(h) = remote_hosts.lock().await.get(&host_id).cloned() {
+                                    let data_b64 =
+                                        base64::engine::general_purpose::STANDARD.encode(&data);
+                                    let _ = h.send(HostRequest::PtyInput {
+                                        thread_id,
+                                        data_b64,
+                                    });
+                                }
+                            }
+                            RuntimeCmd::PtyResize {
+                                host_id,
+                                thread_id,
+                                cols,
+                                rows,
+                            } => {
+                                if let Some(h) = remote_hosts.lock().await.get(&host_id).cloned() {
+                                    let _ = h.send(HostRequest::PtyResize {
+                                        thread_id,
+                                        cols,
+                                        rows,
+                                    });
+                                }
+                            }
+                            RuntimeCmd::PtyClose { host_id, thread_id } => {
+                                if let Some(h) = remote_hosts.lock().await.get(&host_id).cloned() {
+                                    let _ = h.send(HostRequest::PtyClose { thread_id });
+                                }
+                            }
                             RuntimeCmd::SyncVault => {
                                 let specs = load_account_specs(&accounts_config_path());
                                 let vault = build_vault_from_specs(&specs, 1);
                                 let sealed = vault.seal_b64(&cluster_key);
                                 let remote_hosts = Arc::clone(&remote_hosts);
+                                let hosts_snapshot = hosts_list.lock().await.clone();
+                                let ck_v = Arc::clone(&cluster_key);
+                                let la_v = Arc::clone(&accounts);
                                 let ev_tx = ev_tx.clone();
                                 let waker = waker.clone();
                                 tokio::spawn(async move {
@@ -1435,12 +1518,72 @@ impl SdkRuntime {
                                             pushed += 1;
                                         }
                                     }
+
+                                    // Also push & pull via any configured velterm-peer blind relay URL
+                                    let mut relay_urls: Vec<String> = hosts_snapshot
+                                        .iter()
+                                        .flat_map(|hp| hp.routes.iter())
+                                        .filter(|r| r.kind == RouteKind::BlindRelay)
+                                        .map(|r| r.endpoint.clone())
+                                        .collect();
+                                    relay_urls.sort();
+                                    relay_urls.dedup();
+                                    let mut relay_ok = 0usize;
+                                    for rurl in &relay_urls {
+                                        if let Ok(Some(remote_ct)) = pull_vault_from_peer_http(
+                                            rurl,
+                                            None,
+                                            &ck_v,
+                                            Duration::from_secs(3),
+                                        )
+                                        .await
+                                            && let Ok(rv) = AccountVault::open_b64(&remote_ct, &ck_v)
+                                            && let Ok(added) = merge_vault_into_registry(
+                                                &rv,
+                                                "local",
+                                                &accounts_config_path(),
+                                                &isolated_accounts_root(),
+                                            )
+                                            && added > 0
+                                        {
+                                            let reloaded = load_or_init_accounts("local");
+                                            let mut g = la_v.lock().await;
+                                            g.clear();
+                                            for a in &reloaded {
+                                                g.insert(
+                                                    a.descriptor.account_id.clone(),
+                                                    a.clone(),
+                                                );
+                                            }
+                                            drop(g);
+                                            let _ = ev_tx.send(RuntimeEvent::AccountsReady(
+                                                reloaded
+                                                    .iter()
+                                                    .map(|a| a.descriptor.clone())
+                                                    .collect(),
+                                            ));
+                                        }
+                                        if push_vault_to_peer_http(
+                                            rurl,
+                                            None,
+                                            &ck_v,
+                                            &blob,
+                                            Duration::from_secs(3),
+                                        )
+                                        .await
+                                        .is_ok()
+                                        {
+                                            relay_ok += 1;
+                                        }
+                                    }
+
                                     let _ = ev_tx.send(RuntimeEvent::Notice {
                                         text: format!(
-                                            "E2EE Vault ({} profiles, {} B, persistent cluster.key) synced to {pushed}/{} host(s)",
+                                            "E2EE Vault ({} profiles, {} B) synced: {pushed}/{} host(s), {relay_ok}/{} relay(s)",
                                             specs.len(),
                                             blob.len(),
-                                            handles.len()
+                                            handles.len(),
+                                            relay_urls.len()
                                         ),
                                         is_error: false,
                                     });
@@ -1521,6 +1664,10 @@ impl SdkRuntime {
 
     pub fn send(&self, cmd: RuntimeCmd) {
         let _ = self.cmd_tx.send(cmd);
+    }
+
+    pub fn sender(&self) -> tokio_mpsc::UnboundedSender<RuntimeCmd> {
+        self.cmd_tx.clone()
     }
 
     pub fn drain_events(&self) -> Vec<RuntimeEvent> {
@@ -1624,6 +1771,19 @@ async fn handle_remote_host_response(
                 text: format!("[{hid}] {message}"),
                 is_error: true,
             });
+            waker.wake();
+        }
+        HostResponse::PtyData {
+            thread_id,
+            data_b64,
+        } => {
+            if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(&data_b64) {
+                let _ = ev_tx.send(RuntimeEvent::RemotePtyData { thread_id, bytes });
+                waker.wake();
+            }
+        }
+        HostResponse::PtyExited { thread_id } => {
+            let _ = ev_tx.send(RuntimeEvent::RemotePtyExited { thread_id });
             waker.wake();
         }
         HostResponse::Pong { .. }

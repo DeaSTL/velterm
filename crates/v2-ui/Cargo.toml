@@ -12,6 +12,7 @@ path = "src/main.rs"
 [dependencies]
 alacritty_terminal.workspace = true
 anyhow.workspace = true
+base64.workspace = true
 dirs.workspace = true
 libc.workspace = true
 mimalloc.workspace = true

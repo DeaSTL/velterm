@@ -163,6 +163,24 @@ pub enum HostRequest {
         ciphertext_b64: String,
     },
     PullVaultBlob,
+    PtyOpen {
+        thread_id: String,
+        cwd: String,
+        cols: u16,
+        rows: u16,
+    },
+    PtyInput {
+        thread_id: String,
+        data_b64: String,
+    },
+    PtyResize {
+        thread_id: String,
+        cols: u16,
+        rows: u16,
+    },
+    PtyClose {
+        thread_id: String,
+    },
 }
 
 /// Framed JSON-lines response / delta pushed by `velterm-hostd`.
@@ -198,6 +216,13 @@ pub enum HostResponse {
     },
     VaultBlob {
         ciphertext_b64: Option<String>,
+    },
+    PtyData {
+        thread_id: String,
+        data_b64: String,
+    },
+    PtyExited {
+        thread_id: String,
     },
     Ok {
         message: String,

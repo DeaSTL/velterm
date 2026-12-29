@@ -847,6 +847,16 @@ impl App {
                 }
                 self.set_toast(note, false);
             }
+            RuntimeEvent::RemotePtyData { thread_id, bytes } => {
+                if let Some(pty) = self.ptys.get(&thread_id) {
+                    pty.feed_remote_bytes(&bytes);
+                }
+            }
+            RuntimeEvent::RemotePtyExited { thread_id } => {
+                if let Some(pty) = self.ptys.get(&thread_id) {
+                    pty.mark_remote_exited();
+                }
+            }
             RuntimeEvent::Notice { text, is_error } => {
                 self.set_toast(text, is_error);
             }
@@ -1136,7 +1146,7 @@ impl App {
             HitTarget::TogglePty => {
                 self.pty_open = !self.pty_open;
                 if self.pty_open {
-                    self.ensure_active_pty();
+                    self.ensure_active_pty(rt);
                     self.mode = UiMode::Term;
                 } else {
                     self.mode = UiMode::Compose;
@@ -1430,12 +1440,49 @@ impl App {
         });
     }
 
-    fn ensure_active_pty(&mut self) {
+    fn ensure_active_pty(&mut self, rt: &SdkRuntime) {
         let tid = self.active_thread().id.clone();
         if self.ptys.contains_key(&tid) {
             return;
         }
+        let hid = self.active_thread().host_id.clone();
         let cwd = self.active_thread().cwd.clone();
+        if hid != "local" {
+            let tx_in = rt.sender();
+            let tx_rsz = rt.sender();
+            let hid_in = hid.clone();
+            let tid_in = tid.clone();
+            let hid_rsz = hid.clone();
+            let tid_rsz = tid.clone();
+            let pty = EmbeddedPty::new_remote(
+                100,
+                14,
+                move |data| {
+                    let _ = tx_in.send(RuntimeCmd::PtyInput {
+                        host_id: hid_in.clone(),
+                        thread_id: tid_in.clone(),
+                        data: data.to_vec(),
+                    });
+                },
+                move |cols, rows| {
+                    let _ = tx_rsz.send(RuntimeCmd::PtyResize {
+                        host_id: hid_rsz.clone(),
+                        thread_id: tid_rsz.clone(),
+                        cols,
+                        rows,
+                    });
+                },
+            );
+            self.ptys.insert(tid.clone(), pty);
+            rt.send(RuntimeCmd::PtyOpen {
+                host_id: hid,
+                thread_id: tid,
+                cwd,
+                cols: 100,
+                rows: 14,
+            });
+            return;
+        }
         match EmbeddedPty::spawn(&cwd, 100, 14, self.waker.clone()) {
             Ok(p) => {
                 self.ptys.insert(tid, p);
@@ -1452,8 +1499,14 @@ impl App {
             return;
         }
         if let Some(pos) = self.threads.iter().position(|t| t.id == id) {
+            let hid = self.threads[pos].host_id.clone();
             self.threads.remove(pos);
-            self.ptys.remove(id);
+            if self.ptys.remove(id).is_some() && hid != "local" {
+                rt.send(RuntimeCmd::PtyClose {
+                    host_id: hid,
+                    thread_id: id.to_owned(),
+                });
+            }
             if self.active_thread_idx >= self.threads.len() {
                 self.active_thread_idx = self.threads.len().saturating_sub(1);
             }
@@ -1553,7 +1606,7 @@ impl App {
                 KEY_T => {
                     self.pty_open = !self.pty_open;
                     if self.pty_open {
-                        self.ensure_active_pty();
+                        self.ensure_active_pty(rt);
                         self.mode = UiMode::Term;
                     } else {
                         self.mode = UiMode::Compose;
@@ -1793,7 +1846,7 @@ impl App {
                     self.mode = UiMode::Nav;
                     return;
                 }
-                self.ensure_active_pty();
+                self.ensure_active_pty(rt);
                 let tid = self.active_thread().id.clone();
                 if let Some(pty) = self.ptys.get(&tid) {
                     if mods.ctrl && mods.shift && kc == KEY_V {
@@ -1911,7 +1964,7 @@ impl App {
             "pty" | "shell" => {
                 self.pty_open = !self.pty_open;
                 if self.pty_open {
-                    self.ensure_active_pty();
+                    self.ensure_active_pty(rt);
                     self.mode = UiMode::Term;
                 } else {
                     self.mode = UiMode::Compose;

@@ -2499,8 +2499,10 @@ name = "velterm-hostd"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "clap",
  "dirs",
+ "libc",
  "serde_json",
  "tokio",
  "tokio-rustls",
@@ -2573,6 +2575,7 @@ version = "0.1.0"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
+ "base64 0.22.1",
  "dirs",
  "libc",
  "mimalloc",

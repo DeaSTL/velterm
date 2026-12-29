@@ -12,6 +12,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 use velterm_core::mesh::{ClusterKey, encode_hex};
 use velterm_harness::DriverKind;
 use velterm_harness::accounts::{
@@ -102,6 +105,102 @@ pub fn merge_vault_into_registry(
         }
     }
     Ok(added)
+}
+
+/// Parses a `ws://` / `http://` base URL into `(host_header, tcp_addr, base_path)`.
+fn parse_peer_http_endpoint(relay_base: &str) -> Result<(String, String, String)> {
+    let trimmed = relay_base.trim().trim_end_matches('/');
+    let (rest, default_port) = if let Some(r) = trimmed.strip_prefix("http://") {
+        (r, 80u16)
+    } else if let Some(r) = trimmed.strip_prefix("ws://") {
+        (r, 80u16)
+    } else if let Some(r) = trimmed.strip_prefix("https://") {
+        (r, 443u16)
+    } else if let Some(r) = trimmed.strip_prefix("wss://") {
+        (r, 443u16)
+    } else {
+        (trimmed, 7680u16)
+    };
+    let (host_port, base_path) = match rest.split_once('/') {
+        Some((hp, p)) => (hp, format!("/{p}")),
+        None => (rest, String::new()),
+    };
+    let tcp_addr = if host_port.contains(':') {
+        host_port.to_owned()
+    } else {
+        format!("{host_port}:{default_port}")
+    };
+    Ok((host_port.to_owned(), tcp_addr, base_path))
+}
+
+/// Pushes an opaque sealed E2EE Account Vault blob to `velterm-peer`'s `PUT /v1/vault/{blob_id}`.
+pub async fn push_vault_to_peer_http(
+    relay_base: &str,
+    bearer_token: Option<&str>,
+    cluster_key: &ClusterKey,
+    ciphertext_b64: &str,
+    timeout: Duration,
+) -> Result<()> {
+    let (host_hdr, tcp_addr, base_path) = parse_peer_http_endpoint(relay_base)?;
+    let blob_id = vault_blob_id(cluster_key);
+    let auth_hdr = bearer_token
+        .map(|t| format!("Authorization: Bearer {t}\r\n"))
+        .unwrap_or_default();
+    let req = format!(
+        "PUT {base_path}/v1/vault/{blob_id} HTTP/1.1\r\nHost: {host_hdr}\r\n{auth_hdr}Content-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ciphertext_b64}",
+        ciphertext_b64.len()
+    );
+
+    let mut stream = tokio::time::timeout(timeout, TcpStream::connect(&tcp_addr)).await??;
+    stream.write_all(req.as_bytes()).await?;
+    stream.flush().await?;
+
+    let mut resp = Vec::with_capacity(256);
+    tokio::time::timeout(timeout, stream.read_to_end(&mut resp)).await??;
+    let head = String::from_utf8_lossy(&resp);
+    let status_line = head.lines().next().unwrap_or("");
+    if status_line.contains(" 204") || status_line.contains(" 200") {
+        Ok(())
+    } else {
+        bail!("velterm-peer PUT /v1/vault failed: {status_line}");
+    }
+}
+
+/// Pulls an opaque sealed E2EE Account Vault blob from `velterm-peer`'s `GET /v1/vault/{blob_id}`.
+pub async fn pull_vault_from_peer_http(
+    relay_base: &str,
+    bearer_token: Option<&str>,
+    cluster_key: &ClusterKey,
+    timeout: Duration,
+) -> Result<Option<String>> {
+    let (host_hdr, tcp_addr, base_path) = parse_peer_http_endpoint(relay_base)?;
+    let blob_id = vault_blob_id(cluster_key);
+    let auth_hdr = bearer_token
+        .map(|t| format!("Authorization: Bearer {t}\r\n"))
+        .unwrap_or_default();
+    let req = format!(
+        "GET {base_path}/v1/vault/{blob_id} HTTP/1.1\r\nHost: {host_hdr}\r\n{auth_hdr}Connection: close\r\n\r\n"
+    );
+
+    let mut stream = tokio::time::timeout(timeout, TcpStream::connect(&tcp_addr)).await??;
+    stream.write_all(req.as_bytes()).await?;
+    stream.flush().await?;
+
+    let mut resp = Vec::with_capacity(4096);
+    tokio::time::timeout(timeout, stream.read_to_end(&mut resp)).await??;
+    let raw = String::from_utf8_lossy(&resp);
+    let status_line = raw.lines().next().unwrap_or("");
+    if status_line.contains(" 404") {
+        return Ok(None);
+    }
+    if !status_line.contains(" 200") {
+        bail!("velterm-peer GET /v1/vault failed: {status_line}");
+    }
+    let body = raw
+        .split_once("\r\n\r\n")
+        .map(|(_, b)| b.trim().to_owned())
+        .filter(|b| !b.is_empty());
+    Ok(body)
 }
 
 /// Opaque storage key for the encrypted vault blob on `velterm-peer` (never reveals `ClusterKey`).
@@ -221,5 +320,51 @@ mod tests {
         // Second merge is idempotent
         assert_eq!(merge_vault_into_registry(&vault, "local", &cfg, &root).unwrap(), 0);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn vault_http_push_and_pull_roundtrip_via_velterm_peer() {
+        let (addr, handle) = velterm_peer::spawn_for_test(
+            "127.0.0.1:0".parse().unwrap(),
+            velterm_peer::PeerServerConfig {
+                relay_token: Some("sync-secret".to_owned()),
+            },
+        )
+        .await
+        .unwrap();
+        let url = format!("ws://{addr}");
+        let ck = ClusterKey::generate();
+        let vault = AccountVault {
+            revision: 7,
+            updated_at: 1_798_100_000,
+            profiles: vec![VaultAccountProfile {
+                account_id: "agy-work".to_owned(),
+                driver: DriverKind::Acp,
+                display_name: "Agy · Work".to_owned(),
+                accent_rgba: 0xb894_ffff,
+                default_model: Some("gemini-4-neon-high".to_owned()),
+                env_secrets: BTreeMap::new(),
+            }],
+        };
+        let sealed = vault.seal_b64(&ck).unwrap();
+
+        // Pull before push -> None
+        let empty = pull_vault_from_peer_http(&url, Some("sync-secret"), &ck, Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert!(empty.is_none());
+
+        push_vault_to_peer_http(&url, Some("sync-secret"), &ck, &sealed, Duration::from_secs(2))
+            .await
+            .unwrap();
+
+        let pulled = pull_vault_from_peer_http(&url, Some("sync-secret"), &ck, Duration::from_secs(2))
+            .await
+            .unwrap()
+            .unwrap();
+        let opened = AccountVault::open_b64(&pulled, &ck).unwrap();
+        assert_eq!(opened, vault);
+
+        handle.abort();
     }
 }

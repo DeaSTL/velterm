@@ -11,6 +11,7 @@ pub mod models;
 pub mod opencode;
 pub mod quota;
 pub mod store;
+pub mod suggestions;
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};

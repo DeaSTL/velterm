@@ -16,7 +16,7 @@ use vellum::cmdbar::{CommandBar, CommandBarEvent, Suggestion};
 use vellum::event::{
     BTN_LEFT, KEY_A, KEY_B, KEY_BACKSPACE, KEY_D, KEY_DELETE, KEY_DOWN, KEY_END, KEY_ENTER,
     KEY_ESC, KEY_HOME, KEY_J, KEY_K, KEY_KPENTER, KEY_LEFT, KEY_N, KEY_RIGHT, KEY_SEMICOLON,
-    KEY_T, KEY_UP, KEY_V, KEY_W, KEY_Y, KEY_Z, Modifiers, WindowEvent,
+    KEY_T, KEY_TAB, KEY_UP, KEY_V, KEY_W, KEY_Y, KEY_Z, Modifiers, WindowEvent,
 };
 use vellum::prim::{DrawList, rgba};
 use vellum::style::{
@@ -29,6 +29,10 @@ use vellum::waker::WakerSender;
 use vellum::widgets::{HitList, ScrollbarGeom};
 use velterm_core::model::{DiffFile, DiffLineKind};
 use velterm_harness::checkpoints::CheckpointRecord;
+use velterm_harness::suggestions::{
+    NextPromptContext, SlashItem, SlashKind, discover_slash_commands, filter_slash_commands,
+    suggest_next_prompts,
+};
 use velterm_harness::{
     AccountDescriptor, ApprovalKind, AuthState, DriverKind, NormalizedEvent, PermissionMode,
     RuntimeReply, ToolStatus, TurnOutcome,
@@ -146,6 +150,7 @@ pub struct ThreadView {
     pub active_turn_id: Option<String>,
     pub queued_prompt: Option<String>,
     pub pending_handoff: Option<String>,
+    pub next_suggestions: Vec<String>,
     pub input_tokens: u64,
     pub output_tokens: u64,
 }
@@ -182,6 +187,8 @@ enum HitTarget {
     PickAccount(String),
     ToggleModelPopover,
     PickModel(Option<String>),
+    PickSlash(usize),
+    PickNextPrompt(usize),
     LoginAccount(String, String),
     LogoutAccount(String, String),
     RemoveAccount(String, String),
@@ -232,6 +239,9 @@ pub struct App {
     pub diff_scroll_y: f32,
     pub diff_draft: Option<DiffDraft>,
     pub composer: MultilineComposer,
+    pub slash_catalog: Vec<SlashItem>,
+    pub slash_sel_idx: usize,
+    pub slash_dismissed: bool,
     pub cmdbar: CommandBar,
     ptys: HashMap<String, EmbeddedPty>,
     waker: WakerSender,
@@ -275,6 +285,11 @@ impl App {
             .unwrap_or("workspace")
             .to_owned();
 
+        let slash_catalog = discover_slash_commands(&initial_cwd);
+        let initial_suggestions = suggest_next_prompts(&NextPromptContext {
+            is_empty_thread: true,
+            ..Default::default()
+        });
         let initial_thread = ThreadView {
             id: velterm_harness::next_id("thr"),
             host_id: "local".to_owned(),
@@ -291,7 +306,7 @@ impl App {
                 account_id: "claude-personal".to_owned(),
                 model: None,
                 thinking: String::new(),
-                text: "Native SDK-first workspace ready on Vellum GPU (1 draw call, 0.0 idle wakeups).\n\n- Type below to send a real turn over **Claude Code**, **ACP (`agy`)**, **Codex (`app-server`)**, or **OpenCode**.\n- Press `:` for Vim commands (`:theme atelier`, `:diff`, `:pty`, `:ship`, `:add-host`, `:vault-sync`, `:oauth`).\n- Click any diff line in the Diff inspector to pin inline review notes and dispatch them straight to the agent."
+                text: "Native SDK-first workspace ready on Vellum GPU (1 draw call, 0.0 idle wakeups).\n\n- Type below to send a real turn over **Claude Code**, **ACP (`agy`)**, **Codex (`app-server`)**, or **OpenCode**.\n- Type `/` in the composer for live slash & skill autocompletion, or press `Tab` to accept a next-prompt suggestion.\n- Press `:` for Vim commands (`:theme atelier`, `:diff`, `:pty`, `:ship`, `:pair`, `:vault-sync`)."
                     .to_owned(),
                 tools: Vec::new(),
                 tools_expanded: false,
@@ -306,6 +321,7 @@ impl App {
             active_turn_id: None,
             queued_prompt: None,
             pending_handoff: None,
+            next_suggestions: initial_suggestions,
             input_tokens: 0,
             output_tokens: 0,
         };
@@ -353,6 +369,9 @@ impl App {
             diff_scroll_y: 0.0,
             diff_draft: None,
             composer: MultilineComposer::new(),
+            slash_catalog,
+            slash_sel_idx: 0,
+            slash_dismissed: false,
             cmdbar,
             ptys: HashMap::new(),
             waker,
@@ -637,6 +656,26 @@ impl App {
                         }
                         let next_cp = (t.checkpoints.len() as u32) + 1;
                         let prev_ref = t.checkpoints.last().map(|c| c.ref_name.clone());
+                        // Refresh context-aware next-prompt suggestions from completed turn
+                        let (last_txt, tools) = t
+                            .turns
+                            .last()
+                            .map(|u| {
+                                (
+                                    u.text.clone(),
+                                    u.tools.iter().map(|s| s.name.clone()).collect(),
+                                )
+                            })
+                            .unwrap_or_default();
+                        t.next_suggestions = suggest_next_prompts(&NextPromptContext {
+                            is_empty_thread: false,
+                            last_assistant_text: last_txt,
+                            tool_names: tools,
+                            files_changed: 0,
+                            additions: 0,
+                            deletions: 0,
+                            outcome: Some(outcome),
+                        });
                         rt.send(RuntimeCmd::CaptureCheckpoint {
                             thread_id: t.id.clone(),
                             cwd: t.cwd.clone(),
@@ -712,7 +751,30 @@ impl App {
                     let prev_ref = t.checkpoints.last().map(|c| c.ref_name.clone());
                     let to_ref = record.ref_name.clone();
                     let cwd = t.cwd.clone();
+                    let (files_changed, additions, deletions) =
+                        (record.files_changed, record.additions, record.deletions);
                     t.checkpoints.push(record);
+                    if files_changed > 0 {
+                        let (last_txt, tools) = t
+                            .turns
+                            .last()
+                            .map(|u| {
+                                (
+                                    u.text.clone(),
+                                    u.tools.iter().map(|s| s.name.clone()).collect(),
+                                )
+                            })
+                            .unwrap_or_default();
+                        t.next_suggestions = suggest_next_prompts(&NextPromptContext {
+                            is_empty_thread: false,
+                            last_assistant_text: last_txt,
+                            tool_names: tools,
+                            files_changed,
+                            additions,
+                            deletions,
+                            outcome: Some(TurnOutcome::Completed),
+                        });
+                    }
                     rt.send(RuntimeCmd::LoadDiff {
                         host_id: hid,
                         thread_id,
@@ -837,7 +899,54 @@ impl App {
 
     fn dispatch_prompt(&mut self, rt: &SdkRuntime) {
         let prompt = self.composer.take_text();
+        self.slash_dismissed = false;
+        self.slash_sel_idx = 0;
+        let trimmed = prompt.trim();
+        if let Some(rest) = trimmed.strip_prefix('/') {
+            let cmd_word = rest.split_whitespace().next().unwrap_or("");
+            if cmd_word == "clear" {
+                return;
+            }
+            if is_workspace_slash_cmd(cmd_word) {
+                self.run_ex_command(rest, rt);
+                return;
+            }
+        }
         self.dispatch_prompt_text(prompt, rt);
+    }
+
+    fn slash_matches(&self) -> Vec<SlashItem> {
+        if self.slash_dismissed || self.mode != UiMode::Compose || self.composer.lines.len() != 1 {
+            return Vec::new();
+        }
+        let line = &self.composer.lines[0];
+        if !line.starts_with('/') || line.contains(' ') {
+            return Vec::new();
+        }
+        filter_slash_commands(&self.slash_catalog, line)
+            .into_iter()
+            .take(8)
+            .cloned()
+            .collect()
+    }
+
+    fn apply_slash_item(&mut self, item: SlashItem, execute_if_ready: bool, rt: &SdkRuntime) {
+        let _ = self.composer.take_text();
+        self.slash_sel_idx = 0;
+        if execute_if_ready
+            && item.kind == SlashKind::Workspace
+            && !item.insert.ends_with(' ')
+        {
+            self.slash_dismissed = false;
+            let cmd = item.name.trim_start_matches('/');
+            if cmd != "clear" {
+                self.run_ex_command(cmd, rt);
+            }
+            return;
+        }
+        self.composer.insert_str(&item.insert);
+        self.slash_dismissed = true;
+        self.mode = UiMode::Compose;
     }
 
     pub fn handle_event(&mut self, ev: WindowEvent, rt: &SdkRuntime) {
@@ -995,6 +1104,17 @@ impl App {
             }
             HitTarget::PickModel(model_opt) => {
                 self.apply_model_choice(model_opt, rt);
+            }
+            HitTarget::PickSlash(idx) => {
+                let matches = self.slash_matches();
+                if let Some(item) = matches.get(idx).cloned() {
+                    self.apply_slash_item(item, true, rt);
+                }
+            }
+            HitTarget::PickNextPrompt(idx) => {
+                if let Some(suggestion) = self.active_thread().next_suggestions.get(idx).cloned() {
+                    self.dispatch_prompt_text(suggestion, rt);
+                }
             }
             HitTarget::PickAccount(to_id) => {
                 self.acct_popover_open = false;
@@ -1299,6 +1419,10 @@ impl App {
                 active_turn_id: None,
                 queued_prompt: None,
                 pending_handoff: None,
+                next_suggestions: suggest_next_prompts(&NextPromptContext {
+                    is_empty_thread: true,
+                    ..Default::default()
+                }),
                 input_tokens: 0,
                 output_tokens: 0,
             },
@@ -1474,12 +1598,45 @@ impl App {
                 CommandBarEvent::SelectionChanged | CommandBarEvent::None => {}
             },
             UiMode::Compose => {
+                let slash_items = self.slash_matches();
                 if kc == KEY_ESC {
-                    if self.acct_popover_open || self.model_popover_open {
+                    if !slash_items.is_empty() {
+                        self.slash_dismissed = true;
+                    } else if self.acct_popover_open || self.model_popover_open {
                         self.acct_popover_open = false;
                         self.model_popover_open = false;
                     } else {
                         self.mode = UiMode::Nav;
+                    }
+                    return;
+                }
+                if !slash_items.is_empty() {
+                    match kc {
+                        KEY_UP => {
+                            self.slash_sel_idx =
+                                (self.slash_sel_idx + slash_items.len() - 1) % slash_items.len();
+                            return;
+                        }
+                        KEY_DOWN => {
+                            self.slash_sel_idx = (self.slash_sel_idx + 1) % slash_items.len();
+                            return;
+                        }
+                        KEY_TAB => {
+                            let idx = self.slash_sel_idx.min(slash_items.len() - 1);
+                            self.apply_slash_item(slash_items[idx].clone(), false, rt);
+                            return;
+                        }
+                        KEY_ENTER | KEY_KPENTER if !mods.shift => {
+                            let idx = self.slash_sel_idx.min(slash_items.len() - 1);
+                            self.apply_slash_item(slash_items[idx].clone(), true, rt);
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
+                if kc == KEY_TAB && self.composer.is_empty() {
+                    if let Some(top) = self.active_thread().next_suggestions.first().cloned() {
+                        self.composer.insert_str(&top);
                     }
                     return;
                 }
@@ -1505,7 +1662,11 @@ impl App {
                             self.dispatch_prompt(rt);
                         }
                     }
-                    KEY_BACKSPACE => self.composer.backspace(),
+                    KEY_BACKSPACE => {
+                        self.composer.backspace();
+                        self.slash_dismissed = false;
+                        self.slash_sel_idx = 0;
+                    }
                     KEY_DELETE => self.composer.delete_forward(),
                     KEY_LEFT => self.composer.move_left(),
                     KEY_RIGHT => self.composer.move_right(),
@@ -1520,6 +1681,8 @@ impl App {
                             && !ch.is_control()
                         {
                             self.composer.insert_char(ch);
+                            self.slash_dismissed = false;
+                            self.slash_sel_idx = 0;
                         }
                     }
                 }
@@ -1898,7 +2061,17 @@ impl App {
         } else {
             0.0
         };
-        let comp_h = (COMPOSER_H * s).min((work_h - pty_h) * 0.45);
+        let show_suggest_strip = self.composer.is_empty()
+            && self.active_thread().active_turn_id.is_none()
+            && !self.active_thread().next_suggestions.is_empty()
+            && !self.acct_popover_open
+            && !self.model_popover_open;
+        let comp_h = ((if show_suggest_strip {
+            COMPOSER_H + 30.0
+        } else {
+            COMPOSER_H
+        }) * s)
+            .min((work_h - pty_h) * 0.48);
         let tl_h = (work_h - pty_h - comp_h).max(1.0);
 
         self.draw_timeline(dl, text, &pal, [center_x, work_y, tl_col_w, tl_h], s, bdr);
@@ -1951,6 +2124,20 @@ impl App {
                 &pal,
                 center_x + 16.0 * s,
                 work_y + tl_h - 8.0 * s,
+                s,
+                bdr,
+            );
+        }
+        if !self.slash_matches().is_empty() {
+            let col_w = (tl_col_w - 32.0 * s).min(MAX_TIMELINE_W * s).max(180.0 * s);
+            let col_x = center_x + (tl_col_w - col_w) * 0.5;
+            self.draw_slash_popover(
+                dl,
+                text,
+                &pal,
+                col_x,
+                work_y + tl_h - 4.0 * s,
+                col_w,
                 s,
                 bdr,
             );
@@ -3258,7 +3445,61 @@ impl App {
 
         let col_w = (cw - 32.0 * s).min(MAX_TIMELINE_W * s).max(180.0 * s);
         let col_x = cx + (cw - col_w) * 0.5;
-        let box_r = [col_x, cy + 10.0 * s, col_w, ch - 20.0 * s];
+
+        // Subtle clickable next-prompt suggestion chips strip (only when composer is empty & idle)
+        let suggestions = self.active_thread().next_suggestions.clone();
+        let show_strip = self.composer.is_empty()
+            && self.active_thread().active_turn_id.is_none()
+            && !suggestions.is_empty()
+            && !self.acct_popover_open
+            && !self.model_popover_open;
+        let strip_h = if show_strip { 30.0 * s } else { 0.0 };
+        if show_strip {
+            let chip_y = cy + 6.0 * s;
+            let mut sx = col_x;
+            for (idx, sug) in suggestions.iter().take(3).enumerate() {
+                let short: String = if sug.chars().count() > 38 {
+                    let mut st: String = sug.chars().take(37).collect();
+                    st.push('…');
+                    st
+                } else {
+                    sug.clone()
+                };
+                let chip_w =
+                    (text.measure(FontFace::UiRegular, FONT_MICRO * s, &short) + 18.0 * s)
+                        .min(col_w - (sx - col_x));
+                if chip_w < 64.0 * s || sx + chip_w > col_x + col_w + 1.0 {
+                    break;
+                }
+                let cr = [sx, chip_y, chip_w, 22.0 * s];
+                let tgt = HitTarget::PickNextPrompt(idx);
+                let bg = if self.is_hovered(&tgt) { pal.hov } else { pal.bg };
+                dl.rect_bordered(
+                    cr[0],
+                    cr[1],
+                    cr[2],
+                    cr[3],
+                    R_SM * s,
+                    to_u32(bg),
+                    bdr,
+                    to_u32(pal.bdr),
+                );
+                text.draw_elided(
+                    dl,
+                    FontFace::UiRegular,
+                    FONT_MICRO * s,
+                    cr[0] + 9.0 * s,
+                    baseline_center(cr[1], cr[3], FONT_MICRO * s),
+                    chip_w - 16.0 * s,
+                    to_u32(pal.mut_fg),
+                    &short,
+                );
+                self.hits.push(cr, tgt);
+                sx += chip_w + 6.0 * s;
+            }
+        }
+
+        let box_r = [col_x, cy + strip_h + 8.0 * s, col_w, ch - strip_h - 16.0 * s];
         let focused = self.mode == UiMode::Compose;
         dl.rect_bordered(
             box_r[0],
@@ -3280,16 +3521,35 @@ impl App {
             text_area_h,
         );
         if self.composer.is_empty() {
+            let ghost = suggestions
+                .first()
+                .map(String::as_str)
+                .unwrap_or("Message agent via native SDK... (/ for commands, Shift+Enter newline)");
+            let tab_hint_w = if !suggestions.is_empty() { 42.0 * s } else { 0.0 };
             text.draw_elided(
                 dl,
                 FontFace::UiRegular,
                 FONT_BODY * s,
-                box_r[0] + 12.0 * s,
+                box_r[0] + 14.0 * s,
                 box_r[1] + 22.0 * s,
-                box_r[2] - 24.0 * s,
+                (box_r[2] - 28.0 * s - tab_hint_w).max(40.0 * s),
                 to_u32(pal.ph),
-                "Message agent via native SDK... (Enter to send, Shift+Enter newline)",
+                ghost,
             );
+            if !suggestions.is_empty() {
+                let tr = [box_r[0] + box_r[2] - 44.0 * s, box_r[1] + 10.0 * s, 32.0 * s, 18.0 * s];
+                dl.rect_bordered(tr[0], tr[1], tr[2], tr[3], 3.0 * s, to_u32(pal.sec), bdr, to_u32(pal.bdr));
+                text.draw_line(
+                    dl,
+                    FontFace::Mono,
+                    FONT_MICRO * s,
+                    tr[0] + 6.0 * s,
+                    baseline_center(tr[1], tr[3], FONT_MICRO * s),
+                    24.0 * s,
+                    to_u32(pal.mut_fg),
+                    "Tab",
+                );
+            }
             if focused {
                 dl.rect(
                     box_r[0] + 12.0 * s,
@@ -4137,6 +4397,113 @@ impl App {
         dl.pop_clip();
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn draw_slash_popover(
+        &mut self,
+        dl: &mut DrawList,
+        text: &mut TextEngine,
+        pal: &Palette,
+        x: f32,
+        bottom_y: f32,
+        max_w: f32,
+        s: f32,
+        bdr: f32,
+    ) {
+        let items = self.slash_matches();
+        if items.is_empty() {
+            return;
+        }
+        if self.slash_sel_idx >= items.len() {
+            self.slash_sel_idx = items.len() - 1;
+        }
+
+        let pw = max_w.min(480.0 * s);
+        let hdr_h = 26.0 * s;
+        let row_h = 30.0 * s;
+        let ph = hdr_h + (items.len() as f32) * row_h + 8.0 * s;
+        let py = (bottom_y - ph).max(HEADER_H * s + 8.0 * s);
+
+        draw_modal_card(dl, x, py, pw, ph, s, pal, 1.0);
+        text.draw_line(
+            dl,
+            FontFace::UiSemiBold,
+            FONT_MICRO * s,
+            x + 12.0 * s,
+            baseline_center(py, hdr_h, FONT_MICRO * s),
+            pw - 130.0 * s,
+            to_u32(pal.mut_fg),
+            "Slash commands & skills",
+        );
+        text.draw_line(
+            dl,
+            FontFace::Mono,
+            FONT_MICRO * s,
+            x + pw - 116.0 * s,
+            baseline_center(py, hdr_h, FONT_MICRO * s),
+            106.0 * s,
+            to_u32(pal.ph),
+            "Tab / Enter",
+        );
+        dl.rect(x, py + hdr_h, pw, bdr, R_NONE, to_u32(pal.bdr));
+
+        let mut ry = py + hdr_h + 4.0 * s;
+        for (idx, item) in items.iter().enumerate() {
+            let rr = [x + 5.0 * s, ry, pw - 10.0 * s, row_h - 2.0 * s];
+            let tgt = HitTarget::PickSlash(idx);
+            if idx == self.slash_sel_idx {
+                dl.rect(rr[0], rr[1], rr[2], rr[3], R_SM * s, to_u32(pal.sel));
+            } else if self.is_hovered(&tgt) {
+                dl.rect(rr[0], rr[1], rr[2], rr[3], R_SM * s, to_u32(pal.hov));
+            }
+
+            let badge = item.kind.badge();
+            let badge_col = match item.kind {
+                SlashKind::Workspace => to_u32(pal.acc),
+                SlashKind::Skill => rgba(184, 148, 255, 255),
+                SlashKind::Agent => to_u32(pal.ok),
+            };
+            let bw = text.measure(FontFace::MonoBold, FONT_MICRO * s, badge) + 10.0 * s;
+            let br = [rr[0] + 8.0 * s, rr[1] + 5.0 * s, bw, 18.0 * s];
+            dl.rect_bordered(br[0], br[1], br[2], br[3], 3.0 * s, to_u32(pal.bg), bdr, badge_col);
+            text.draw_line(
+                dl,
+                FontFace::MonoBold,
+                FONT_MICRO * s,
+                br[0] + 5.0 * s,
+                baseline_center(br[1], br[3], FONT_MICRO * s),
+                bw - 6.0 * s,
+                badge_col,
+                badge,
+            );
+
+            let name_x = br[0] + bw + 8.0 * s;
+            let name_w = text.draw_line(
+                dl,
+                FontFace::MonoBold,
+                FONT_META * s,
+                name_x,
+                baseline_center(rr[1], rr[3], FONT_META * s),
+                140.0 * s,
+                to_u32(pal.fg),
+                &item.name,
+            );
+            let desc_x = name_x + name_w + 10.0 * s;
+            let desc_w = (rr[0] + rr[2] - desc_x - 8.0 * s).max(0.0);
+            text.draw_elided(
+                dl,
+                FontFace::UiRegular,
+                FONT_MICRO * s,
+                desc_x,
+                baseline_center(rr[1], rr[3], FONT_MICRO * s),
+                desc_w,
+                to_u32(pal.mut_fg),
+                &item.description,
+            );
+            self.hits.push(rr, tgt);
+            ry += row_h;
+        }
+    }
+
     fn draw_diff_pane(
         &mut self,
         dl: &mut DrawList,
@@ -4763,6 +5130,13 @@ fn rebuild_thread_from_hydrated(h: HydratedThread) -> ThreadView {
         last_turn.checkpoint = Some(last_cp.clone());
     }
 
+    let next_suggestions = suggest_next_prompts(&NextPromptContext {
+        is_empty_thread: false,
+        last_assistant_text: turns.last().map(|t| t.text.clone()).unwrap_or_default(),
+        files_changed: h.checkpoints.last().map(|c| c.files_changed).unwrap_or(0),
+        ..Default::default()
+    });
+
     ThreadView {
         id: h.thread.thread_id,
         host_id: h.thread.host_id,
@@ -4782,9 +5156,44 @@ fn rebuild_thread_from_hydrated(h: HydratedThread) -> ThreadView {
         active_turn_id: None,
         queued_prompt: None,
         pending_handoff: None,
+        next_suggestions,
         input_tokens: 0,
         output_tokens: 0,
     }
+}
+
+fn is_workspace_slash_cmd(cmd: &str) -> bool {
+    matches!(
+        cmd,
+        "theme"
+            | "diff"
+            | "modal"
+            | "pty"
+            | "shell"
+            | "rail"
+            | "account"
+            | "accounts"
+            | "accounts-refresh"
+            | "model"
+            | "models"
+            | "add-account"
+            | "remove-account"
+            | "login"
+            | "logout"
+            | "new"
+            | "rename"
+            | "delete"
+            | "rewind"
+            | "ship"
+            | "pair"
+            | "add-host"
+            | "oauth"
+            | "vault-sync"
+            | "stop"
+            | "interrupt"
+            | "q"
+            | "quit"
+    )
 }
 
 fn command_suggestions(query: &str) -> Vec<Suggestion> {

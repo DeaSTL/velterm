@@ -188,7 +188,6 @@ enum HitTarget {
     ToggleModelPopover,
     PickModel(Option<String>),
     PickSlash(usize),
-    PickNextPrompt(usize),
     LoginAccount(String, String),
     LogoutAccount(String, String),
     RemoveAccount(String, String),
@@ -242,6 +241,7 @@ pub struct App {
     pub slash_catalog: Vec<SlashItem>,
     pub slash_sel_idx: usize,
     pub slash_dismissed: bool,
+    pub suggestion_idx: usize,
     pub cmdbar: CommandBar,
     ptys: HashMap<String, EmbeddedPty>,
     waker: WakerSender,
@@ -372,6 +372,7 @@ impl App {
             slash_catalog,
             slash_sel_idx: 0,
             slash_dismissed: false,
+            suggestion_idx: 0,
             cmdbar,
             ptys: HashMap::new(),
             waker,
@@ -949,6 +950,38 @@ impl App {
         self.mode = UiMode::Compose;
     }
 
+    /// Returns the inline Tab-completion ghost text suffix for the current composer state
+    /// (full suggestion when empty, or remaining suffix when typing a matching prefix).
+    fn active_ghost_suffix(&self) -> Option<String> {
+        if self.active_thread().active_turn_id.is_some() {
+            return None;
+        }
+        let sugs = &self.active_thread().next_suggestions;
+        if sugs.is_empty() {
+            return None;
+        }
+        if self.composer.is_empty() {
+            let idx = self.suggestion_idx % sugs.len();
+            return Some(sugs[idx].clone());
+        }
+        if self.composer.lines.len() == 1 && self.composer.col == self.composer.lines[0].len() {
+            let cur = &self.composer.lines[0];
+            if cur.starts_with('/') {
+                return None;
+            }
+            let cur_low = cur.to_ascii_lowercase();
+            for s in sugs {
+                if s.len() > cur.len()
+                    && s.is_char_boundary(cur.len())
+                    && s[..cur.len()].to_ascii_lowercase() == cur_low
+                {
+                    return Some(s[cur.len()..].to_owned());
+                }
+            }
+        }
+        None
+    }
+
     pub fn handle_event(&mut self, ev: WindowEvent, rt: &SdkRuntime) {
         match ev {
             WindowEvent::Close => self.quit = true,
@@ -1109,11 +1142,6 @@ impl App {
                 let matches = self.slash_matches();
                 if let Some(item) = matches.get(idx).cloned() {
                     self.apply_slash_item(item, true, rt);
-                }
-            }
-            HitTarget::PickNextPrompt(idx) => {
-                if let Some(suggestion) = self.active_thread().next_suggestions.get(idx).cloned() {
-                    self.dispatch_prompt_text(suggestion, rt);
                 }
             }
             HitTarget::PickAccount(to_id) => {
@@ -1634,9 +1662,12 @@ impl App {
                         _ => {}
                     }
                 }
-                if kc == KEY_TAB && self.composer.is_empty() {
-                    if let Some(top) = self.active_thread().next_suggestions.first().cloned() {
-                        self.composer.insert_str(&top);
+                if kc == KEY_TAB {
+                    let n = self.active_thread().next_suggestions.len();
+                    if mods.shift && self.composer.is_empty() && n > 1 {
+                        self.suggestion_idx = (self.suggestion_idx + 1) % n;
+                    } else if let Some(suffix) = self.active_ghost_suffix() {
+                        self.composer.insert_str(&suffix);
                     }
                     return;
                 }
@@ -2061,17 +2092,7 @@ impl App {
         } else {
             0.0
         };
-        let show_suggest_strip = self.composer.is_empty()
-            && self.active_thread().active_turn_id.is_none()
-            && !self.active_thread().next_suggestions.is_empty()
-            && !self.acct_popover_open
-            && !self.model_popover_open;
-        let comp_h = ((if show_suggest_strip {
-            COMPOSER_H + 30.0
-        } else {
-            COMPOSER_H
-        }) * s)
-            .min((work_h - pty_h) * 0.48);
+        let comp_h = (COMPOSER_H * s).min((work_h - pty_h) * 0.45);
         let tl_h = (work_h - pty_h - comp_h).max(1.0);
 
         self.draw_timeline(dl, text, &pal, [center_x, work_y, tl_col_w, tl_h], s, bdr);
@@ -3445,61 +3466,7 @@ impl App {
 
         let col_w = (cw - 32.0 * s).min(MAX_TIMELINE_W * s).max(180.0 * s);
         let col_x = cx + (cw - col_w) * 0.5;
-
-        // Subtle clickable next-prompt suggestion chips strip (only when composer is empty & idle)
-        let suggestions = self.active_thread().next_suggestions.clone();
-        let show_strip = self.composer.is_empty()
-            && self.active_thread().active_turn_id.is_none()
-            && !suggestions.is_empty()
-            && !self.acct_popover_open
-            && !self.model_popover_open;
-        let strip_h = if show_strip { 30.0 * s } else { 0.0 };
-        if show_strip {
-            let chip_y = cy + 6.0 * s;
-            let mut sx = col_x;
-            for (idx, sug) in suggestions.iter().take(3).enumerate() {
-                let short: String = if sug.chars().count() > 38 {
-                    let mut st: String = sug.chars().take(37).collect();
-                    st.push('…');
-                    st
-                } else {
-                    sug.clone()
-                };
-                let chip_w =
-                    (text.measure(FontFace::UiRegular, FONT_MICRO * s, &short) + 18.0 * s)
-                        .min(col_w - (sx - col_x));
-                if chip_w < 64.0 * s || sx + chip_w > col_x + col_w + 1.0 {
-                    break;
-                }
-                let cr = [sx, chip_y, chip_w, 22.0 * s];
-                let tgt = HitTarget::PickNextPrompt(idx);
-                let bg = if self.is_hovered(&tgt) { pal.hov } else { pal.bg };
-                dl.rect_bordered(
-                    cr[0],
-                    cr[1],
-                    cr[2],
-                    cr[3],
-                    R_SM * s,
-                    to_u32(bg),
-                    bdr,
-                    to_u32(pal.bdr),
-                );
-                text.draw_elided(
-                    dl,
-                    FontFace::UiRegular,
-                    FONT_MICRO * s,
-                    cr[0] + 9.0 * s,
-                    baseline_center(cr[1], cr[3], FONT_MICRO * s),
-                    chip_w - 16.0 * s,
-                    to_u32(pal.mut_fg),
-                    &short,
-                );
-                self.hits.push(cr, tgt);
-                sx += chip_w + 6.0 * s;
-            }
-        }
-
-        let box_r = [col_x, cy + strip_h + 8.0 * s, col_w, ch - strip_h - 16.0 * s];
+        let box_r = [col_x, cy + 10.0 * s, col_w, ch - 20.0 * s];
         let focused = self.mode == UiMode::Compose;
         dl.rect_bordered(
             box_r[0],
@@ -3513,6 +3480,8 @@ impl App {
         );
         self.hits.push(box_r, HitTarget::FocusComposer);
 
+        let ghost_suffix = self.active_ghost_suffix();
+        let sug_count = self.active_thread().next_suggestions.len();
         let text_area_h = (box_r[3] - 34.0 * s).max(18.0 * s);
         dl.push_clip(
             box_r[0] + 10.0 * s,
@@ -3521,33 +3490,55 @@ impl App {
             text_area_h,
         );
         if self.composer.is_empty() {
-            let ghost = suggestions
-                .first()
-                .map(String::as_str)
+            let ghost = ghost_suffix
+                .as_deref()
                 .unwrap_or("Message agent via native SDK... (/ for commands, Shift+Enter newline)");
-            let tab_hint_w = if !suggestions.is_empty() { 42.0 * s } else { 0.0 };
+            let hint_lbl = if ghost_suffix.is_some() && sug_count > 1 {
+                format!("Tab  {}/{}", (self.suggestion_idx % sug_count) + 1, sug_count)
+            } else {
+                "Tab".to_owned()
+            };
+            let tab_w = if ghost_suffix.is_some() {
+                text.measure(FontFace::Mono, FONT_MICRO * s, &hint_lbl) + 14.0 * s
+            } else {
+                0.0
+            };
             text.draw_elided(
                 dl,
                 FontFace::UiRegular,
                 FONT_BODY * s,
                 box_r[0] + 14.0 * s,
                 box_r[1] + 22.0 * s,
-                (box_r[2] - 28.0 * s - tab_hint_w).max(40.0 * s),
+                (box_r[2] - 28.0 * s - tab_w).max(40.0 * s),
                 to_u32(pal.ph),
                 ghost,
             );
-            if !suggestions.is_empty() {
-                let tr = [box_r[0] + box_r[2] - 44.0 * s, box_r[1] + 10.0 * s, 32.0 * s, 18.0 * s];
-                dl.rect_bordered(tr[0], tr[1], tr[2], tr[3], 3.0 * s, to_u32(pal.sec), bdr, to_u32(pal.bdr));
+            if ghost_suffix.is_some() {
+                let tr = [
+                    box_r[0] + box_r[2] - tab_w - 10.0 * s,
+                    box_r[1] + 10.0 * s,
+                    tab_w,
+                    18.0 * s,
+                ];
+                dl.rect_bordered(
+                    tr[0],
+                    tr[1],
+                    tr[2],
+                    tr[3],
+                    3.0 * s,
+                    to_u32(pal.sec),
+                    bdr,
+                    to_u32(pal.bdr),
+                );
                 text.draw_line(
                     dl,
                     FontFace::Mono,
                     FONT_MICRO * s,
                     tr[0] + 6.0 * s,
                     baseline_center(tr[1], tr[3], FONT_MICRO * s),
-                    24.0 * s,
+                    tab_w - 8.0 * s,
                     to_u32(pal.mut_fg),
-                    "Tab",
+                    &hint_lbl,
                 );
             }
             if focused {
@@ -3566,7 +3557,7 @@ impl App {
             for (vi, row_idx) in (start_row..self.composer.lines.len()).take(3).enumerate() {
                 let line = &self.composer.lines[row_idx];
                 let base_y = box_r[1] + 21.0 * s + (vi as f32) * lh;
-                text.draw_line(
+                let drawn_w = text.draw_line(
                     dl,
                     FontFace::UiRegular,
                     FONT_BODY * s,
@@ -3576,6 +3567,50 @@ impl App {
                     to_u32(pal.fg),
                     line,
                 );
+                if row_idx == 0
+                    && let Some(ref suf) = ghost_suffix
+                {
+                    let gx = box_r[0] + 12.0 * s + drawn_w;
+                    let rem = (box_r[0] + box_r[2] - 54.0 * s - gx).max(0.0);
+                    if rem > 12.0 * s {
+                        text.draw_elided(
+                            dl,
+                            FontFace::UiRegular,
+                            FONT_BODY * s,
+                            gx,
+                            base_y,
+                            rem,
+                            to_u32(pal.ph),
+                            suf,
+                        );
+                        let tr = [
+                            box_r[0] + box_r[2] - 42.0 * s,
+                            box_r[1] + 10.0 * s,
+                            32.0 * s,
+                            18.0 * s,
+                        ];
+                        dl.rect_bordered(
+                            tr[0],
+                            tr[1],
+                            tr[2],
+                            tr[3],
+                            3.0 * s,
+                            to_u32(pal.sec),
+                            bdr,
+                            to_u32(pal.bdr),
+                        );
+                        text.draw_line(
+                            dl,
+                            FontFace::Mono,
+                            FONT_MICRO * s,
+                            tr[0] + 6.0 * s,
+                            baseline_center(tr[1], tr[3], FONT_MICRO * s),
+                            24.0 * s,
+                            to_u32(pal.mut_fg),
+                            "Tab",
+                        );
+                    }
+                }
                 if focused && row_idx == self.composer.row {
                     let prefix = &line[..self.composer.col.min(line.len())];
                     let cx_pos = box_r[0]

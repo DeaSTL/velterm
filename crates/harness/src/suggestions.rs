@@ -303,6 +303,132 @@ pub fn suggest_next_prompts(ctx: &NextPromptContext) -> Vec<String> {
     out
 }
 
+/// Discovers relative workspace file paths for `@file` composer autocomplete.
+/// Uses `git ls-files --cached --others --exclude-standard` for instant `.gitignore`-aware
+/// indexing, falling back to a bounded directory walk when outside a Git repo.
+pub fn discover_workspace_files(cwd: &Path, limit: usize) -> Vec<String> {
+    if let Ok(out) = std::process::Command::new("git")
+        .arg("-C")
+        .arg(cwd)
+        .args(["ls-files", "--cached", "--others", "--exclude-standard"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        && out.status.success()
+    {
+        let mut files: Vec<String> = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .take(limit)
+            .map(str::to_owned)
+            .collect();
+        files.sort();
+        files.dedup();
+        if !files.is_empty() {
+            return files;
+        }
+    }
+
+    let mut files = Vec::new();
+    walk_workspace_files(cwd, cwd, 0, limit, &mut files);
+    files.sort();
+    files
+}
+
+fn walk_workspace_files(
+    root: &Path,
+    dir: &Path,
+    depth: usize,
+    limit: usize,
+    out: &mut Vec<String>,
+) {
+    if depth > 6 || out.len() >= limit {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        if out.len() >= limit {
+            break;
+        }
+        let path = entry.path();
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str.starts_with('.')
+            || matches!(
+                name_str.as_ref(),
+                "target" | "node_modules" | "dist" | "build" | "__pycache__"
+            )
+        {
+            continue;
+        }
+        if path.is_dir() {
+            walk_workspace_files(root, &path, depth + 1, limit, out);
+        } else if path.is_file()
+            && let Ok(rel) = path.strip_prefix(root)
+        {
+            out.push(rel.to_string_lossy().into_owned());
+        }
+    }
+}
+
+/// Fuzzy-filters workspace files for an `@query` token, ranking filename prefix matches
+/// ahead of path substrings and subsequence fuzzy hits.
+pub fn filter_workspace_files<'a>(
+    files: &'a [String],
+    query: &str,
+    max_results: usize,
+) -> Vec<&'a str> {
+    let q = query.trim().trim_start_matches('@').to_ascii_lowercase();
+    if q.is_empty() {
+        return files.iter().take(max_results).map(String::as_str).collect();
+    }
+
+    let mut scored: Vec<(u8, usize, &'a str)> = Vec::new();
+    for path in files {
+        let lower = path.to_ascii_lowercase();
+        let base = lower.rsplit('/').next().unwrap_or(&lower);
+        let rank = if base.starts_with(&q) {
+            0
+        } else if lower.starts_with(&q) {
+            1
+        } else if base.contains(&q) {
+            2
+        } else if lower.contains(&q) {
+            3
+        } else if is_subsequence(&q, &lower) {
+            4
+        } else {
+            continue;
+        };
+        scored.push((rank, path.len(), path.as_str()));
+    }
+    scored.sort_by_key(|(rank, len, path)| (*rank, *len, *path));
+    scored
+        .into_iter()
+        .take(max_results)
+        .map(|(_, _, p)| p)
+        .collect()
+}
+
+fn is_subsequence(needle: &str, haystack: &str) -> bool {
+    let mut n_chars = needle.chars();
+    let Some(mut target) = n_chars.next() else {
+        return true;
+    };
+    for ch in haystack.chars() {
+        if ch == target {
+            if let Some(next) = n_chars.next() {
+                target = next;
+            } else {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -346,5 +472,20 @@ mod tests {
             ..Default::default()
         });
         assert!(failed[0].contains("Diagnose"));
+    }
+
+    #[test]
+    fn fuzzy_filters_workspace_files_prioritizing_basename_prefix() {
+        let files = vec![
+            "crates/v2-ui/src/app.rs".to_owned(),
+            "crates/v2-ui/src/runtime.rs".to_owned(),
+            "crates/harness/src/accounts.rs".to_owned(),
+            "Cargo.toml".to_owned(),
+        ];
+        let hits = filter_workspace_files(&files, "app", 5);
+        assert_eq!(hits[0], "crates/v2-ui/src/app.rs");
+
+        let fuzzy = filter_workspace_files(&files, "v2rt", 5);
+        assert_eq!(fuzzy, vec!["crates/v2-ui/src/runtime.rs"]);
     }
 }

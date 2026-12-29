@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use vellum::clipboard::{read_clipboard, write_clipboard};
 use vellum::cmdbar::{CommandBar, CommandBarEvent, Suggestion};
 use vellum::event::{
-    BTN_LEFT, KEY_A, KEY_B, KEY_BACKSPACE, KEY_D, KEY_DELETE, KEY_DOWN, KEY_END, KEY_ENTER,
+    BTN_LEFT, KEY_A, KEY_B, KEY_BACKSPACE, KEY_C, KEY_D, KEY_DELETE, KEY_DOWN, KEY_END, KEY_ENTER,
     KEY_ESC, KEY_HOME, KEY_J, KEY_K, KEY_KPENTER, KEY_LEFT, KEY_N, KEY_RIGHT, KEY_SEMICOLON,
     KEY_T, KEY_TAB, KEY_UP, KEY_V, KEY_W, KEY_Y, KEY_Z, Modifiers, WindowEvent,
 };
@@ -31,8 +31,8 @@ use velterm_core::model::{DiffFile, DiffLineKind};
 use velterm_harness::checkpoints::CheckpointRecord;
 use velterm_harness::store::QueuedPrompt;
 use velterm_harness::suggestions::{
-    NextPromptContext, SlashItem, SlashKind, discover_slash_commands, filter_slash_commands,
-    suggest_next_prompts,
+    NextPromptContext, SlashItem, SlashKind, discover_slash_commands, discover_workspace_files,
+    filter_slash_commands, filter_workspace_files, suggest_next_prompts,
 };
 use velterm_harness::worktrees::{BranchStatus, inspect_branch_status};
 use velterm_harness::{
@@ -41,7 +41,8 @@ use velterm_harness::{
 };
 use velterm_layout::composer::MultilineComposer;
 use velterm_layout::markdown::{
-    MdBlock, SpanStyle, StyledSpan, parse_markdown, wrap_styled_spans, wrap_text,
+    MdBlock, SpanStyle, StyledSpan, highlight_code_line_for_lang, lang_from_path, parse_markdown,
+    wrap_styled_spans, wrap_text,
 };
 
 const RAIL_W: f32 = 258.0;
@@ -109,11 +110,31 @@ pub struct TurnView {
     pub account_id: String,
     pub model: Option<String>,
     pub thinking: String,
+    pub thinking_expanded: bool,
     pub text: String,
     pub tools: Vec<ToolStep>,
     pub tools_expanded: bool,
     pub approval: Option<ApprovalItem>,
     pub checkpoint: Option<CheckpointRecord>,
+}
+
+#[derive(Debug, Clone)]
+struct SelectableLine {
+    content_y_top: f32,
+    content_y_bot: f32,
+    x_left: f32,
+    x_right: f32,
+    text: String,
+}
+
+#[derive(Debug, Clone)]
+struct TimelineSelection {
+    thread_id: String,
+    anchor_x: f32,
+    anchor_y: f32,
+    focus_x: f32,
+    focus_y: f32,
+    dragging: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -210,6 +231,7 @@ enum HitTarget {
     OpenPairCmd,
     SyncVaultNow,
     PickSlash(usize),
+    PickFile(usize),
     LoginAccount(String, String),
     LogoutAccount(String, String),
     RemoveAccount(String, String),
@@ -219,8 +241,11 @@ enum HitTarget {
     ApproveOnce(String, String),
     ApproveSession(String, String),
     DenyApproval(String, String),
+    ToggleThinking(usize),
     ToggleTools(usize),
     ToggleToolOutput(usize, usize),
+    CopyCode(String),
+    CopyTurn(usize),
     DiffFile(usize),
     DiffLine(usize),
     SendDiffComments,
@@ -267,8 +292,15 @@ pub struct App {
     pub slash_catalog: Vec<SlashItem>,
     pub slash_sel_idx: usize,
     pub slash_dismissed: bool,
+    pub workspace_files: Vec<String>,
+    pub workspace_files_cwd: PathBuf,
+    pub file_sel_idx: usize,
+    pub file_dismissed: bool,
     pub suggestion_idx: usize,
     pub cmdbar: CommandBar,
+    timeline_rect: [f32; 4],
+    selectable_lines: Vec<SelectableLine>,
+    timeline_sel: Option<TimelineSelection>,
     ptys: HashMap<String, EmbeddedPty>,
     waker: WakerSender,
     hits: HitList<HitTarget>,
@@ -312,6 +344,8 @@ impl App {
             .to_owned();
 
         let slash_catalog = discover_slash_commands(&initial_cwd);
+        let workspace_files = discover_workspace_files(&initial_cwd, 1500);
+        let workspace_files_cwd = initial_cwd.clone();
         let initial_branch_status = inspect_branch_status(&initial_cwd);
         let initial_suggestions = suggest_next_prompts(&NextPromptContext {
             is_empty_thread: true,
@@ -333,6 +367,7 @@ impl App {
                 account_id: "claude-personal".to_owned(),
                 model: None,
                 thinking: String::new(),
+            thinking_expanded: false,
                 text: "Native SDK-first workspace ready on Vellum GPU (1 draw call, 0.0 idle wakeups).\n\n- Type below to send a real turn over **Claude Code**, **ACP (`agy`)**, **Codex (`app-server`)**, or **OpenCode**.\n- Type `/` in the composer for live slash & skill autocompletion, or press `Tab` to accept a next-prompt suggestion.\n- Press `:` for Vim commands (`:theme atelier`, `:diff`, `:pty`, `:ship`, `:pair`, `:vault-sync`)."
                     .to_owned(),
                 tools: Vec::new(),
@@ -407,8 +442,15 @@ impl App {
             slash_catalog,
             slash_sel_idx: 0,
             slash_dismissed: false,
+            workspace_files,
+            workspace_files_cwd,
+            file_sel_idx: 0,
+            file_dismissed: false,
             suggestion_idx: 0,
             cmdbar,
+            timeline_rect: [0.0; 4],
+            selectable_lines: Vec::new(),
+            timeline_sel: None,
             ptys: HashMap::new(),
             waker,
             hits: HitList::new(),
@@ -616,6 +658,7 @@ impl App {
                             account_id,
                             model,
                             thinking: String::new(),
+            thinking_expanded: false,
                             text: String::new(),
                             tools: Vec::new(),
                             tools_expanded: false,
@@ -766,6 +809,7 @@ impl App {
                                 account_id: aid.clone(),
                                 model: None,
                                 thinking: String::new(),
+            thinking_expanded: false,
                                 text: queued.clone(),
                                 tools: Vec::new(),
                                 tools_expanded: false,
@@ -925,6 +969,7 @@ impl App {
                 self.threads.insert(0, tv);
                 self.active_thread_idx = 0;
                 self.mode = UiMode::Compose;
+                self.refresh_workspace_files_if_needed();
                 self.dirty = true;
             }
             RuntimeEvent::BranchStatusUpdated { thread_id, status } => {
@@ -991,6 +1036,7 @@ impl App {
             account_id: aid.clone(),
             model: None,
             thinking: String::new(),
+            thinking_expanded: false,
             text: prompt,
             tools: Vec::new(),
             tools_expanded: false,
@@ -1091,6 +1137,118 @@ impl App {
         self.mode = UiMode::Compose;
     }
 
+    fn refresh_workspace_files_if_needed(&mut self) {
+        let cwd = self.active_thread().cwd.clone();
+        if cwd != self.workspace_files_cwd && self.active_thread().host_id == "local" {
+            self.workspace_files = discover_workspace_files(&cwd, 1500);
+            self.workspace_files_cwd = cwd;
+            self.file_sel_idx = 0;
+        }
+    }
+
+    /// Detects an active `@<query>` mention immediately preceding the composer cursor.
+    /// Returns `(at_byte_idx, cursor_byte_idx, query)`.
+    fn active_at_mention(&self) -> Option<(usize, usize, String)> {
+        if self.file_dismissed || self.mode != UiMode::Compose {
+            return None;
+        }
+        let line = self.composer.lines.get(self.composer.row)?;
+        let col = self.composer.col.min(line.len());
+        if !line.is_char_boundary(col) {
+            return None;
+        }
+        let before = &line[..col];
+        let at_idx = before.rfind('@')?;
+        if at_idx > 0
+            && !before[..at_idx]
+                .chars()
+                .next_back()
+                .is_some_and(char::is_whitespace)
+        {
+            return None;
+        }
+        let query = &before[at_idx + 1..];
+        if query.chars().any(char::is_whitespace) {
+            return None;
+        }
+        Some((at_idx, col, query.to_owned()))
+    }
+
+    fn file_matches(&self) -> Vec<String> {
+        let Some((_, _, query)) = self.active_at_mention() else {
+            return Vec::new();
+        };
+        filter_workspace_files(&self.workspace_files, &query, 8)
+            .into_iter()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn apply_file_mention(&mut self, rel_path: &str) {
+        let Some((at_idx, col, _)) = self.active_at_mention() else {
+            return;
+        };
+        if let Some(line) = self.composer.lines.get_mut(self.composer.row) {
+            let replacement = format!("@{rel_path} ");
+            line.replace_range(at_idx..col, &replacement);
+            self.composer.col = at_idx + replacement.len();
+        }
+        self.file_sel_idx = 0;
+        self.file_dismissed = false;
+        self.mode = UiMode::Compose;
+    }
+
+    fn normalized_timeline_selection(&self) -> Option<(f32, f32, f32, f32)> {
+        let sel = self.timeline_sel.as_ref()?;
+        if sel.thread_id != self.active_thread().id {
+            return None;
+        }
+        let dy = (sel.focus_y - sel.anchor_y).abs();
+        let dx = (sel.focus_x - sel.anchor_x).abs();
+        if dy < 3.0 && dx < 4.0 {
+            return None;
+        }
+        if sel.anchor_y < sel.focus_y
+            || ((sel.anchor_y - sel.focus_y).abs() < 4.0 && sel.anchor_x <= sel.focus_x)
+        {
+            Some((sel.anchor_x, sel.anchor_y, sel.focus_x, sel.focus_y))
+        } else {
+            Some((sel.focus_x, sel.focus_y, sel.anchor_x, sel.anchor_y))
+        }
+    }
+
+    fn extract_selected_timeline_text(&self) -> Option<String> {
+        let (sx, sy, ex, ey) = self.normalized_timeline_selection()?;
+        let mut out_lines: Vec<String> = Vec::new();
+        for ln in &self.selectable_lines {
+            if ln.content_y_bot < sy || ln.content_y_top > ey {
+                continue;
+            }
+            let width = (ln.x_right - ln.x_left).max(1.0);
+            let is_first = ln.content_y_top <= sy && sy <= ln.content_y_bot;
+            let is_last = ln.content_y_top <= ey && ey <= ln.content_y_bot;
+            let x0 = if is_first { sx } else { ln.x_left };
+            let x1 = if is_last { ex } else { ln.x_right };
+            let chars: Vec<char> = ln.text.chars().collect();
+            if chars.is_empty() {
+                continue;
+            }
+            let f0 = ((x0 - ln.x_left) / width).clamp(0.0, 1.0);
+            let f1 = ((x1 - ln.x_left) / width).clamp(0.0, 1.0);
+            let i0 = ((f0 * chars.len() as f32).floor() as usize).min(chars.len());
+            let i1 = ((f1 * chars.len() as f32).ceil() as usize).min(chars.len());
+            if i1 > i0 {
+                let slice: String = chars[i0..i1].iter().collect();
+                out_lines.push(slice);
+            }
+        }
+        if out_lines.is_empty() {
+            None
+        } else {
+            Some(out_lines.join("\n"))
+        }
+    }
+
     /// Returns the inline Tab-completion ghost text suffix for the current composer state
     /// (full suggestion when empty, or remaining suffix when typing a matching prefix).
     fn active_ghost_suffix(&self) -> Option<String> {
@@ -1144,6 +1302,15 @@ impl App {
             }
             WindowEvent::PointerMove { x, y } => {
                 self.pointer = (x, y);
+                let scroll = self.active_thread().scroll_y;
+                if let Some(ref mut sel) = self.timeline_sel
+                    && sel.dragging
+                {
+                    sel.focus_x = x;
+                    sel.focus_y = y + scroll;
+                    self.dirty = true;
+                    return;
+                }
                 let next_hov = self.hits.hit_at(x, y).cloned();
                 if next_hov != self.hovered {
                     self.hovered = next_hov;
@@ -1171,8 +1338,36 @@ impl App {
                 y,
             } => {
                 self.pointer = (x, y);
-                if pressed && button == BTN_LEFT {
-                    self.handle_click(x, y, rt);
+                if button == BTN_LEFT {
+                    if pressed {
+                        let [tx, ty, tw, th] = self.timeline_rect;
+                        let in_timeline =
+                            x >= tx && x <= tx + tw && y >= ty && y <= ty + th;
+                        if in_timeline && self.hits.hit_at(x, y).is_none() {
+                            let scroll = self.active_thread().scroll_y;
+                            let tid = self.active_thread().id.clone();
+                            self.timeline_sel = Some(TimelineSelection {
+                                thread_id: tid,
+                                anchor_x: x,
+                                anchor_y: y + scroll,
+                                focus_x: x,
+                                focus_y: y + scroll,
+                                dragging: true,
+                            });
+                            self.dirty = true;
+                        } else {
+                            self.timeline_sel = None;
+                            self.handle_click(x, y, rt);
+                        }
+                    } else if let Some(ref mut sel) = self.timeline_sel
+                        && sel.dragging
+                    {
+                        sel.dragging = false;
+                        if self.normalized_timeline_selection().is_none() {
+                            self.timeline_sel = None;
+                        }
+                        self.dirty = true;
+                    }
                 }
             }
             WindowEvent::Key {
@@ -1209,6 +1404,8 @@ impl App {
                     self.active_thread_idx = i;
                     self.acct_popover_open = false;
                     self.diff_draft = None;
+                    self.timeline_sel = None;
+                    self.refresh_workspace_files_if_needed();
                 }
             }
             HitTarget::DeleteThread(id) => {
@@ -1318,6 +1515,12 @@ impl App {
                     self.apply_slash_item(item, true, rt);
                 }
             }
+            HitTarget::PickFile(idx) => {
+                let matches = self.file_matches();
+                if let Some(path) = matches.get(idx) {
+                    self.apply_file_mention(path);
+                }
+            }
             HitTarget::PickAccount(to_id) => {
                 self.acct_popover_open = false;
                 let t = self.active_thread();
@@ -1383,6 +1586,11 @@ impl App {
             HitTarget::DenyApproval(tid, rid) => {
                 self.resolve_approval(&tid, &rid, RuntimeReply::Deny { reason: None }, rt);
             }
+            HitTarget::ToggleThinking(ti) => {
+                if let Some(turn) = self.active_thread_mut().turns.get_mut(ti) {
+                    turn.thinking_expanded = !turn.thinking_expanded;
+                }
+            }
             HitTarget::ToggleTools(ti) => {
                 if let Some(turn) = self.active_thread_mut().turns.get_mut(ti) {
                     turn.tools_expanded = !turn.tools_expanded;
@@ -1393,6 +1601,17 @@ impl App {
                     && let Some(step) = turn.tools.get_mut(si)
                 {
                     step.expanded = !step.expanded;
+                }
+            }
+            HitTarget::CopyCode(raw) => {
+                let line_cnt = raw.lines().count().max(1);
+                write_clipboard(&raw);
+                self.set_toast(format!("Copied {line_cnt} line(s) of code"), false);
+            }
+            HitTarget::CopyTurn(ti) => {
+                if let Some(turn) = self.active_thread().turns.get(ti) {
+                    write_clipboard(&turn.text);
+                    self.set_toast("Copied response to clipboard", false);
                 }
             }
             HitTarget::DiffFile(i) => {
@@ -1674,6 +1893,7 @@ impl App {
                     account_id: acct,
                     model: None,
                     thinking: String::new(),
+            thinking_expanded: false,
                     text: "Ready. Send a prompt below to start a native SDK turn.".to_owned(),
                     tools: Vec::new(),
                     tools_expanded: false,
@@ -1871,6 +2091,16 @@ impl App {
     fn handle_key(&mut self, kc: u32, mods: Modifiers, text: Option<char>, rt: &SdkRuntime) {
         self.dirty = true;
 
+        // Cmd+C / Ctrl+C copies any active mouse selection in the timeline
+        if mods.ctrl && !mods.shift && kc == KEY_C && self.mode != UiMode::Term
+            && let Some(selected) = self.extract_selected_timeline_text()
+        {
+            write_clipboard(&selected);
+            let lines = selected.lines().count().max(1);
+            self.set_toast(format!("Copied {lines} selected line(s)"), false);
+            return;
+        }
+
         // Universal Ctrl+Shift+* host layer (zero conflicts with composer or terminal)
         if mods.ctrl && mods.shift {
             match kc {
@@ -2035,9 +2265,16 @@ impl App {
             },
             UiMode::Compose => {
                 let slash_items = self.slash_matches();
+                let file_items = if slash_items.is_empty() {
+                    self.file_matches()
+                } else {
+                    Vec::new()
+                };
                 if kc == KEY_ESC {
                     if !slash_items.is_empty() {
                         self.slash_dismissed = true;
+                    } else if !file_items.is_empty() {
+                        self.file_dismissed = true;
                     } else if self.acct_popover_open
                         || self.model_popover_open
                         || self.hosts_popover_open
@@ -2069,6 +2306,25 @@ impl App {
                         KEY_ENTER | KEY_KPENTER if !mods.shift => {
                             let idx = self.slash_sel_idx.min(slash_items.len() - 1);
                             self.apply_slash_item(slash_items[idx].clone(), true, rt);
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
+                if !file_items.is_empty() {
+                    match kc {
+                        KEY_UP => {
+                            self.file_sel_idx =
+                                (self.file_sel_idx + file_items.len() - 1) % file_items.len();
+                            return;
+                        }
+                        KEY_DOWN => {
+                            self.file_sel_idx = (self.file_sel_idx + 1) % file_items.len();
+                            return;
+                        }
+                        KEY_TAB | KEY_ENTER | KEY_KPENTER if !mods.shift => {
+                            let idx = self.file_sel_idx.min(file_items.len() - 1);
+                            self.apply_file_mention(&file_items[idx]);
                             return;
                         }
                         _ => {}
@@ -2109,6 +2365,8 @@ impl App {
                         self.composer.backspace();
                         self.slash_dismissed = false;
                         self.slash_sel_idx = 0;
+                        self.file_dismissed = false;
+                        self.file_sel_idx = 0;
                     }
                     KEY_DELETE => self.composer.delete_forward(),
                     KEY_LEFT => self.composer.move_left(),
@@ -2126,6 +2384,8 @@ impl App {
                             self.composer.insert_char(ch);
                             self.slash_dismissed = false;
                             self.slash_sel_idx = 0;
+                            self.file_dismissed = false;
+                            self.file_sel_idx = 0;
                         }
                     }
                 }
@@ -2641,6 +2901,19 @@ impl App {
             let col_w = (tl_col_w - 32.0 * s).min(MAX_TIMELINE_W * s).max(180.0 * s);
             let col_x = center_x + (tl_col_w - col_w) * 0.5;
             self.draw_slash_popover(
+                dl,
+                text,
+                &pal,
+                col_x,
+                work_y + tl_h - 4.0 * s,
+                col_w,
+                s,
+                bdr,
+            );
+        } else if !self.file_matches().is_empty() {
+            let col_w = (tl_col_w - 32.0 * s).min(MAX_TIMELINE_W * s).max(180.0 * s);
+            let col_x = center_x + (tl_col_w - col_w) * 0.5;
+            self.draw_file_popover(
                 dl,
                 text,
                 &pal,
@@ -3319,6 +3592,10 @@ impl App {
         bdr: f32,
     ) {
         let [tx, ty, tw, th] = rect;
+        self.timeline_rect = rect;
+        self.selectable_lines.clear();
+        let scroll_y = self.active_thread().scroll_y;
+        let active_sel = self.normalized_timeline_selection();
         dl.push_clip(tx, ty, tw, th);
 
         // Centered ~74ch editorial reading column
@@ -3331,8 +3608,45 @@ impl App {
 
         let turns = self.active_thread().turns.clone();
         let active_tid = self.active_thread().id.clone();
-        let mut cursor_y = ty + 24.0 * s - self.active_thread().scroll_y;
+        let mut cursor_y = ty + 24.0 * s - scroll_y;
         let start_y = cursor_y;
+
+        let paint_sel = |dl: &mut DrawList,
+                         sel_lines: &mut Vec<SelectableLine>,
+                         y_top: f32,
+                         y_bot: f32,
+                         x_l: f32,
+                         x_r: f32,
+                         line_txt: String| {
+            let cy_top = y_top + scroll_y;
+            let cy_bot = y_bot + scroll_y;
+            if let Some((sx, sy, ex, ey)) = active_sel
+                && cy_bot >= sy
+                && cy_top <= ey
+            {
+                let is_first = cy_top <= sy && sy <= cy_bot;
+                let is_last = cy_top <= ey && ey <= cy_bot;
+                let hl_x0 = if is_first { sx.clamp(x_l, x_r) } else { x_l };
+                let hl_x1 = if is_last { ex.clamp(x_l, x_r) } else { x_r };
+                if hl_x1 > hl_x0 + 1.0 {
+                    dl.rect(
+                        hl_x0,
+                        y_top,
+                        hl_x1 - hl_x0,
+                        (y_bot - y_top).max(12.0 * s),
+                        2.0 * s,
+                        rgba(108, 176, 255, 62),
+                    );
+                }
+            }
+            sel_lines.push(SelectableLine {
+                content_y_top: cy_top,
+                content_y_bot: cy_bot,
+                x_left: x_l,
+                x_right: x_r,
+                text: line_txt,
+            });
+        };
 
         for (ti, turn) in turns.iter().enumerate() {
             if turn.is_user {
@@ -3365,6 +3679,16 @@ impl App {
                     );
                     let mut ly = cursor_y + pad_y + 13.5 * s;
                     for line in &wrapped {
+                        let lw = text.measure(FontFace::UiRegular, body_fs, line);
+                        paint_sel(
+                            dl,
+                            &mut self.selectable_lines,
+                            ly - 14.0 * s,
+                            ly + 5.0 * s,
+                            bx + pad_x,
+                            (bx + pad_x + lw).min(bx + bubble_w - pad_x),
+                            line.clone(),
+                        );
                         text.draw_line(
                             dl,
                             FontFace::UiRegular,
@@ -3418,13 +3742,125 @@ impl App {
                         FONT_MICRO * s,
                         col_x + 21.0 * s + adv,
                         cursor_y + 12.0 * s,
-                        (col_w - adv - 28.0 * s).max(0.0),
+                        (col_w - adv - 76.0 * s).max(0.0),
                         to_u32(pal.ph),
                         short_m,
                     );
                 }
+                if !turn.text.is_empty() {
+                    let cp_r = [col_x + col_w - 40.0 * s, cursor_y - 1.0 * s, 40.0 * s, 19.0 * s];
+                    let cp_tgt = HitTarget::CopyTurn(ti);
+                    if self.is_hovered(&cp_tgt) {
+                        dl.rect(cp_r[0], cp_r[1], cp_r[2], cp_r[3], R_SM * s, to_u32(pal.hov));
+                    }
+                    text.draw_line(
+                        dl,
+                        FontFace::UiRegular,
+                        FONT_MICRO * s,
+                        cp_r[0] + 6.0 * s,
+                        baseline_center(cp_r[1], cp_r[3], FONT_MICRO * s),
+                        32.0 * s,
+                        to_u32(if self.is_hovered(&cp_tgt) {
+                            pal.fg
+                        } else {
+                            pal.ph
+                        }),
+                        "Copy",
+                    );
+                    self.hits.push_clipped(cp_r, [tx, ty, tw, th], cp_tgt);
+                }
             }
             cursor_y += 24.0 * s;
+
+            // Whisper-quiet collapsible Thinking / Reasoning disclosure
+            if !turn.thinking.is_empty() {
+                let clean_think = sanitize_display_text(&turn.thinking);
+                let words = clean_think.split_whitespace().count();
+                let lbl = format!("Thought · {words} words");
+                let pill_w =
+                    (text.measure(FontFace::UiRegular, FONT_META * s, &lbl) + 34.0 * s).min(col_w);
+                let hdr_r = [col_x, cursor_y, pill_w, 23.0 * s];
+                if hdr_r[1] + hdr_r[3] >= ty && hdr_r[1] <= ty + th {
+                    let tgt = HitTarget::ToggleThinking(ti);
+                    if self.is_hovered(&tgt) || turn.thinking_expanded {
+                        dl.rect(
+                            hdr_r[0],
+                            hdr_r[1],
+                            hdr_r[2],
+                            hdr_r[3],
+                            R_SM * s,
+                            to_u32(if self.is_hovered(&tgt) { pal.hov } else { pal.sec }),
+                        );
+                    }
+                    draw_chevron_icon(
+                        text,
+                        dl,
+                        hdr_r[0] + 10.0 * s,
+                        hdr_r[1] + hdr_r[3] * 0.5,
+                        10.0,
+                        s,
+                        to_u32(pal.ph),
+                        turn.thinking_expanded,
+                    );
+                    text.draw_line(
+                        dl,
+                        FontFace::UiRegular,
+                        FONT_META * s,
+                        hdr_r[0] + 21.0 * s,
+                        baseline_center(hdr_r[1], hdr_r[3], FONT_META * s),
+                        hdr_r[2] - 26.0 * s,
+                        to_u32(pal.ph),
+                        &lbl,
+                    );
+                    self.hits.push_clipped(hdr_r, [tx, ty, tw, th], tgt);
+                }
+                cursor_y += 26.0 * s;
+
+                if turn.thinking_expanded {
+                    let guide_start = cursor_y;
+                    let think_lh = 18.5 * s;
+                    let wrapped = wrap_text(&clean_think, col_w - 22.0 * s, |seg| {
+                        text.measure(FontFace::UiRegular, FONT_META * s, seg)
+                    });
+                    for line in wrapped.iter().take(40) {
+                        if cursor_y + think_lh >= ty && cursor_y <= ty + th {
+                            let lw = text.measure(FontFace::UiRegular, FONT_META * s, line);
+                            paint_sel(
+                                dl,
+                                &mut self.selectable_lines,
+                                cursor_y,
+                                cursor_y + think_lh,
+                                col_x + 16.0 * s,
+                                (col_x + 16.0 * s + lw).min(col_x + col_w),
+                                line.clone(),
+                            );
+                            text.draw_line(
+                                dl,
+                                FontFace::UiRegular,
+                                FONT_META * s,
+                                col_x + 16.0 * s,
+                                cursor_y + 13.0 * s,
+                                col_w - 20.0 * s,
+                                to_u32(pal.mut_fg),
+                                line,
+                            );
+                        }
+                        cursor_y += think_lh;
+                    }
+                    let guide_h = (cursor_y - guide_start - 3.0 * s).max(0.0);
+                    if guide_h > 0.0 && guide_start + guide_h >= ty && guide_start <= ty + th {
+                        dl.rect(
+                            col_x + 6.0 * s,
+                            guide_start,
+                            (1.5 * s).max(1.0),
+                            guide_h,
+                            R_NONE,
+                            to_u32(pal.bdr),
+                        );
+                    }
+                    cursor_y += 8.0 * s;
+                }
+            }
 
             // Borderless inline tool disclosure (zero 740px form-input box!)
             if !turn.tools.is_empty() {
@@ -3570,6 +4006,16 @@ impl App {
                         MdBlock::Heading { text: heading, .. } => {
                             cursor_y += 6.0 * s;
                             if cursor_y + 26.0 * s >= ty && cursor_y <= ty + th {
+                                let hw = text.measure(FontFace::UiSemiBold, (FONT_TITLE + 1.0) * s, &heading);
+                                paint_sel(
+                                    dl,
+                                    &mut self.selectable_lines,
+                                    cursor_y,
+                                    cursor_y + 24.0 * s,
+                                    col_x,
+                                    (col_x + hw).min(col_x + col_w),
+                                    heading.clone(),
+                                );
                                 text.draw_elided(
                                     dl,
                                     FontFace::UiSemiBold,
@@ -3589,6 +4035,20 @@ impl App {
                             });
                             for line in &wrapped {
                                 if cursor_y + line_h >= ty && cursor_y <= ty + th {
+                                    let lw: f32 = line
+                                        .iter()
+                                        .map(|sp| measure_styled_span(text, &sp.text, sp.style, body_fs, inline_code_fs, s))
+                                        .sum();
+                                    let plain: String = line.iter().map(|sp| sp.text.as_str()).collect();
+                                    paint_sel(
+                                        dl,
+                                        &mut self.selectable_lines,
+                                        cursor_y,
+                                        cursor_y + line_h,
+                                        col_x,
+                                        (col_x + lw).min(col_x + col_w),
+                                        plain,
+                                    );
                                     draw_styled_spans_line(
                                         dl,
                                         text,
@@ -3626,6 +4086,20 @@ impl App {
                             }
                             for line in &wrapped {
                                 if cursor_y + line_h >= ty && cursor_y <= ty + th {
+                                    let lw: f32 = line
+                                        .iter()
+                                        .map(|sp| measure_styled_span(text, &sp.text, sp.style, body_fs, inline_code_fs, s))
+                                        .sum();
+                                    let plain: String = line.iter().map(|sp| sp.text.as_str()).collect();
+                                    paint_sel(
+                                        dl,
+                                        &mut self.selectable_lines,
+                                        cursor_y,
+                                        cursor_y + line_h,
+                                        col_x + 14.0 * s,
+                                        (col_x + 14.0 * s + lw).min(col_x + col_w),
+                                        plain,
+                                    );
                                     draw_styled_spans_line(
                                         dl,
                                         text,
@@ -3662,6 +4136,20 @@ impl App {
                                             to_u32(pal.mut_fg),
                                         );
                                     }
+                                    let lw: f32 = line
+                                        .iter()
+                                        .map(|sp| measure_styled_span(text, &sp.text, sp.style, body_fs, inline_code_fs, s))
+                                        .sum();
+                                    let plain: String = line.iter().map(|sp| sp.text.as_str()).collect();
+                                    paint_sel(
+                                        dl,
+                                        &mut self.selectable_lines,
+                                        cursor_y,
+                                        cursor_y + line_h,
+                                        col_x + 18.0 * s,
+                                        (col_x + 18.0 * s + lw).min(col_x + col_w),
+                                        plain,
+                                    );
                                     draw_styled_spans_line(
                                         dl,
                                         text,
@@ -3681,7 +4169,7 @@ impl App {
                             }
                             cursor_y += 5.5 * s;
                         }
-                        MdBlock::CodeBlock { lang, lines } => {
+                        MdBlock::CodeBlock { lang, raw, lines } => {
                             let box_h =
                                 28.0 * s + (lines.len().max(1) as f32) * code_lh + 12.0 * s;
                             if cursor_y + box_h >= ty && cursor_y <= ty + th {
@@ -3709,22 +4197,59 @@ impl App {
                                     FONT_MICRO * s,
                                     col_x + 12.0 * s,
                                     cursor_y + 16.0 * s,
-                                    col_w - 24.0 * s,
+                                    col_w - 72.0 * s,
                                     to_u32(pal.mut_fg),
                                     if lang.is_empty() { "code" } else { &lang },
                                 );
+                                let cp_r = [
+                                    col_x + col_w - 50.0 * s,
+                                    cursor_y + 3.0 * s,
+                                    44.0 * s,
+                                    19.0 * s,
+                                ];
+                                let cp_tgt = HitTarget::CopyCode(raw);
+                                if self.is_hovered(&cp_tgt) {
+                                    dl.rect(
+                                        cp_r[0],
+                                        cp_r[1],
+                                        cp_r[2],
+                                        cp_r[3],
+                                        R_SM * s,
+                                        to_u32(pal.hov),
+                                    );
+                                }
+                                text.draw_line(
+                                    dl,
+                                    FontFace::UiRegular,
+                                    FONT_MICRO * s,
+                                    cp_r[0] + 8.0 * s,
+                                    baseline_center(cp_r[1], cp_r[3], FONT_MICRO * s),
+                                    32.0 * s,
+                                    to_u32(if self.is_hovered(&cp_tgt) {
+                                        pal.fg
+                                    } else {
+                                        pal.mut_fg
+                                    }),
+                                    "Copy",
+                                );
+                                self.hits.push_clipped(cp_r, [tx, ty, tw, th], cp_tgt);
                                 let mut cy = cursor_y + 42.0 * s;
                                 for code_line in &lines {
+                                    let plain_code: String =
+                                        code_line.iter().map(|sp| sp.text.as_str()).collect();
+                                    let cw = text.measure(FontFace::Mono, FONT_META * s, &plain_code);
+                                    paint_sel(
+                                        dl,
+                                        &mut self.selectable_lines,
+                                        cy - 13.0 * s,
+                                        cy + 5.0 * s,
+                                        col_x + 12.0 * s,
+                                        (col_x + 12.0 * s + cw).min(col_x + col_w - 12.0 * s),
+                                        plain_code,
+                                    );
                                     let mut cx = col_x + 12.0 * s;
                                     for sp in code_line {
-                                        let col = match sp.style {
-                                            SpanStyle::Keyword => to_u32(pal.acc),
-                                            SpanStyle::TypeName => rgba(108, 176, 255, 255),
-                                            SpanStyle::StringLit => to_u32(pal.ok),
-                                            SpanStyle::Comment => to_u32(pal.ph),
-                                            SpanStyle::Number => rgba(234, 179, 84, 255),
-                                            _ => to_u32(pal.fg),
-                                        };
+                                        let col = code_span_color(sp.style, pal);
                                         let adv = text.draw_line(
                                             dl,
                                             FontFace::Mono,
@@ -5189,6 +5714,97 @@ impl App {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn draw_file_popover(
+        &mut self,
+        dl: &mut DrawList,
+        text: &mut TextEngine,
+        pal: &Palette,
+        x: f32,
+        bottom_y: f32,
+        max_w: f32,
+        s: f32,
+        bdr: f32,
+    ) {
+        let items = self.file_matches();
+        if items.is_empty() {
+            return;
+        }
+        if self.file_sel_idx >= items.len() {
+            self.file_sel_idx = items.len() - 1;
+        }
+
+        let pw = max_w.min(480.0 * s);
+        let hdr_h = 26.0 * s;
+        let row_h = 28.0 * s;
+        let ph = hdr_h + (items.len() as f32) * row_h + 8.0 * s;
+        let py = (bottom_y - ph).max(HEADER_H * s + 8.0 * s);
+
+        draw_modal_card(dl, x, py, pw, ph, s, pal, 1.0);
+        text.draw_line(
+            dl,
+            FontFace::UiSemiBold,
+            FONT_MICRO * s,
+            x + 12.0 * s,
+            baseline_center(py, hdr_h, FONT_MICRO * s),
+            pw - 130.0 * s,
+            to_u32(pal.mut_fg),
+            "Mention workspace file (@)",
+        );
+        text.draw_line(
+            dl,
+            FontFace::Mono,
+            FONT_MICRO * s,
+            x + pw - 116.0 * s,
+            baseline_center(py, hdr_h, FONT_MICRO * s),
+            106.0 * s,
+            to_u32(pal.ph),
+            "Tab / Enter",
+        );
+        dl.rect(x, py + hdr_h, pw, bdr, R_NONE, to_u32(pal.bdr));
+
+        let mut ry = py + hdr_h + 4.0 * s;
+        for (idx, rel_path) in items.iter().enumerate() {
+            let rr = [x + 5.0 * s, ry, pw - 10.0 * s, row_h - 2.0 * s];
+            let tgt = HitTarget::PickFile(idx);
+            if idx == self.file_sel_idx {
+                dl.rect(rr[0], rr[1], rr[2], rr[3], R_SM * s, to_u32(pal.sel));
+            } else if self.is_hovered(&tgt) {
+                dl.rect(rr[0], rr[1], rr[2], rr[3], R_SM * s, to_u32(pal.hov));
+            }
+            let (dir, base) = match rel_path.rsplit_once('/') {
+                Some((d, b)) => (Some(d), b),
+                None => (None, rel_path.as_str()),
+            };
+            let bw = text.draw_line(
+                dl,
+                FontFace::MonoBold,
+                FONT_META * s,
+                rr[0] + 10.0 * s,
+                baseline_center(rr[1], rr[3], FONT_META * s),
+                (rr[2] * 0.55).max(110.0 * s),
+                to_u32(pal.fg),
+                base,
+            );
+            if let Some(d) = dir {
+                let dx = rr[0] + 18.0 * s + bw;
+                let dw = (rr[0] + rr[2] - dx - 8.0 * s).max(0.0);
+                text.draw_elided(
+                    dl,
+                    FontFace::Mono,
+                    FONT_MICRO * s,
+                    dx,
+                    baseline_center(rr[1], rr[3], FONT_MICRO * s),
+                    dw,
+                    to_u32(pal.ph),
+                    d,
+                );
+            }
+            self.hits.push(rr, tgt);
+            ry += row_h;
+        }
+    }
+
     fn draw_hosts_popover(
         &mut self,
         dl: &mut DrawList,
@@ -5614,6 +6230,7 @@ impl App {
         dl.push_clip(code_clip[0], code_clip[1], code_clip[2], code_clip[3]);
 
         let f = &files[self.diff_file_idx.min(files.len() - 1)];
+        let diff_lang = lang_from_path(&f.path);
         let lh = 17.5 * s;
         let mut ly = code_y + 8.0 * s - self.diff_scroll_y;
         let active_draft = self.diff_draft.clone();
@@ -5623,13 +6240,13 @@ impl App {
             let tgt = HitTarget::DiffLine(li);
             let line_hovered = self.is_hovered(&tgt);
             if ly + lh >= code_y && ly <= code_y + code_h {
-                let (bg, fg, prefix) = match ln.kind {
-                    DiffLineKind::Add => (Some(rgba(74, 222, 128, 24)), to_u32(pal.fg), "+"),
-                    DiffLineKind::Del => (Some(rgba(229, 107, 95, 26)), to_u32(pal.fg), "-"),
+                let (bg, sign_col, prefix) = match ln.kind {
+                    DiffLineKind::Add => (Some(rgba(74, 222, 128, 24)), to_u32(pal.ok), "+"),
+                    DiffLineKind::Del => (Some(rgba(229, 107, 95, 26)), to_u32(pal.err), "-"),
                     DiffLineKind::Hunk => {
                         (Some(to_u32(pal.sec)), rgba(108, 176, 255, 255), "")
                     }
-                    DiffLineKind::Context => (None, to_u32(pal.mut_fg), " "),
+                    DiffLineKind::Context => (None, to_u32(pal.ph), " "),
                 };
                 if line_hovered {
                     dl.rect(
@@ -5661,17 +6278,53 @@ impl App {
                         to_u32(pal.acc),
                     );
                 }
-                let txt = format!("{prefix}{}", ln.text);
-                text.draw_elided(
-                    dl,
-                    FontFace::Mono,
-                    FONT_MICRO * s,
-                    dx + 10.0 * s,
-                    ly + 12.5 * s,
-                    dw - 30.0 * s,
-                    fg,
-                    &txt,
-                );
+                if ln.kind == DiffLineKind::Hunk {
+                    text.draw_elided(
+                        dl,
+                        FontFace::Mono,
+                        FONT_MICRO * s,
+                        dx + 10.0 * s,
+                        ly + 12.5 * s,
+                        dw - 30.0 * s,
+                        sign_col,
+                        &ln.text,
+                    );
+                } else {
+                    let sign_w = text.draw_line(
+                        dl,
+                        FontFace::MonoBold,
+                        FONT_MICRO * s,
+                        dx + 10.0 * s,
+                        ly + 12.5 * s,
+                        14.0 * s,
+                        sign_col,
+                        prefix,
+                    );
+                    let mut cx = dx + 10.0 * s + sign_w;
+                    let right_lim = dx + dw - 22.0 * s;
+                    let spans = highlight_code_line_for_lang(&ln.text, diff_lang);
+                    for sp in &spans {
+                        let rem = (right_lim - cx).max(0.0);
+                        if rem <= 1.0 {
+                            break;
+                        }
+                        let col = if ln.kind == DiffLineKind::Context && sp.style == SpanStyle::Plain {
+                            to_u32(pal.mut_fg)
+                        } else {
+                            code_span_color(sp.style, pal)
+                        };
+                        cx += text.draw_line(
+                            dl,
+                            FontFace::Mono,
+                            FONT_MICRO * s,
+                            cx,
+                            ly + 12.5 * s,
+                            rem,
+                            col,
+                            &sp.text,
+                        );
+                    }
+                }
                 self.hits.push_clipped(line_rect, code_clip, tgt);
             }
             ly += lh;
@@ -5957,6 +6610,7 @@ fn rebuild_thread_from_hydrated(h: HydratedThread) -> ThreadView {
                     account_id,
                     model: None,
                     thinking: String::new(),
+            thinking_expanded: false,
                     text,
                     tools: Vec::new(),
                     tools_expanded: false,
@@ -5975,6 +6629,7 @@ fn rebuild_thread_from_hydrated(h: HydratedThread) -> ThreadView {
                     account_id,
                     model,
                     thinking: String::new(),
+            thinking_expanded: false,
                     text: String::new(),
                     tools: Vec::new(),
                     tools_expanded: false,
@@ -6025,6 +6680,7 @@ fn rebuild_thread_from_hydrated(h: HydratedThread) -> ThreadView {
             account_id: h.thread.account_id.clone(),
             model: None,
             thinking: String::new(),
+            thinking_expanded: false,
             text: "Hydrated persisted thread from SQLite WAL. Send a message below to resume."
                 .to_owned(),
             tools: Vec::new(),
@@ -6169,6 +6825,19 @@ fn sanitize_display_text(raw: &str) -> String {
         out.push(ch);
     }
     out
+}
+
+fn code_span_color(style: SpanStyle, pal: &Palette) -> u32 {
+    match style {
+        SpanStyle::Keyword => to_u32(pal.acc),
+        SpanStyle::TypeName => rgba(108, 176, 255, 255),
+        SpanStyle::StringLit => to_u32(pal.ok),
+        SpanStyle::Comment => to_u32(pal.ph),
+        SpanStyle::Number => rgba(234, 179, 84, 255),
+        SpanStyle::Macro => rgba(184, 148, 255, 255),
+        SpanStyle::Property => rgba(94, 212, 200, 255),
+        _ => to_u32(pal.fg),
+    }
 }
 
 fn measure_styled_span(

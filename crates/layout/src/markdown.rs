@@ -11,6 +11,8 @@ pub enum SpanStyle {
     StringLit,
     Comment,
     Number,
+    Macro,
+    Property,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,6 +39,7 @@ pub enum MdBlock {
     },
     CodeBlock {
         lang: String,
+        raw: String,
         lines: Vec<Vec<StyledSpan>>,
     },
 }
@@ -47,6 +50,7 @@ pub fn parse_markdown(input: &str) -> Vec<MdBlock> {
     let mut blocks = Vec::new();
     let mut in_code = false;
     let mut code_lang = String::new();
+    let mut code_raw_lines: Vec<String> = Vec::new();
     let mut code_lines: Vec<Vec<StyledSpan>> = Vec::new();
     let mut para_buf = String::new();
 
@@ -66,6 +70,7 @@ pub fn parse_markdown(input: &str) -> Vec<MdBlock> {
             if in_code {
                 blocks.push(MdBlock::CodeBlock {
                     lang: std::mem::take(&mut code_lang),
+                    raw: std::mem::take(&mut code_raw_lines).join("\n"),
                     lines: std::mem::take(&mut code_lines),
                 });
                 in_code = false;
@@ -78,7 +83,8 @@ pub fn parse_markdown(input: &str) -> Vec<MdBlock> {
         }
 
         if in_code {
-            code_lines.push(highlight_code_line(raw_line));
+            code_raw_lines.push(raw_line.to_owned());
+            code_lines.push(highlight_code_line_for_lang(raw_line, &code_lang));
             continue;
         }
 
@@ -125,6 +131,7 @@ pub fn parse_markdown(input: &str) -> Vec<MdBlock> {
     if in_code {
         blocks.push(MdBlock::CodeBlock {
             lang: code_lang,
+            raw: code_raw_lines.join("\n"),
             lines: code_lines,
         });
     } else {
@@ -219,28 +226,148 @@ fn parse_inline_spans(text: &str) -> Vec<StyledSpan> {
     out
 }
 
-const KEYWORDS: &[&str] = &[
+const KEYWORDS_COMMON: &[&str] = &[
     "fn", "pub", "async", "await", "let", "mut", "struct", "enum", "impl", "trait", "for", "if",
     "else", "match", "return", "use", "mod", "const", "static", "where", "while", "loop", "true",
-    "false", "self", "Self", "function", "export", "import", "from", "class", "type", "def",
+    "false", "self", "Self", "in", "as", "ref", "move", "unsafe", "extern", "crate", "super",
+    "break", "continue", "dyn", "type", "function", "export", "import", "from", "class", "interface",
+    "extends", "implements", "new", "var", "null", "undefined", "void", "typeof", "readonly",
+    "def", "None", "True", "False", "lambda", "with", "yield", "raise", "try", "except", "finally",
+    "pass", "elif", "and", "or", "not", "is", "func", "guard", "actor", "protocol", "extension",
+    "private", "public", "internal", "fileprivate", "open", "override", "final", "defer", "go",
+    "chan", "select", "package", "switch", "case", "default", "fallthrough", "nil", "SELECT",
+    "FROM", "WHERE", "INSERT", "INTO", "VALUES", "UPDATE", "DELETE", "CREATE", "TABLE", "INDEX",
+    "ORDER", "BY", "LIMIT", "JOIN", "LEFT", "ON", "AND", "OR", "NOT", "NULL", "PRIMARY", "KEY",
 ];
 
-/// Fast, zero-regex line highlighter for Rust/TS/Python/Shell code blocks.
+/// Infers a short syntax-highlighting language tag from a file path or extension.
+pub fn lang_from_path(path: &str) -> &'static str {
+    let ext = path.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    match ext.as_str() {
+        "rs" => "rust",
+        "ts" | "tsx" | "mts" => "ts",
+        "js" | "jsx" | "mjs" | "cjs" => "js",
+        "py" | "pyi" => "python",
+        "swift" => "swift",
+        "go" => "go",
+        "json" | "jsonc" => "json",
+        "toml" => "toml",
+        "yaml" | "yml" => "yaml",
+        "sh" | "bash" | "zsh" => "sh",
+        "sql" => "sql",
+        "c" | "h" | "cc" | "cpp" | "hpp" => "cpp",
+        "md" | "markdown" => "md",
+        _ => "",
+    }
+}
+
+/// Fast, zero-regex line highlighter for common programming languages.
 pub fn highlight_code_line(line: &str) -> Vec<StyledSpan> {
+    highlight_code_line_for_lang(line, "")
+}
+
+/// Language-aware zero-regex line highlighter supporting Rust, TS/JS, Python, Swift, Go,
+/// JSON, TOML/YAML, Shell, SQL, and C/C++.
+pub fn highlight_code_line_for_lang(line: &str, lang: &str) -> Vec<StyledSpan> {
+    let lang = lang.trim().to_ascii_lowercase();
+    let hash_comments = matches!(
+        lang.as_str(),
+        "py" | "python" | "sh" | "bash" | "zsh" | "shell" | "toml" | "yaml" | "yml" | "rb" | ""
+    );
+    let dash_comments = matches!(lang.as_str(), "sql" | "lua" | "haskell");
+    let is_json = matches!(lang.as_str(), "json" | "jsonc");
+    let is_config = matches!(lang.as_str(), "toml" | "yaml" | "yml");
+
     let mut out = Vec::new();
     let bytes = line.as_bytes();
     let mut i = 0;
 
+    // TOML section headers `[dependencies]`
+    if is_config && line.trim_start().starts_with('[') && line.trim_end().ends_with(']') {
+        return vec![StyledSpan {
+            text: line.to_owned(),
+            style: SpanStyle::TypeName,
+        }];
+    }
+
     while i < bytes.len() {
-        if line[i..].starts_with("//") || (i == 0 && line.trim_start().starts_with('#')) {
+        // Line comments
+        if line[i..].starts_with("//")
+            || (dash_comments && line[i..].starts_with("--"))
+            || (hash_comments
+                && bytes[i] == b'#'
+                && !line[i..].starts_with("#[")
+                && !line[i..].starts_with("#!["))
+        {
             out.push(StyledSpan {
                 text: line[i..].to_owned(),
                 style: SpanStyle::Comment,
             });
             break;
         }
-        if bytes[i] == b'"' || bytes[i] == b'\'' {
+
+        // Rust attributes `#[...]` / `#![...]`
+        if line[i..].starts_with("#[") || line[i..].starts_with("#![") {
+            let start = i;
+            let mut depth = 0usize;
+            while i < bytes.len() {
+                if bytes[i] == b'[' {
+                    depth += 1;
+                } else if bytes[i] == b']' {
+                    depth = depth.saturating_sub(1);
+                    i += 1;
+                    if depth == 0 {
+                        break;
+                    }
+                    continue;
+                }
+                i += 1;
+            }
+            out.push(StyledSpan {
+                text: line[start..i].to_owned(),
+                style: SpanStyle::Macro,
+            });
+            continue;
+        }
+
+        // Decorators / Swift attributes (`@MainActor`, `@dataclass`)
+        if bytes[i] == b'@'
+            && i + 1 < bytes.len()
+            && (bytes[i + 1].is_ascii_alphabetic() || bytes[i + 1] == b'_')
+        {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            out.push(StyledSpan {
+                text: line[start..i].to_owned(),
+                style: SpanStyle::Macro,
+            });
+            continue;
+        }
+
+        // String literals (`"`, `'`, or JS/TS template `` ` ``)
+        if bytes[i] == b'"' || bytes[i] == b'\'' || bytes[i] == b'`' {
             let quote = bytes[i];
+            // Rust lifetime `'a` / `'static` — don't treat as an unclosed string literal!
+            if quote == b'\''
+                && matches!(lang.as_str(), "rs" | "rust" | "")
+                && i + 1 < bytes.len()
+                && (bytes[i + 1].is_ascii_alphabetic() || bytes[i + 1] == b'_')
+                && !line[i + 1..].starts_with(|c: char| c != '\'' && line[i + 2..].starts_with('\''))
+            {
+                let start = i;
+                i += 1;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                out.push(StyledSpan {
+                    text: line[start..i].to_owned(),
+                    style: SpanStyle::Macro,
+                });
+                continue;
+            }
             let start = i;
             i += 1;
             while i < bytes.len() {
@@ -254,19 +381,42 @@ pub fn highlight_code_line(line: &str) -> Vec<StyledSpan> {
                     break;
                 }
             }
+            let is_json_key = is_json && line[i..].trim_start().starts_with(':');
             out.push(StyledSpan {
                 text: line[start..i].to_owned(),
-                style: SpanStyle::StringLit,
+                style: if is_json_key {
+                    SpanStyle::Property
+                } else {
+                    SpanStyle::StringLit
+                },
             });
             continue;
         }
+
+        // Identifiers, keywords, macros (`println!`), config keys (`key = ...` / `key: ...`), types
         if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
             let start = i;
-            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || (is_config && bytes[i] == b'-'))
+            {
                 i += 1;
             }
+            if i < bytes.len() && bytes[i] == b'!' {
+                i += 1;
+                out.push(StyledSpan {
+                    text: line[start..i].to_owned(),
+                    style: SpanStyle::Macro,
+                });
+                continue;
+            }
             let word = &line[start..i];
-            let style = if KEYWORDS.contains(&word) {
+            let rest_trim = line[i..].trim_start();
+            let style = if is_config
+                && (rest_trim.starts_with('=') || rest_trim.starts_with(':'))
+                && line[..start].trim().is_empty()
+            {
+                SpanStyle::Property
+            } else if KEYWORDS_COMMON.contains(&word) {
                 SpanStyle::Keyword
             } else if word.bytes().next().is_some_and(|b| b.is_ascii_uppercase()) {
                 SpanStyle::TypeName
@@ -279,6 +429,8 @@ pub fn highlight_code_line(line: &str) -> Vec<StyledSpan> {
             });
             continue;
         }
+
+        // Numbers (decimal, hex `0x..`, floats)
         if bytes[i].is_ascii_digit() {
             let start = i;
             while i < bytes.len()
@@ -299,10 +451,16 @@ pub fn highlight_code_line(line: &str) -> Vec<StyledSpan> {
         } else {
             break;
         }
-        out.push(StyledSpan {
-            text: line[start..i].to_owned(),
-            style: SpanStyle::Plain,
-        });
+        if let Some(last) = out.last_mut()
+            && last.style == SpanStyle::Plain
+        {
+            last.text.push_str(&line[start..i]);
+        } else {
+            out.push(StyledSpan {
+                text: line[start..i].to_owned(),
+                style: SpanStyle::Plain,
+            });
+        }
     }
     out
 }
@@ -486,5 +644,19 @@ mod tests {
             .flatten()
             .any(|sp| sp.style == SpanStyle::Bold && sp.text == "all");
         assert!(has_code && has_bold);
+    }
+
+    #[test]
+    fn highlights_rust_macros_attributes_lifetimes_and_json_keys() {
+        let rs = highlight_code_line_for_lang("#[derive(Debug)] pub fn run<'a>() { println!(\"hi\"); }", "rust");
+        assert!(rs.iter().any(|s| s.style == SpanStyle::Macro && s.text == "#[derive(Debug)]"));
+        assert!(rs.iter().any(|s| s.style == SpanStyle::Macro && s.text == "'a"));
+        assert!(rs.iter().any(|s| s.style == SpanStyle::Macro && s.text == "println!"));
+        assert!(rs.iter().any(|s| s.style == SpanStyle::StringLit && s.text == "\"hi\""));
+
+        let js = highlight_code_line_for_lang("  \"model\": \"claude-sonnet\",", "json");
+        assert!(js.iter().any(|s| s.style == SpanStyle::Property && s.text == "\"model\""));
+        assert!(js.iter().any(|s| s.style == SpanStyle::StringLit && s.text == "\"claude-sonnet\""));
+        assert_eq!(lang_from_path("crates/v2-ui/src/app.rs"), "rust");
     }
 }

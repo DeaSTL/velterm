@@ -31,6 +31,14 @@ pub struct StoredEvent {
     pub created_at: i64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueuedPrompt {
+    pub id: i64,
+    pub thread_id: String,
+    pub prompt: String,
+    pub created_at: i64,
+}
+
 pub struct VeltermStore {
     conn: Connection,
     event_log_id: String,
@@ -284,6 +292,78 @@ impl VeltermStore {
         }
         Ok(out)
     }
+
+    pub fn enqueue_prompt(&self, thread_id: &str, prompt: &str, now: i64) -> Result<QueuedPrompt> {
+        self.conn.execute(
+            "INSERT INTO prompt_queue(thread_id, prompt, created_at) VALUES (?1, ?2, ?3)",
+            params![thread_id, prompt, now],
+        )?;
+        let id = self.conn.last_insert_rowid();
+        Ok(QueuedPrompt {
+            id,
+            thread_id: thread_id.to_owned(),
+            prompt: prompt.to_owned(),
+            created_at: now,
+        })
+    }
+
+    pub fn list_queued_prompts(&self, thread_id: &str) -> Result<Vec<QueuedPrompt>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, thread_id, prompt, created_at FROM prompt_queue
+             WHERE thread_id = ?1 ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map(params![thread_id], |row| {
+            Ok(QueuedPrompt {
+                id: row.get(0)?,
+                thread_id: row.get(1)?,
+                prompt: row.get(2)?,
+                created_at: row.get(3)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn pop_next_prompt(&self, thread_id: &str) -> Result<Option<QueuedPrompt>> {
+        let next: Option<QueuedPrompt> = self
+            .conn
+            .query_row(
+                "SELECT id, thread_id, prompt, created_at FROM prompt_queue
+                 WHERE thread_id = ?1 ORDER BY id ASC LIMIT 1",
+                params![thread_id],
+                |row| {
+                    Ok(QueuedPrompt {
+                        id: row.get(0)?,
+                        thread_id: row.get(1)?,
+                        prompt: row.get(2)?,
+                        created_at: row.get(3)?,
+                    })
+                },
+            )
+            .ok();
+        if let Some(ref item) = next {
+            self.conn
+                .execute("DELETE FROM prompt_queue WHERE id = ?1", params![item.id])?;
+        }
+        Ok(next)
+    }
+
+    pub fn delete_queued_prompt(&self, id: i64) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM prompt_queue WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    pub fn clear_prompt_queue(&self, thread_id: &str) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM prompt_queue WHERE thread_id = ?1",
+            params![thread_id],
+        )?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -353,6 +433,16 @@ mod tests {
 
         store.rename_thread("thr-1", "Renamed Title").unwrap();
         assert_eq!(store.list_threads().unwrap()[0].title, "Renamed Title");
+
+        let q1 = store.enqueue_prompt("thr-1", "follow up 1", 200).unwrap();
+        let q2 = store.enqueue_prompt("thr-1", "follow up 2", 201).unwrap();
+        assert_eq!(store.list_queued_prompts("thr-1").unwrap().len(), 2);
+        let popped = store.pop_next_prompt("thr-1").unwrap().unwrap();
+        assert_eq!(popped.id, q1.id);
+        assert_eq!(popped.prompt, "follow up 1");
+        store.delete_queued_prompt(q2.id).unwrap();
+        assert!(store.list_queued_prompts("thr-1").unwrap().is_empty());
+
         store.delete_thread("thr-1").unwrap();
         assert!(store.list_threads().unwrap().is_empty());
         assert!(store.replay_events("thr-1", 0).unwrap().is_empty());

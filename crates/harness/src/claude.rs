@@ -228,18 +228,62 @@ fn handle_claude_frame(
                 .and_then(Value::as_str)
                 .unwrap_or("Tool");
             let input = req.get("input").cloned().unwrap_or(Value::Null);
-            let detail = summarize_tool_target(tool, &input);
-            let approval_kind = if tool.eq_ignore_ascii_case("bash") {
-                ApprovalKind::ShellCommand
+            let is_question = tool.eq_ignore_ascii_case("AskUserQuestion")
+                || tool.eq_ignore_ascii_case("ask_user_question");
+            let (approval_kind, summary, detail) = if is_question {
+                let question_txt = input
+                    .get("questions")
+                    .and_then(Value::as_array)
+                    .and_then(|arr| arr.first())
+                    .and_then(|q| q.get("question").and_then(Value::as_str))
+                    .or_else(|| input.get("question").and_then(Value::as_str))
+                    .unwrap_or("Claude has a question for you")
+                    .to_owned();
+                let opts: Vec<String> = input
+                    .get("questions")
+                    .and_then(Value::as_array)
+                    .and_then(|arr| arr.first())
+                    .and_then(|q| q.get("options").and_then(Value::as_array))
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|o| o.get("label").and_then(Value::as_str))
+                            .map(str::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let detail = if opts.is_empty() {
+                    question_txt
+                } else {
+                    format!("{question_txt}  [{}]", opts.join(" / "))
+                };
+                (
+                    ApprovalKind::UserQuestion,
+                    "Claude asked a question".to_owned(),
+                    detail,
+                )
+            } else if tool.eq_ignore_ascii_case("bash") {
+                (
+                    ApprovalKind::ShellCommand,
+                    format!("Claude requested {tool}"),
+                    summarize_tool_target(tool, &input),
+                )
             } else if tool.contains("Edit") || tool.contains("Write") {
-                ApprovalKind::FileEdit
+                (
+                    ApprovalKind::FileEdit,
+                    format!("Claude requested {tool}"),
+                    summarize_tool_target(tool, &input),
+                )
             } else {
-                ApprovalKind::Permission
+                (
+                    ApprovalKind::Permission,
+                    format!("Claude requested {tool}"),
+                    summarize_tool_target(tool, &input),
+                )
             };
             let _ = tx.send(NormalizedEvent::ApprovalRequested {
                 req_id,
                 kind: approval_kind,
-                summary: format!("Claude requested {tool}"),
+                summary,
                 command_or_detail: detail,
             });
         }
@@ -408,5 +452,47 @@ impl HarnessSession for ClaudeSession {
             let _ = child.kill().await;
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_ask_user_question_as_user_question_approval() {
+        let (tx, mut rx) = broadcast::channel(8);
+        let frame = json!({
+            "type": "control_request",
+            "request_id": "req-q1",
+            "request": {
+                "tool_name": "AskUserQuestion",
+                "input": {
+                    "questions": [{
+                        "question": "Which database should we target?",
+                        "options": [
+                            { "label": "SQLite WAL" },
+                            { "label": "Postgres" }
+                        ]
+                    }]
+                }
+            }
+        });
+        handle_claude_frame(&frame, "t1", "item1", &tx);
+        let ev = rx.try_recv().ok();
+        match ev {
+            Some(NormalizedEvent::ApprovalRequested {
+                req_id,
+                kind,
+                command_or_detail,
+                ..
+            }) => {
+                assert_eq!(req_id, "req-q1");
+                assert_eq!(kind, ApprovalKind::UserQuestion);
+                assert!(command_or_detail.contains("Which database should we target?"));
+                assert!(command_or_detail.contains("SQLite WAL / Postgres"));
+            }
+            other => panic!("expected UserQuestion approval, got {other:?}"),
+        }
     }
 }

@@ -29,10 +29,12 @@ use vellum::waker::WakerSender;
 use vellum::widgets::{HitList, ScrollbarGeom};
 use velterm_core::model::{DiffFile, DiffLineKind};
 use velterm_harness::checkpoints::CheckpointRecord;
+use velterm_harness::store::QueuedPrompt;
 use velterm_harness::suggestions::{
     NextPromptContext, SlashItem, SlashKind, discover_slash_commands, filter_slash_commands,
     suggest_next_prompts,
 };
+use velterm_harness::worktrees::{BranchStatus, inspect_branch_status};
 use velterm_harness::{
     AccountDescriptor, ApprovalKind, AuthState, DriverKind, NormalizedEvent, PermissionMode,
     RuntimeReply, ToolStatus, TurnOutcome,
@@ -148,7 +150,8 @@ pub struct ThreadView {
     pub scroll_y: f32,
     pub sticky_bottom: bool,
     pub active_turn_id: Option<String>,
-    pub queued_prompt: Option<String>,
+    pub queued_prompts: Vec<QueuedPrompt>,
+    pub branch_status: Option<BranchStatus>,
     pub pending_handoff: Option<String>,
     pub next_suggestions: Vec<String>,
     pub input_tokens: u64,
@@ -156,6 +159,18 @@ pub struct ThreadView {
 }
 
 impl ThreadView {
+    fn pending_question(&self) -> Option<(String, String)> {
+        self.turns.iter().rev().find_map(|tu| {
+            tu.approval.as_ref().and_then(|ap| {
+                if ap.resolved.is_none() && ap.kind == ApprovalKind::UserQuestion {
+                    Some((ap.req_id.clone(), ap.detail.clone()))
+                } else {
+                    None
+                }
+            })
+        })
+    }
+
     fn additions(&self) -> usize {
         self.checkpoints
             .last()
@@ -177,6 +192,8 @@ enum HitTarget {
     Thread(String),
     DeleteThread(String),
     NewThread,
+    NewWorktree,
+    ForkThread(Option<u32>),
     ToggleRail,
     ToggleDiff,
     TogglePty,
@@ -211,6 +228,7 @@ enum HitTarget {
     RewindLatest,
     OpenCmdBar,
     SteerNow,
+    DropNextQueued,
     CancelQueue,
     CloseDiff,
     FocusPtyInput,
@@ -294,6 +312,7 @@ impl App {
             .to_owned();
 
         let slash_catalog = discover_slash_commands(&initial_cwd);
+        let initial_branch_status = inspect_branch_status(&initial_cwd);
         let initial_suggestions = suggest_next_prompts(&NextPromptContext {
             is_empty_thread: true,
             ..Default::default()
@@ -327,7 +346,8 @@ impl App {
             scroll_y: 0.0,
             sticky_bottom: true,
             active_turn_id: None,
-            queued_prompt: None,
+            queued_prompts: Vec::new(),
+            branch_status: initial_branch_status,
             pending_handoff: None,
             next_suggestions: initial_suggestions,
             input_tokens: 0,
@@ -503,6 +523,8 @@ impl App {
                         thread: st,
                         events: Vec::new(),
                         checkpoints: Vec::new(),
+                        queued_prompts: Vec::new(),
+                        branch_status: None,
                     }));
                     added += 1;
                 }
@@ -718,12 +740,26 @@ impl App {
                             turn_number: next_cp,
                             prev_ref,
                         });
-                        if let Some(queued) = t.queued_prompt.take() {
+                        if t.host_id == "local" {
+                            rt.send(RuntimeCmd::RefreshBranchStatus {
+                                thread_id: t.id.clone(),
+                                cwd: t.cwd.clone(),
+                            });
+                        }
+                        if !t.queued_prompts.is_empty() {
+                            let next_q = t.queued_prompts.remove(0);
                             let tid = t.id.clone();
                             let aid = t.account_id.clone();
                             let cwd = t.cwd.clone();
                             let resume = t.native_session_id.clone();
                             let pmode = self.perm_mode;
+                            if next_q.id > 0 {
+                                rt.send(RuntimeCmd::RemoveQueuedPrompt {
+                                    thread_id: tid.clone(),
+                                    id: next_q.id,
+                                });
+                            }
+                            let queued = next_q.prompt;
                             t.turns.push(TurnView {
                                 is_user: true,
                                 turn_id: velterm_harness::next_id("usr"),
@@ -857,6 +893,46 @@ impl App {
                     pty.mark_remote_exited();
                 }
             }
+            RuntimeEvent::PromptQueueUpdated { thread_id, items } => {
+                if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+                    t.queued_prompts = items;
+                }
+            }
+            RuntimeEvent::WorktreeThreadCreated {
+                thread,
+                branch_status,
+                copied_events,
+                pending_handoff,
+            } => {
+                let stored_events = copied_events
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, event)| velterm_harness::store::StoredEvent {
+                        seq: (i + 1) as i64,
+                        thread_id: thread.thread_id.clone(),
+                        event,
+                        created_at: thread.updated_at,
+                    })
+                    .collect();
+                let mut tv = rebuild_thread_from_hydrated(HydratedThread {
+                    thread,
+                    events: stored_events,
+                    checkpoints: Vec::new(),
+                    queued_prompts: Vec::new(),
+                    branch_status,
+                });
+                tv.pending_handoff = pending_handoff;
+                self.threads.insert(0, tv);
+                self.active_thread_idx = 0;
+                self.mode = UiMode::Compose;
+                self.dirty = true;
+            }
+            RuntimeEvent::BranchStatusUpdated { thread_id, status } => {
+                if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+                    t.branch = status.branch.clone();
+                    t.branch_status = Some(status);
+                }
+            }
             RuntimeEvent::Notice { text, is_error } => {
                 self.set_toast(text, is_error);
             }
@@ -869,11 +945,31 @@ impl App {
             return;
         }
         let prompt = trimmed.to_owned();
+        // If agent is waiting on an interactive UserQuestion, deliver the text directly as the answer!
+        if let Some((req_id, _)) = self.active_thread().pending_question() {
+            let tid = self.active_thread().id.clone();
+            self.resolve_approval(&tid, &req_id, RuntimeReply::Answer { text: prompt }, rt);
+            return;
+        }
         let perm = self.perm_mode;
         let t = self.active_thread_mut();
         if t.active_turn_id.is_some() {
-            t.queued_prompt = Some(prompt);
-            self.set_toast("Turn active — queued prompt (click Steer now to redirect)", false);
+            let tid = t.id.clone();
+            t.queued_prompts.push(QueuedPrompt {
+                id: 0,
+                thread_id: tid.clone(),
+                prompt: prompt.clone(),
+                created_at: velterm_core::model::now_secs() as i64,
+            });
+            let count = t.queued_prompts.len();
+            rt.send(RuntimeCmd::EnqueuePrompt {
+                thread_id: tid,
+                prompt,
+            });
+            self.set_toast(
+                format!("Queued follow-up #{count} (click Steer to redirect immediately)"),
+                false,
+            );
             return;
         }
         let tid = t.id.clone();
@@ -1119,6 +1215,8 @@ impl App {
                 self.delete_thread_by_id(&id, rt);
             }
             HitTarget::NewThread => self.spawn_new_thread(),
+            HitTarget::NewWorktree => self.spawn_worktree_thread(None, rt),
+            HitTarget::ForkThread(up_to) => self.fork_active_thread(up_to, false, None, rt),
             HitTarget::ToggleRail => self.rail_open = !self.rail_open,
             HitTarget::ToggleDiff => {
                 self.diff_open = !self.diff_open;
@@ -1357,21 +1455,46 @@ impl App {
             }
             HitTarget::SteerNow => {
                 let t = self.active_thread_mut();
-                if let (Some(turn_id), Some(text)) = (t.active_turn_id.clone(), t.queued_prompt.take())
+                if let Some(turn_id) = t.active_turn_id.clone()
+                    && !t.queued_prompts.is_empty()
                 {
+                    let next_q = t.queued_prompts.remove(0);
                     let tid = t.id.clone();
                     let hid = t.host_id.clone();
+                    if next_q.id > 0 {
+                        rt.send(RuntimeCmd::RemoveQueuedPrompt {
+                            thread_id: tid.clone(),
+                            id: next_q.id,
+                        });
+                    }
                     rt.send(RuntimeCmd::SteerTurn {
                         host_id: hid,
                         thread_id: tid,
                         turn_id,
-                        text,
+                        text: next_q.prompt,
                     });
                     self.set_toast("Sent native SDK steer", false);
                 }
             }
+            HitTarget::DropNextQueued => {
+                let t = self.active_thread_mut();
+                if !t.queued_prompts.is_empty() {
+                    let dropped = t.queued_prompts.remove(0);
+                    let tid = t.id.clone();
+                    if dropped.id > 0 {
+                        rt.send(RuntimeCmd::RemoveQueuedPrompt {
+                            thread_id: tid,
+                            id: dropped.id,
+                        });
+                    }
+                    self.set_toast("Dropped next queued prompt", false);
+                }
+            }
             HitTarget::CancelQueue => {
-                self.active_thread_mut().queued_prompt = None;
+                let tid = self.active_thread().id.clone();
+                self.active_thread_mut().queued_prompts.clear();
+                rt.send(RuntimeCmd::ClearPromptQueue { thread_id: tid });
+                self.set_toast("Cleared prompt queue", false);
             }
         }
     }
@@ -1402,20 +1525,18 @@ impl App {
             .find(|t| t.id == tid)
             .map(|t| t.host_id.clone())
             .unwrap_or_else(|| "local".to_owned());
+        let toast_msg = match &reply {
+            RuntimeReply::Answer { .. } => "Sent answer to agent",
+            RuntimeReply::Deny { .. } => "Denied SDK tool request",
+            RuntimeReply::ApproveOnce | RuntimeReply::ApproveSession => "Sent SDK approval",
+        };
         rt.send(RuntimeCmd::RespondApproval {
             host_id: hid,
             thread_id: tid.to_owned(),
             req_id: req_id.to_owned(),
             reply,
         });
-        self.set_toast(
-            if approved {
-                "Sent SDK approval"
-            } else {
-                "Denied SDK tool request"
-            },
-            !approved,
-        );
+        self.set_toast(toast_msg, !approved);
     }
 
     fn trigger_rewind(&mut self, rt: &SdkRuntime) {
@@ -1531,6 +1652,7 @@ impl App {
             .map(|a| a.account_id.clone())
             .unwrap_or_else(|| self.active_thread().account_id.clone());
         let branch = SdkRuntime::detect_branch(&cwd);
+        let branch_status = inspect_branch_status(&cwd);
         let id = velterm_harness::next_id("thr");
         self.threads.insert(
             0,
@@ -1564,7 +1686,8 @@ impl App {
                 scroll_y: 0.0,
                 sticky_bottom: true,
                 active_turn_id: None,
-                queued_prompt: None,
+                queued_prompts: Vec::new(),
+                branch_status,
                 pending_handoff: None,
                 next_suggestions: suggest_next_prompts(&NextPromptContext {
                     is_empty_thread: true,
@@ -1577,6 +1700,172 @@ impl App {
         self.active_thread_idx = 0;
         self.mode = UiMode::Compose;
         self.dirty = true;
+    }
+
+    fn spawn_worktree_thread(&mut self, branch_hint: Option<String>, rt: &SdkRuntime) {
+        let base_cwd = self.active_thread().cwd.clone();
+        let account_id = self.active_thread().account_id.clone();
+        let driver = self
+            .account_by_id(&account_id)
+            .map(|a| a.driver)
+            .unwrap_or(DriverKind::Claude);
+        rt.send(RuntimeCmd::CreateWorktreeThread {
+            base_cwd,
+            account_id,
+            driver,
+            branch_hint,
+            title_override: None,
+            copied_events: Vec::new(),
+            pending_handoff: None,
+        });
+        self.set_toast("Creating isolated git worktree...", false);
+    }
+
+    fn fork_active_thread(
+        &mut self,
+        up_to_turn: Option<u32>,
+        isolate_worktree: bool,
+        branch_hint: Option<String>,
+        rt: &SdkRuntime,
+    ) {
+        let src = self.active_thread().clone();
+        let mut copied_turns: Vec<TurnView> = Vec::new();
+        let mut assistant_turns_seen = 0u32;
+        for turn in &src.turns {
+            let mut cloned = turn.clone();
+            cloned.approval = None;
+            copied_turns.push(cloned);
+            if !turn.is_user && turn.turn_id != "welcome" && turn.turn_id != "init" {
+                assistant_turns_seen += 1;
+                if let Some(limit) = up_to_turn
+                    && assistant_turns_seen >= limit
+                {
+                    break;
+                }
+            }
+        }
+
+        let mut summary = format!(
+            "Forked from thread '{}' (branch `{}`). Prior conversation context:\n",
+            src.title, src.branch
+        );
+        let mut copied_events: Vec<NormalizedEvent> = Vec::new();
+        for turn in &copied_turns {
+            if turn.turn_id == "welcome" || turn.turn_id == "init" {
+                continue;
+            }
+            if turn.is_user {
+                summary.push_str(&format!("\nUser: {}\n", turn.text.trim()));
+                copied_events.push(NormalizedEvent::UserPrompt {
+                    turn_id: turn.turn_id.clone(),
+                    account_id: turn.account_id.clone(),
+                    text: turn.text.clone(),
+                });
+            } else {
+                let snippet: String = turn.text.chars().take(1200).collect();
+                summary.push_str(&format!("\nAssistant: {}\n", snippet.trim()));
+                copied_events.push(NormalizedEvent::TurnStarted {
+                    turn_id: turn.turn_id.clone(),
+                    model: turn.model.clone(),
+                    account_id: turn.account_id.clone(),
+                });
+                if !turn.text.is_empty() {
+                    copied_events.push(NormalizedEvent::TextDelta {
+                        turn_id: turn.turn_id.clone(),
+                        item_id: velterm_harness::next_id("msg"),
+                        chunk: turn.text.clone(),
+                    });
+                }
+                copied_events.push(NormalizedEvent::TurnCompleted {
+                    turn_id: turn.turn_id.clone(),
+                    outcome: TurnOutcome::Completed,
+                    error: None,
+                });
+            }
+        }
+        if summary.len() > velterm_harness::MAX_HANDOFF_SUMMARY_BYTES {
+            let mut cut = velterm_harness::MAX_HANDOFF_SUMMARY_BYTES;
+            while cut > 0 && !summary.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            summary.truncate(cut);
+        }
+
+        let fork_title = match up_to_turn {
+            Some(n) => format!("Fork (T{n}) · {}", src.title),
+            None => format!("Fork · {}", src.title),
+        };
+        let drv = self
+            .account_by_id(&src.account_id)
+            .map(|a| a.driver)
+            .unwrap_or(DriverKind::Claude);
+
+        if isolate_worktree && src.host_id == "local" {
+            rt.send(RuntimeCmd::CreateWorktreeThread {
+                base_cwd: src.cwd,
+                account_id: src.account_id,
+                driver: drv,
+                branch_hint,
+                title_override: Some(fork_title),
+                copied_events,
+                pending_handoff: Some(summary),
+            });
+            self.set_toast("Forking thread into isolated git worktree...", false);
+            return;
+        }
+
+        let new_id = velterm_harness::next_id("thr");
+        let now = velterm_core::model::now_secs() as i64;
+        rt.send(RuntimeCmd::PersistThread(
+            velterm_harness::store::StoredThread {
+                thread_id: new_id.clone(),
+                host_id: src.host_id.clone(),
+                account_id: src.account_id.clone(),
+                driver: drv,
+                title: fork_title.clone(),
+                cwd: src.cwd.to_string_lossy().into_owned(),
+                branch: src.branch.clone(),
+                native_session_id: None,
+                updated_at: now,
+            },
+        ));
+        if !copied_events.is_empty() {
+            rt.send(RuntimeCmd::PersistEvents {
+                thread_id: new_id.clone(),
+                events: copied_events,
+            });
+        }
+        self.threads.insert(
+            0,
+            ThreadView {
+                id: new_id,
+                host_id: src.host_id,
+                account_id: src.account_id,
+                model: src.model,
+                title: fork_title,
+                cwd: src.cwd.clone(),
+                branch: src.branch,
+                native_session_id: None,
+                status: ThreadStatus::Idle,
+                turns: copied_turns,
+                checkpoints: Vec::new(),
+                diff_files: Vec::new(),
+                diff_comments: Vec::new(),
+                scroll_y: 0.0,
+                sticky_bottom: true,
+                active_turn_id: None,
+                queued_prompts: Vec::new(),
+                branch_status: inspect_branch_status(&src.cwd),
+                pending_handoff: Some(summary),
+                next_suggestions: src.next_suggestions,
+                input_tokens: 0,
+                output_tokens: 0,
+            },
+        );
+        self.active_thread_idx = 0;
+        self.mode = UiMode::Compose;
+        self.dirty = true;
+        self.set_toast("Forked thread — send a prompt to diverge cleanly", false);
     }
 
     fn handle_key(&mut self, kc: u32, mods: Modifiers, text: Option<char>, rt: &SdkRuntime) {
@@ -1884,17 +2173,19 @@ impl App {
                     tu.approval
                         .as_ref()
                         .filter(|a| a.resolved.is_none())
-                        .map(|a| a.req_id.clone())
+                        .map(|a| (a.req_id.clone(), a.kind.clone()))
                 });
-                if let Some(rid) = pending {
+                if let Some((rid, kind)) = pending {
                     let tid = self.active_thread().id.clone();
-                    if kc == KEY_Y {
-                        self.resolve_approval(&tid, &rid, RuntimeReply::ApproveOnce, rt);
-                        return;
-                    }
-                    if kc == KEY_A {
-                        self.resolve_approval(&tid, &rid, RuntimeReply::ApproveSession, rt);
-                        return;
+                    if kind != ApprovalKind::UserQuestion {
+                        if kc == KEY_Y {
+                            self.resolve_approval(&tid, &rid, RuntimeReply::ApproveOnce, rt);
+                            return;
+                        }
+                        if kc == KEY_A {
+                            self.resolve_approval(&tid, &rid, RuntimeReply::ApproveSession, rt);
+                            return;
+                        }
                     }
                     if kc == KEY_N {
                         self.resolve_approval(
@@ -1931,6 +2222,10 @@ impl App {
 
     fn run_ex_command(&mut self, raw: &str, rt: &SdkRuntime) {
         let cmd = raw.trim().trim_start_matches(':');
+        let rest = cmd
+            .split_once(char::is_whitespace)
+            .map(|(_, r)| r.trim())
+            .unwrap_or("");
         let mut parts = cmd.split_whitespace();
         match parts.next().unwrap_or("") {
             "theme" => {
@@ -2129,13 +2424,66 @@ impl App {
                 });
             }
             "new" => self.spawn_new_thread(),
+            "queue" => {
+                let text = rest.trim();
+                if text.is_empty() {
+                    let n = self.active_thread().queued_prompts.len();
+                    self.set_toast(
+                        format!("{n} prompt(s) queued — usage: :queue <prompt>"),
+                        false,
+                    );
+                } else {
+                    let tid = self.active_thread().id.clone();
+                    if self.active_thread().active_turn_id.is_some() {
+                        self.active_thread_mut().queued_prompts.push(QueuedPrompt {
+                            id: 0,
+                            thread_id: tid.clone(),
+                            prompt: text.to_owned(),
+                            created_at: velterm_core::model::now_secs() as i64,
+                        });
+                        rt.send(RuntimeCmd::EnqueuePrompt {
+                            thread_id: tid,
+                            prompt: text.to_owned(),
+                        });
+                        let n = self.active_thread().queued_prompts.len();
+                        self.set_toast(format!("Queued follow-up #{n}"), false);
+                    } else {
+                        self.dispatch_prompt_text(text.to_owned(), rt);
+                    }
+                }
+            }
+            "worktree" | "wt" => {
+                let branch_hint = Some(rest.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                self.spawn_worktree_thread(branch_hint, rt);
+            }
+            "worktree-remove" | "wt-remove" => {
+                let path = self.active_thread().cwd.clone();
+                let force = rest.trim() == "--force" || rest.trim() == "-f";
+                rt.send(RuntimeCmd::RemoveWorktree { path, force });
+            }
+            "fork" => {
+                let up_to = rest.trim().parse::<u32>().ok();
+                self.fork_active_thread(up_to, false, None, rt);
+            }
+            "fork-wt" => {
+                let branch_hint = Some(rest.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                self.fork_active_thread(None, true, branch_hint, rt);
+            }
             "rewind" => self.trigger_rewind(rt),
-            "ship" => {
+            "ship" | "pr" => {
                 let t = self.active_thread();
+                let commit_message = Some(rest.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
                 rt.send(RuntimeCmd::ShipBranch {
                     cwd: t.cwd.clone(),
                     branch: t.branch.clone(),
                     title: t.title.clone(),
+                    commit_message,
                 });
                 self.set_toast(format!("Shipping branch `{}`...", t.branch), false);
             }
@@ -2380,10 +2728,38 @@ impl App {
             FONT_BODY * s,
             rx + 25.0 * s,
             baseline_center(ry, hdr_h, FONT_BODY * s),
-            rw - 114.0 * s,
+            rw - 156.0 * s,
             to_u32(pal.fg),
             "Velterm",
         );
+
+        let wt_r = [rx + rw - 134.0 * s, ry + 7.0 * s, 38.0 * s, 24.0 * s];
+        let wt_bg = if self.is_hovered(&HitTarget::NewWorktree) {
+            pal.hov
+        } else {
+            pal.bg
+        };
+        dl.rect_bordered(
+            wt_r[0],
+            wt_r[1],
+            wt_r[2],
+            wt_r[3],
+            R_SM * s,
+            to_u32(wt_bg),
+            bdr,
+            to_u32(pal.bdr),
+        );
+        text.draw_line(
+            dl,
+            FontFace::Mono,
+            FONT_MICRO * s,
+            wt_r[0] + 6.0 * s,
+            baseline_center(wt_r[1], wt_r[3], FONT_MICRO * s),
+            wt_r[2] - 8.0 * s,
+            to_u32(pal.mut_fg),
+            "+WT",
+        );
+        self.hits.push(wt_r, HitTarget::NewWorktree);
 
         let new_r = [rx + rw - 92.0 * s, ry + 7.0 * s, 54.0 * s, 24.0 * s];
         let new_bg = if self.is_hovered(&HitTarget::NewThread) {
@@ -2761,7 +3137,25 @@ impl App {
             .host_by_id(&th.host_id)
             .map(|h| format!("{} {:.1}ms", h.route_label, h.rtt_ms))
             .unwrap_or_else(|| "Local".to_owned());
-        let meta = format!("{} · {} · {route_str}", th.host_id, th.branch);
+        let branch_meta = match &th.branch_status {
+            Some(bs) => {
+                let mut parts = Vec::new();
+                if bs.is_worktree {
+                    parts.push(format!("WT:{}", bs.branch));
+                } else {
+                    parts.push(bs.branch.clone());
+                }
+                if bs.dirty_files > 0 {
+                    parts.push(format!("*{}", bs.dirty_files));
+                }
+                if bs.ahead > 0 || bs.behind > 0 {
+                    parts.push(format!("+{} -{}", bs.ahead, bs.behind));
+                }
+                parts.join(" ")
+            }
+            None => th.branch.clone(),
+        };
+        let meta = format!("{} · {branch_meta} · {route_str}", th.host_id);
         let meta_x = lx + tw + 12.0 * s;
         let meta_max_w = (hw - (lx - hx) - tw - right_reserve - 16.0 * s).max(0.0);
         let meta_w = text.draw_elided(
@@ -3406,76 +3800,115 @@ impl App {
                     );
                     if ap.resolved.is_none() {
                         let by = cursor_y + 62.0 * s;
-                        let b1 = [col_x + 12.0 * s, by, 96.0 * s, 28.0 * s];
-                        let b2 = [col_x + 116.0 * s, by, 96.0 * s, 28.0 * s];
-                        let b3 = [col_x + 220.0 * s, by, 80.0 * s, 28.0 * s];
-                        dl.rect(b1[0], b1[1], b1[2], b1[3], R_SM * s, to_u32(pal.ok));
-                        text.draw_line(
-                            dl,
-                            FontFace::UiSemiBold,
-                            FONT_META * s,
-                            b1[0] + 12.0 * s,
-                            baseline_center(b1[1], b1[3], FONT_META * s),
-                            80.0 * s,
-                            rgba(10, 10, 11, 255),
-                            "Approve [y]",
-                        );
-                        dl.rect_bordered(
-                            b2[0],
-                            b2[1],
-                            b2[2],
-                            b2[3],
-                            R_SM * s,
-                            to_u32(pal.bg),
-                            bdr,
-                            to_u32(pal.bdr),
-                        );
-                        text.draw_line(
-                            dl,
-                            FontFace::UiRegular,
-                            FONT_META * s,
-                            b2[0] + 12.0 * s,
-                            baseline_center(b2[1], b2[3], FONT_META * s),
-                            80.0 * s,
-                            to_u32(pal.fg),
-                            "Session [a]",
-                        );
-                        dl.rect_bordered(
-                            b3[0],
-                            b3[1],
-                            b3[2],
-                            b3[3],
-                            R_SM * s,
-                            to_u32(pal.bg),
-                            bdr,
-                            to_u32(pal.err),
-                        );
-                        text.draw_line(
-                            dl,
-                            FontFace::UiRegular,
-                            FONT_META * s,
-                            b3[0] + 14.0 * s,
-                            baseline_center(b3[1], b3[3], FONT_META * s),
-                            64.0 * s,
-                            to_u32(pal.err),
-                            "Deny [n]",
-                        );
+                        if ap.kind == ApprovalKind::UserQuestion {
+                            text.draw_line(
+                                dl,
+                                FontFace::UiRegular,
+                                FONT_META * s,
+                                col_x + 12.0 * s,
+                                baseline_center(by, 28.0 * s, FONT_META * s),
+                                col_w - 116.0 * s,
+                                to_u32(pal.mut_fg),
+                                "Type your answer in the composer below and press Enter",
+                            );
+                            let b3 = [col_x + col_w - 92.0 * s, by, 80.0 * s, 28.0 * s];
+                            dl.rect_bordered(
+                                b3[0],
+                                b3[1],
+                                b3[2],
+                                b3[3],
+                                R_SM * s,
+                                to_u32(pal.bg),
+                                bdr,
+                                to_u32(pal.err),
+                            );
+                            text.draw_line(
+                                dl,
+                                FontFace::UiRegular,
+                                FONT_META * s,
+                                b3[0] + 10.0 * s,
+                                baseline_center(b3[1], b3[3], FONT_META * s),
+                                64.0 * s,
+                                to_u32(pal.err),
+                                "Cancel [n]",
+                            );
+                            self.hits.push_clipped(
+                                b3,
+                                [tx, ty, tw, th],
+                                HitTarget::DenyApproval(active_tid.clone(), ap.req_id.clone()),
+                            );
+                        } else {
+                            let b1 = [col_x + 12.0 * s, by, 96.0 * s, 28.0 * s];
+                            let b2 = [col_x + 116.0 * s, by, 96.0 * s, 28.0 * s];
+                            let b3 = [col_x + 220.0 * s, by, 80.0 * s, 28.0 * s];
+                            dl.rect(b1[0], b1[1], b1[2], b1[3], R_SM * s, to_u32(pal.ok));
+                            text.draw_line(
+                                dl,
+                                FontFace::UiSemiBold,
+                                FONT_META * s,
+                                b1[0] + 12.0 * s,
+                                baseline_center(b1[1], b1[3], FONT_META * s),
+                                80.0 * s,
+                                rgba(10, 10, 11, 255),
+                                "Approve [y]",
+                            );
+                            dl.rect_bordered(
+                                b2[0],
+                                b2[1],
+                                b2[2],
+                                b2[3],
+                                R_SM * s,
+                                to_u32(pal.bg),
+                                bdr,
+                                to_u32(pal.bdr),
+                            );
+                            text.draw_line(
+                                dl,
+                                FontFace::UiRegular,
+                                FONT_META * s,
+                                b2[0] + 12.0 * s,
+                                baseline_center(b2[1], b2[3], FONT_META * s),
+                                80.0 * s,
+                                to_u32(pal.fg),
+                                "Session [a]",
+                            );
+                            dl.rect_bordered(
+                                b3[0],
+                                b3[1],
+                                b3[2],
+                                b3[3],
+                                R_SM * s,
+                                to_u32(pal.bg),
+                                bdr,
+                                to_u32(pal.err),
+                            );
+                            text.draw_line(
+                                dl,
+                                FontFace::UiRegular,
+                                FONT_META * s,
+                                b3[0] + 14.0 * s,
+                                baseline_center(b3[1], b3[3], FONT_META * s),
+                                64.0 * s,
+                                to_u32(pal.err),
+                                "Deny [n]",
+                            );
 
-                        self.hits.push_clipped(
-                            b1,
-                            [tx, ty, tw, th],
-                            HitTarget::ApproveOnce(active_tid.clone(), ap.req_id.clone()),
-                        );
-                        self.hits.push_clipped(
-                            b2,
-                            [tx, ty, tw, th],
-                            HitTarget::ApproveSession(active_tid.clone(), ap.req_id.clone()),
-                        );
-                        self.hits.push_clipped(
-                            b3,
-                            [tx, ty, tw, th],
-                            HitTarget::DenyApproval(active_tid.clone(), ap.req_id.clone()),
-                        );
+                            self.hits.push_clipped(
+                                b1,
+                                [tx, ty, tw, th],
+                                HitTarget::ApproveOnce(active_tid.clone(), ap.req_id.clone()),
+                            );
+                            self.hits.push_clipped(
+                                b2,
+                                [tx, ty, tw, th],
+                                HitTarget::ApproveSession(active_tid.clone(), ap.req_id.clone()),
+                            );
+                            self.hits.push_clipped(
+                                b3,
+                                [tx, ty, tw, th],
+                                HitTarget::DenyApproval(active_tid.clone(), ap.req_id.clone()),
+                            );
+                        }
                     }
                 }
                 cursor_y += card_h + 12.0 * s;
@@ -3535,10 +3968,15 @@ impl App {
                         &files_lbl,
                     );
 
-                    let vd = [col_x + col_w - 118.0 * s, cursor_y + 3.0 * s, 60.0 * s, 22.0 * s];
+                    let vd = [col_x + col_w - 162.0 * s, cursor_y + 3.0 * s, 60.0 * s, 22.0 * s];
+                    let fk = [col_x + col_w - 96.0 * s, cursor_y + 3.0 * s, 38.0 * s, 22.0 * s];
                     let rw = [col_x + col_w - 52.0 * s, cursor_y + 3.0 * s, 52.0 * s, 22.0 * s];
                     if self.is_hovered(&HitTarget::ToggleDiff) {
                         dl.rect(vd[0], vd[1], vd[2], vd[3], R_SM * s, to_u32(pal.hov));
+                    }
+                    let fk_tgt = HitTarget::ForkThread(Some(cp.turn_number));
+                    if self.is_hovered(&fk_tgt) {
+                        dl.rect(fk[0], fk[1], fk[2], fk[3], R_SM * s, to_u32(pal.hov));
                     }
                     if self.is_hovered(&HitTarget::RewindLatest) {
                         dl.rect(rw[0], rw[1], rw[2], rw[3], R_SM * s, to_u32(pal.hov));
@@ -3557,6 +3995,16 @@ impl App {
                         dl,
                         FontFace::UiRegular,
                         FONT_MICRO * s,
+                        fk[0] + 6.0 * s,
+                        base_y,
+                        30.0 * s,
+                        to_u32(pal.mut_fg),
+                        "Fork",
+                    );
+                    text.draw_line(
+                        dl,
+                        FontFace::UiRegular,
+                        FONT_MICRO * s,
                         rw[0] + 6.0 * s,
                         base_y,
                         46.0 * s,
@@ -3564,6 +4012,7 @@ impl App {
                         "Rewind",
                     );
                     self.hits.push_clipped(vd, [tx, ty, tw, th], HitTarget::ToggleDiff);
+                    self.hits.push_clipped(fk, [tx, ty, tw, th], fk_tgt);
                     self.hits.push_clipped(rw, [tx, ty, tw, th], HitTarget::RewindLatest);
                 }
                 cursor_y += row_h + 6.0 * s;
@@ -3641,16 +4090,30 @@ impl App {
             box_r[2] - 20.0 * s,
             text_area_h,
         );
+        let has_question = self.active_thread().pending_question().is_some();
+        let next_queued_preview = self
+            .active_thread()
+            .queued_prompts
+            .first()
+            .map(|q| format!("Next queued: {}", q.prompt));
         if self.composer.is_empty() {
-            let ghost = ghost_suffix
-                .as_deref()
-                .unwrap_or("Message agent via native SDK... (/ for commands, Shift+Enter newline)");
-            let hint_lbl = if ghost_suffix.is_some() && sug_count > 1 {
+            let ghost_owned: String = if has_question {
+                "Answer agent's question and press Enter...".to_owned()
+            } else if let Some(ref qprev) = next_queued_preview {
+                qprev.clone()
+            } else {
+                ghost_suffix
+                    .as_deref()
+                    .unwrap_or("Message agent via native SDK... (/ for commands, Shift+Enter newline)")
+                    .to_owned()
+            };
+            let show_tab_hint = !has_question && next_queued_preview.is_none() && ghost_suffix.is_some();
+            let hint_lbl = if show_tab_hint && sug_count > 1 {
                 format!("Tab  {}/{}", (self.suggestion_idx % sug_count) + 1, sug_count)
             } else {
                 "Tab".to_owned()
             };
-            let tab_w = if ghost_suffix.is_some() {
+            let tab_w = if show_tab_hint {
                 text.measure(FontFace::Mono, FONT_MICRO * s, &hint_lbl) + 14.0 * s
             } else {
                 0.0
@@ -3662,10 +4125,14 @@ impl App {
                 box_r[0] + 14.0 * s,
                 box_r[1] + 22.0 * s,
                 (box_r[2] - 28.0 * s - tab_w).max(40.0 * s),
-                to_u32(pal.ph),
-                ghost,
+                if has_question {
+                    rgba(234, 179, 84, 230)
+                } else {
+                    to_u32(pal.ph)
+                },
+                &ghost_owned,
             );
-            if ghost_suffix.is_some() {
+            if show_tab_hint {
                 let tr = [
                     box_r[0] + box_r[2] - tab_w - 10.0 * s,
                     box_r[1] + 10.0 * s,
@@ -3941,8 +4408,11 @@ impl App {
             next_x += hw + 6.0 * s;
         }
 
-        if self.active_thread().queued_prompt.is_some() {
-            let st_r = [next_x, bar_y, 76.0 * s, 24.0 * s];
+        let q_len = self.active_thread().queued_prompts.len();
+        if q_len > 0 {
+            let steer_lbl = format!("Steer ({q_len})");
+            let sw_btn = text.measure(FontFace::UiSemiBold, FONT_MICRO * s, &steer_lbl) + 18.0 * s;
+            let st_r = [next_x, bar_y, sw_btn, 24.0 * s];
             dl.rect_bordered(
                 st_r[0],
                 st_r[1],
@@ -3957,14 +4427,40 @@ impl App {
                 dl,
                 FontFace::UiSemiBold,
                 FONT_MICRO * s,
-                st_r[0] + 10.0 * s,
+                st_r[0] + 9.0 * s,
                 baseline_center(st_r[1], st_r[3], FONT_MICRO * s),
-                60.0 * s,
+                sw_btn - 12.0 * s,
                 to_u32(pal.fg),
-                "Steer now",
+                &steer_lbl,
             );
             self.hits.push(st_r, HitTarget::SteerNow);
-            let cn_r = [st_r[0] + st_r[2] + 4.0 * s, bar_y, 24.0 * s, 24.0 * s];
+            let mut qx = st_r[0] + st_r[2] + 4.0 * s;
+            if q_len > 1 {
+                let pop_r = [qx, bar_y, 34.0 * s, 24.0 * s];
+                dl.rect_bordered(
+                    pop_r[0],
+                    pop_r[1],
+                    pop_r[2],
+                    pop_r[3],
+                    R_SM * s,
+                    to_u32(pal.sec),
+                    bdr,
+                    to_u32(pal.bdr),
+                );
+                text.draw_line(
+                    dl,
+                    FontFace::UiRegular,
+                    FONT_MICRO * s,
+                    pop_r[0] + 7.0 * s,
+                    baseline_center(pop_r[1], pop_r[3], FONT_MICRO * s),
+                    24.0 * s,
+                    to_u32(pal.mut_fg),
+                    "Pop",
+                );
+                self.hits.push(pop_r, HitTarget::DropNextQueued);
+                qx += pop_r[2] + 4.0 * s;
+            }
+            let cn_r = [qx, bar_y, 24.0 * s, 24.0 * s];
             dl.rect_bordered(
                 cn_r[0],
                 cn_r[1],
@@ -3988,7 +4484,9 @@ impl App {
         }
 
         // Send button with crisp SDF arrow icon
-        let send_lbl = if self.active_thread().active_turn_id.is_some() {
+        let send_lbl = if has_question {
+            "Answer"
+        } else if self.active_thread().active_turn_id.is_some() {
             "Queue"
         } else {
             "Send"
@@ -5562,7 +6060,8 @@ fn rebuild_thread_from_hydrated(h: HydratedThread) -> ThreadView {
         scroll_y: 0.0,
         sticky_bottom: true,
         active_turn_id: None,
-        queued_prompt: None,
+        queued_prompts: h.queued_prompts,
+        branch_status: h.branch_status,
         pending_handoff: None,
         next_suggestions,
         input_tokens: 0,
@@ -5589,10 +6088,18 @@ fn is_workspace_slash_cmd(cmd: &str) -> bool {
             | "login"
             | "logout"
             | "new"
+            | "queue"
+            | "worktree"
+            | "wt"
+            | "worktree-remove"
+            | "wt-remove"
+            | "fork"
+            | "fork-wt"
             | "rename"
             | "delete"
             | "rewind"
             | "ship"
+            | "pr"
             | "pair"
             | "hosts"
             | "network"
@@ -5625,10 +6132,16 @@ fn command_suggestions(query: &str) -> Vec<Suggestion> {
         ("logout", "Sign out active (or named) isolated account"),
         ("accounts-refresh", "Re-probe live CLI auth status and quotas"),
         ("new", "Start a new SDK thread"),
+        ("queue ", "Queue follow-up prompt in SQLite FIFO (:queue <prompt>)"),
+        ("worktree ", "Create isolated git worktree thread (:worktree [branch])"),
+        ("worktree-remove", "Remove active linked git worktree (add --force if dirty)"),
+        ("fork", "Fork active thread into a sibling thread (:fork [turn])"),
+        ("fork-wt ", "Fork active thread into a new isolated git worktree [branch]"),
         ("rename ", "Rename active thread (<new title>)"),
         ("delete", "Delete active thread from SQLite"),
         ("rewind", "Rewind isolated worktree to latest checkpoint"),
-        ("ship", "Push current branch and create GitHub PR"),
+        ("ship ", "Auto-commit, push branch, and open/update GitHub PR [commit msg]"),
+        ("pr ", "Alias for :ship (commit, push, and create/update GitHub PR)"),
         ("pair ", "Pair remote velterm-hostd via SPAKE2 (<code> <ws://relay>)"),
         ("hosts", "Open 1:N P2P Network & Hosts Inspector"),
         ("add-host ", "Pin standalone velterm-hostd (<label> <host:port> <sha256:...>)"),

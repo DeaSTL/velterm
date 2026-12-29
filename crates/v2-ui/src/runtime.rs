@@ -23,7 +23,10 @@ use velterm_harness::checkpoints::{
 };
 use velterm_harness::models::discover_account_models;
 use velterm_harness::quota::poll_account_quotas;
-use velterm_harness::store::{StoredEvent, StoredThread, VeltermStore};
+use velterm_harness::store::{QueuedPrompt, StoredEvent, StoredThread, VeltermStore};
+use velterm_harness::worktrees::{
+    BranchStatus, create_thread_worktree, inspect_branch_status, remove_thread_worktree,
+};
 use velterm_harness::{
     AccountDescriptor, AuthState, DriverKind, ModelOption, NormalizedEvent, PermissionMode,
     QuotaWindow, RuntimeReply, SwitchStrategy, TurnOutcome, TurnRequest, open_session_for_account,
@@ -52,6 +55,8 @@ pub struct HydratedThread {
     pub thread: StoredThread,
     pub events: Vec<StoredEvent>,
     pub checkpoints: Vec<CheckpointRecord>,
+    pub queued_prompts: Vec<QueuedPrompt>,
+    pub branch_status: Option<BranchStatus>,
 }
 
 #[derive(Debug, Clone)]
@@ -149,6 +154,38 @@ pub enum RuntimeCmd {
         other_worktrees: Vec<PathBuf>,
     },
     PersistThread(StoredThread),
+    PersistEvents {
+        thread_id: String,
+        events: Vec<NormalizedEvent>,
+    },
+    EnqueuePrompt {
+        thread_id: String,
+        prompt: String,
+    },
+    RemoveQueuedPrompt {
+        thread_id: String,
+        id: i64,
+    },
+    ClearPromptQueue {
+        thread_id: String,
+    },
+    CreateWorktreeThread {
+        base_cwd: PathBuf,
+        account_id: String,
+        driver: DriverKind,
+        branch_hint: Option<String>,
+        title_override: Option<String>,
+        copied_events: Vec<NormalizedEvent>,
+        pending_handoff: Option<String>,
+    },
+    RemoveWorktree {
+        path: PathBuf,
+        force: bool,
+    },
+    RefreshBranchStatus {
+        thread_id: String,
+        cwd: PathBuf,
+    },
     DeleteThread {
         thread_id: String,
     },
@@ -199,6 +236,7 @@ pub enum RuntimeCmd {
         cwd: PathBuf,
         branch: String,
         title: String,
+        commit_message: Option<String>,
     },
 }
 
@@ -258,6 +296,20 @@ pub enum RuntimeEvent {
     },
     RemotePtyExited {
         thread_id: String,
+    },
+    PromptQueueUpdated {
+        thread_id: String,
+        items: Vec<QueuedPrompt>,
+    },
+    WorktreeThreadCreated {
+        thread: StoredThread,
+        branch_status: Option<BranchStatus>,
+        copied_events: Vec<NormalizedEvent>,
+        pending_handoff: Option<String>,
+    },
+    BranchStatusUpdated {
+        thread_id: String,
+        status: BranchStatus,
     },
     Notice {
         text: String,
@@ -330,10 +382,19 @@ impl SdkRuntime {
                             let events = guard.replay_events(&th.thread_id, 0).unwrap_or_default();
                             let checkpoints =
                                 guard.list_checkpoints(&th.thread_id).unwrap_or_default();
+                            let queued_prompts =
+                                guard.list_queued_prompts(&th.thread_id).unwrap_or_default();
+                            let branch_status = if th.host_id == "local" {
+                                inspect_branch_status(&PathBuf::from(&th.cwd))
+                            } else {
+                                None
+                            };
                             hydrated.push(HydratedThread {
                                 thread: th,
                                 events,
                                 checkpoints,
+                                queued_prompts,
+                                branch_status,
                             });
                         }
                         if !hydrated.is_empty() {
@@ -505,6 +566,152 @@ impl SdkRuntime {
                                 {
                                     let _ = guard.upsert_thread(&th);
                                 }
+                            }
+                            RuntimeCmd::PersistEvents { thread_id, events } => {
+                                if let Some(ref db) = store
+                                    && let Ok(guard) = db.lock()
+                                {
+                                    let now = velterm_core::model::now_secs() as i64;
+                                    for ev in &events {
+                                        let _ = guard.append_event(&thread_id, ev, now);
+                                    }
+                                }
+                            }
+                            RuntimeCmd::EnqueuePrompt { thread_id, prompt } => {
+                                if let Some(ref db) = store
+                                    && let Ok(guard) = db.lock()
+                                {
+                                    let now = velterm_core::model::now_secs() as i64;
+                                    let _ = guard.enqueue_prompt(&thread_id, &prompt, now);
+                                    let items =
+                                        guard.list_queued_prompts(&thread_id).unwrap_or_default();
+                                    emit(RuntimeEvent::PromptQueueUpdated { thread_id, items });
+                                }
+                            }
+                            RuntimeCmd::RemoveQueuedPrompt { thread_id, id } => {
+                                if let Some(ref db) = store
+                                    && let Ok(guard) = db.lock()
+                                {
+                                    let _ = guard.delete_queued_prompt(id);
+                                    let items =
+                                        guard.list_queued_prompts(&thread_id).unwrap_or_default();
+                                    emit(RuntimeEvent::PromptQueueUpdated { thread_id, items });
+                                }
+                            }
+                            RuntimeCmd::ClearPromptQueue { thread_id } => {
+                                if let Some(ref db) = store
+                                    && let Ok(guard) = db.lock()
+                                {
+                                    let _ = guard.clear_prompt_queue(&thread_id);
+                                    emit(RuntimeEvent::PromptQueueUpdated {
+                                        thread_id,
+                                        items: Vec::new(),
+                                    });
+                                }
+                            }
+                            RuntimeCmd::CreateWorktreeThread {
+                                base_cwd,
+                                account_id,
+                                driver,
+                                branch_hint,
+                                title_override,
+                                copied_events,
+                                pending_handoff,
+                            } => {
+                                let db_opt = store.clone();
+                                let ev_tx = ev_tx.clone();
+                                let waker = waker.clone();
+                                tokio::task::spawn_blocking(move || {
+                                    match create_thread_worktree(&base_cwd, branch_hint.as_deref())
+                                    {
+                                        Ok(wt) => {
+                                            let tid = velterm_harness::next_id("thr");
+                                            let now = velterm_core::model::now_secs() as i64;
+                                            let title = title_override
+                                                .unwrap_or_else(|| format!("WT · {}", wt.branch));
+                                            let stored = StoredThread {
+                                                thread_id: tid.clone(),
+                                                host_id: "local".to_owned(),
+                                                account_id,
+                                                driver,
+                                                title,
+                                                cwd: wt.path.to_string_lossy().into_owned(),
+                                                branch: wt.branch.clone(),
+                                                native_session_id: None,
+                                                updated_at: now,
+                                            };
+                                            if let Some(ref db) = db_opt
+                                                && let Ok(guard) = db.lock()
+                                            {
+                                                let _ = guard.upsert_thread(&stored);
+                                                for ev in &copied_events {
+                                                    let _ = guard.append_event(&tid, ev, now);
+                                                }
+                                            }
+                                            let status = inspect_branch_status(&wt.path);
+                                            let _ = ev_tx.send(
+                                                RuntimeEvent::WorktreeThreadCreated {
+                                                    thread: stored,
+                                                    branch_status: status,
+                                                    copied_events,
+                                                    pending_handoff,
+                                                },
+                                            );
+                                            let _ = ev_tx.send(RuntimeEvent::Notice {
+                                                text: format!(
+                                                    "Created isolated worktree on `{}` ({})",
+                                                    wt.branch,
+                                                    wt.path.display()
+                                                ),
+                                                is_error: false,
+                                            });
+                                        }
+                                        Err(e) => {
+                                            let _ = ev_tx.send(RuntimeEvent::Notice {
+                                                text: format!("Worktree creation failed: {e}"),
+                                                is_error: true,
+                                            });
+                                        }
+                                    }
+                                    waker.wake();
+                                });
+                            }
+                            RuntimeCmd::RemoveWorktree { path, force } => {
+                                let ev_tx = ev_tx.clone();
+                                let waker = waker.clone();
+                                tokio::task::spawn_blocking(move || {
+                                    match remove_thread_worktree(&path, force) {
+                                        Ok(()) => {
+                                            let _ = ev_tx.send(RuntimeEvent::Notice {
+                                                text: format!(
+                                                    "Removed linked worktree {}",
+                                                    path.display()
+                                                ),
+                                                is_error: false,
+                                            });
+                                        }
+                                        Err(e) => {
+                                            let _ = ev_tx.send(RuntimeEvent::Notice {
+                                                text: format!("Worktree remove failed: {e}"),
+                                                is_error: true,
+                                            });
+                                        }
+                                    }
+                                    waker.wake();
+                                });
+                            }
+                            RuntimeCmd::RefreshBranchStatus { thread_id, cwd } => {
+                                let ev_tx = ev_tx.clone();
+                                let waker = waker.clone();
+                                tokio::task::spawn_blocking(move || {
+                                    if let Some(status) = inspect_branch_status(&cwd) {
+                                        let _ = ev_tx.send(RuntimeEvent::BranchStatusUpdated {
+                                            thread_id,
+                                            status,
+                                        });
+                                        waker.wake();
+                                    }
+                                });
                             }
                             RuntimeCmd::DeleteThread { thread_id } => {
                                 if let Some(old) = sessions.lock().await.remove(&thread_id) {
@@ -1590,52 +1797,144 @@ impl SdkRuntime {
                                     waker.wake();
                                 });
                             }
-                            RuntimeCmd::ShipBranch { cwd, branch, title } => {
+                            RuntimeCmd::ShipBranch {
+                                cwd,
+                                branch,
+                                title,
+                                commit_message,
+                            } => {
                                 let ev_tx = ev_tx.clone();
                                 let waker = waker.clone();
                                 tokio::spawn(async move {
+                                    // 1. Auto-commit dirty changes when present so :ship/:pr actually ships work
+                                    let status_out = tokio::process::Command::new("git")
+                                        .args(["status", "--porcelain=v1"])
+                                        .current_dir(&cwd)
+                                        .stdin(Stdio::null())
+                                        .output()
+                                        .await;
+                                    let mut committed = false;
+                                    if let Ok(st) = status_out
+                                        && st.status.success()
+                                        && !String::from_utf8_lossy(&st.stdout).trim().is_empty()
+                                    {
+                                        let add = tokio::process::Command::new("git")
+                                            .args(["add", "-A"])
+                                            .current_dir(&cwd)
+                                            .stdin(Stdio::null())
+                                            .output()
+                                            .await;
+                                        if let Err(e) = add {
+                                            let _ = ev_tx.send(RuntimeEvent::Notice {
+                                                text: format!("git add failed: {e}"),
+                                                is_error: true,
+                                            });
+                                            waker.wake();
+                                            return;
+                                        }
+                                        let msg = commit_message
+                                            .as_deref()
+                                            .map(str::trim)
+                                            .filter(|s| !s.is_empty())
+                                            .unwrap_or(&title);
+                                        let commit = tokio::process::Command::new("git")
+                                            .args(["commit", "-m", msg])
+                                            .current_dir(&cwd)
+                                            .stdin(Stdio::null())
+                                            .output()
+                                            .await;
+                                        match commit {
+                                            Ok(c) if c.status.success() => committed = true,
+                                            Ok(c) => {
+                                                let _ = ev_tx.send(RuntimeEvent::Notice {
+                                                    text: format!(
+                                                        "git commit failed: {}",
+                                                        String::from_utf8_lossy(&c.stderr).trim()
+                                                    ),
+                                                    is_error: true,
+                                                });
+                                                waker.wake();
+                                                return;
+                                            }
+                                            Err(e) => {
+                                                let _ = ev_tx.send(RuntimeEvent::Notice {
+                                                    text: format!("git commit error: {e}"),
+                                                    is_error: true,
+                                                });
+                                                waker.wake();
+                                                return;
+                                            }
+                                        }
+                                    }
+
+                                    // 2. Push branch with upstream tracking
                                     let push = tokio::process::Command::new("git")
                                         .args(["push", "-u", "origin", &branch])
                                         .current_dir(&cwd)
                                         .stdin(Stdio::null())
                                         .output()
                                         .await;
+                                    let commit_prefix = if committed { "Committed & " } else { "" };
                                     let msg = match push {
                                         Ok(o) if o.status.success() => {
-                                            let pr = tokio::process::Command::new("gh")
-                                                .args([
-                                                    "pr",
-                                                    "create",
-                                                    "--title",
-                                                    &title,
-                                                    "--body",
-                                                    "Shipped from Velterm v2 native SDK workspace.",
-                                                ])
+                                            // 3. Check if PR already exists, otherwise create it
+                                            let existing = tokio::process::Command::new("gh")
+                                                .args(["pr", "view", "--json", "url", "-q", ".url"])
                                                 .current_dir(&cwd)
                                                 .stdin(Stdio::null())
                                                 .output()
                                                 .await;
-                                            match pr {
-                                                Ok(p) if p.status.success() => (
+                                            if let Ok(ex) = existing
+                                                && ex.status.success()
+                                                && !String::from_utf8_lossy(&ex.stdout)
+                                                    .trim()
+                                                    .is_empty()
+                                            {
+                                                (
                                                     format!(
-                                                        "Shipped PR: {}",
-                                                        String::from_utf8_lossy(&p.stdout).trim()
+                                                        "{commit_prefix}updated PR: {}",
+                                                        String::from_utf8_lossy(&ex.stdout).trim()
                                                     ),
                                                     false,
-                                                ),
-                                                Ok(p) => (
-                                                    format!(
-                                                        "Pushed {branch}; gh pr: {}",
-                                                        String::from_utf8_lossy(&p.stderr).trim()
+                                                )
+                                            } else {
+                                                let pr = tokio::process::Command::new("gh")
+                                                    .args([
+                                                        "pr",
+                                                        "create",
+                                                        "--title",
+                                                        &title,
+                                                        "--body",
+                                                        "Shipped from Velterm v2 native SDK workspace.",
+                                                    ])
+                                                    .current_dir(&cwd)
+                                                    .stdin(Stdio::null())
+                                                    .output()
+                                                    .await;
+                                                match pr {
+                                                    Ok(p) if p.status.success() => (
+                                                        format!(
+                                                            "{commit_prefix}shipped PR: {}",
+                                                            String::from_utf8_lossy(&p.stdout)
+                                                                .trim()
+                                                        ),
+                                                        false,
                                                     ),
-                                                    false,
-                                                ),
-                                                Err(e) => (
-                                                    format!(
-                                                        "Pushed {branch} (gh unavailable: {e})"
+                                                    Ok(p) => (
+                                                        format!(
+                                                            "{commit_prefix}pushed {branch}; gh pr: {}",
+                                                            String::from_utf8_lossy(&p.stderr)
+                                                                .trim()
+                                                        ),
+                                                        false,
                                                     ),
-                                                    false,
-                                                ),
+                                                    Err(e) => (
+                                                        format!(
+                                                            "{commit_prefix}pushed {branch} (gh unavailable: {e})"
+                                                        ),
+                                                        false,
+                                                    ),
+                                                }
                                             }
                                         }
                                         Ok(o) => (

@@ -6,6 +6,11 @@ members = [
     "crates/peer",
     "crates/ui",
     "crates/ctl",
+    "crates/harness",
+    "crates/layout",
+    "crates/p2p",
+    "crates/v2-host",
+    "crates/v2-ui",
 ]
 
 [workspace.package]
@@ -61,8 +66,12 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring"]
 tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
 x509-parser = "0.18"
 alacritty_terminal = { version = "0.26.0", default-features = false }
+rusqlite = { version = "0.35", features = ["bundled"] }
 vellum = { path = "../vellum" }
 velterm-core = { path = "crates/core" }
+velterm-harness = { path = "crates/harness" }
+velterm-layout = { path = "crates/layout" }
+velterm-p2p = { path = "crates/p2p" }
 
 [profile.release]
 opt-level = "s"

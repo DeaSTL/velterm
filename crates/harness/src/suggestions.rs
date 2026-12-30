@@ -62,6 +62,8 @@ fn builtin_slash_commands() -> Vec<SlashItem> {
     let ws = [
         ("/model", "/model ", "Switch or search models for active account"),
         ("/account", "/account", "Open Account Manager (auth, quotas, add/login)"),
+        ("/usage", "/usage", "Open Cost & Usage Breakdown Dashboard with charts"),
+        ("/handoff", "/handoff ", "Failover or hand off active thread to another account"),
         ("/add-account", "/add-account ", "Create isolated account (<driver> <Name> [path])"),
         ("/diff", "/diff", "Toggle hidden-ref checkpoint diff inspector"),
         ("/modal", "/modal", "Toggle fullscreen modal diff view"),

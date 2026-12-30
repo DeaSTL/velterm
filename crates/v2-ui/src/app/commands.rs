@@ -375,6 +375,8 @@ impl App {
                 }),
                 input_tokens: 0,
                 output_tokens: 0,
+                cached_tokens: 0,
+                cost_usd: 0.0,
             },
         );
         self.active_thread_idx = 0;
@@ -540,12 +542,65 @@ impl App {
                 next_suggestions: src.next_suggestions,
                 input_tokens: 0,
                 output_tokens: 0,
+                cached_tokens: 0,
+                cost_usd: 0.0,
             },
         );
         self.active_thread_idx = 0;
         self.mode = UiMode::Compose;
         self.dirty = true;
         self.set_toast("Forked thread — send a prompt to diverge cleanly", false);
+    }
+
+    pub(super) fn trigger_handoff(&mut self, explicit_target: Option<&str>, rt: &SdkRuntime) {
+        let cur_id = self.active_thread().account_id.clone();
+        let target_id = match explicit_target.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(wanted) => self
+                .accounts
+                .iter()
+                .find(|a| {
+                    a.account_id.eq_ignore_ascii_case(wanted)
+                        || a.display_name.to_ascii_lowercase().contains(&wanted.to_ascii_lowercase())
+                })
+                .map(|a| a.account_id.clone()),
+            None => self
+                .account_by_id(&cur_id)
+                .and_then(|cur| select_failover_account(cur, &self.accounts))
+                .map(|a| a.account_id.clone()),
+        };
+
+        let Some(to_account_id) = target_id else {
+            self.set_toast(
+                "No ready failover account found — add or sign in to another account",
+                true,
+            );
+            return;
+        };
+        if to_account_id == cur_id {
+            self.set_toast("Already using that account", false);
+            return;
+        }
+        let t = self.active_thread();
+        let mut summary = format!(
+            "Continuing thread '{}' on branch `{}`.\nRecent context:\n",
+            t.title, t.branch
+        );
+        for turn in t.turns.iter().rev().take(6).rev() {
+            if turn.turn_id == "welcome" || turn.turn_id == "init" {
+                continue;
+            }
+            let role = if turn.is_user { "User" } else { "Assistant" };
+            let snippet: String = turn.text.chars().take(600).collect();
+            summary.push_str(&format!("\n{role}: {}\n", snippet.trim()));
+        }
+        rt.send(RuntimeCmd::SwitchAccount {
+            thread_id: t.id.clone(),
+            from_account_id: cur_id,
+            to_account_id,
+            cwd: t.cwd.clone(),
+            branch: t.branch.clone(),
+            summary,
+        });
     }
 
 
@@ -631,6 +686,20 @@ impl App {
             "account" | "accounts" => {
                 self.acct_popover_open = !self.acct_popover_open;
                 self.model_popover_open = false;
+                self.hosts_popover_open = false;
+            }
+            "usage" | "costs" => {
+                self.usage_dashboard_open = !self.usage_dashboard_open;
+                self.acct_popover_open = false;
+                self.model_popover_open = false;
+                self.hosts_popover_open = false;
+                if self.usage_dashboard_open {
+                    rt.send(RuntimeCmd::RefreshUsageDashboard);
+                }
+            }
+            "handoff" | "failover" => {
+                let target = Some(rest.trim()).filter(|s| !s.is_empty());
+                self.trigger_handoff(target, rt);
             }
             "model" | "models" => {
                 if let Some(m) = parts.next() {
@@ -872,6 +941,10 @@ fn is_workspace_slash_cmd(cmd: &str) -> bool {
             | "account"
             | "accounts"
             | "accounts-refresh"
+            | "usage"
+            | "costs"
+            | "handoff"
+            | "failover"
             | "model"
             | "models"
             | "add-account"
@@ -916,6 +989,8 @@ pub(super) fn command_suggestions(query: &str) -> Vec<Suggestion> {
         ("pty", "Toggle auxiliary worktree shell drawer"),
         ("rail", "Toggle multi-host thread rail"),
         ("account", "Open Account Manager (live auth, quotas, login/add/remove)"),
+        ("usage", "Open Cost & Usage Breakdown Dashboard with charts"),
+        ("handoff ", "Failover or hand off thread to another account (:handoff [account])"),
         ("model", "Open live Model Selector (or :model <id|auto>)"),
         ("add-account ", "Create isolated account (<claude|agy|codex|opencode> <Name> [path])"),
         ("remove-account ", "Remove an account from registry (<account_id>)"),

@@ -569,6 +569,29 @@ impl App {
                 rt.send(RuntimeCmd::ClearPromptQueue { thread_id: tid });
                 self.set_toast("Cleared prompt queue", false);
             }
+            HitTarget::ToggleUsageDashboard => {
+                self.usage_dashboard_open = !self.usage_dashboard_open;
+                self.acct_popover_open = false;
+                self.model_popover_open = false;
+                self.hosts_popover_open = false;
+                if self.usage_dashboard_open {
+                    rt.send(RuntimeCmd::RefreshUsageDashboard);
+                }
+            }
+            HitTarget::CloseUsageDashboard => {
+                self.usage_dashboard_open = false;
+            }
+            HitTarget::SetUsageMetric(m) => {
+                self.usage_metric = m;
+            }
+            HitTarget::RefreshUsage => {
+                rt.send(RuntimeCmd::RefreshUsageDashboard);
+                self.set_toast("Refreshed SQLite usage telemetry", false);
+            }
+            HitTarget::UsageDayBar(_) => {}
+            HitTarget::FailoverAccount(target_id) => {
+                self.trigger_handoff(Some(&target_id), rt);
+            }
         }
     }
 
@@ -787,7 +810,9 @@ impl App {
                     Vec::new()
                 };
                 if kc == KEY_ESC {
-                    if !slash_items.is_empty() {
+                    if self.usage_dashboard_open {
+                        self.usage_dashboard_open = false;
+                    } else if !slash_items.is_empty() {
                         self.slash_dismissed = true;
                     } else if !file_items.is_empty() {
                         self.file_dismissed = true;
@@ -946,6 +971,7 @@ impl App {
                     return;
                 }
                 if kc == KEY_ESC {
+                    self.usage_dashboard_open = false;
                     self.acct_popover_open = false;
                     self.model_popover_open = false;
                     self.hosts_popover_open = false;

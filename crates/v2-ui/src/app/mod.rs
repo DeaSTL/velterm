@@ -10,6 +10,7 @@ mod popovers;
 mod rail;
 mod runtime_bridge;
 mod timeline;
+mod usage_dashboard;
 
 use commands::command_suggestions;
 use timeline::{code_span_color, word_bounds_x};
@@ -49,6 +50,10 @@ use velterm_harness::store::QueuedPrompt;
 use velterm_harness::suggestions::{
     NextPromptContext, SlashItem, SlashKind, discover_slash_commands, discover_workspace_files,
     filter_slash_commands, filter_workspace_files, suggest_next_prompts,
+};
+use velterm_harness::usage::{
+    ThreadUsageTotals, UsageDashboardSummary, estimate_cost_usd, format_tokens_compact, format_usd,
+    is_account_low_quota, max_quota_used_pct, select_failover_account,
 };
 use velterm_harness::worktrees::{BranchStatus, inspect_branch_status};
 use velterm_harness::{
@@ -195,6 +200,8 @@ pub struct ThreadView {
     pub next_suggestions: Vec<String>,
     pub input_tokens: u64,
     pub output_tokens: u64,
+    pub cached_tokens: u64,
+    pub cost_usd: f64,
 }
 
 impl ThreadView {
@@ -223,6 +230,12 @@ impl ThreadView {
             .map(|c| c.deletions)
             .unwrap_or_else(|| self.diff_files.iter().map(|f| f.deletions).sum())
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UsageChartMetric {
+    Spend,
+    Tokens,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -275,6 +288,12 @@ enum HitTarget {
     CancelQueue,
     CloseDiff,
     FocusPtyInput,
+    ToggleUsageDashboard,
+    CloseUsageDashboard,
+    SetUsageMetric(UsageChartMetric),
+    RefreshUsage,
+    UsageDayBar(usize),
+    FailoverAccount(String),
 }
 
 pub struct App {
@@ -292,6 +311,9 @@ pub struct App {
     pub acct_popover_open: bool,
     pub model_popover_open: bool,
     pub hosts_popover_open: bool,
+    pub usage_dashboard_open: bool,
+    pub usage_metric: UsageChartMetric,
+    pub usage_summary: UsageDashboardSummary,
     pub model_scroll_y: f32,
     pub model_search: TextInputState,
     pub model_sel_idx: usize,
@@ -406,6 +428,8 @@ impl App {
             next_suggestions: initial_suggestions,
             input_tokens: 0,
             output_tokens: 0,
+            cached_tokens: 0,
+            cost_usd: 0.0,
         };
 
         let mut cmdbar = CommandBar::new(
@@ -443,6 +467,9 @@ impl App {
             acct_popover_open: false,
             model_popover_open: false,
             hosts_popover_open: false,
+            usage_dashboard_open: false,
+            usage_metric: UsageChartMetric::Spend,
+            usage_summary: UsageDashboardSummary::default(),
             model_scroll_y: 0.0,
             model_search: TextInputState::default(),
             model_sel_idx: 0,
@@ -624,6 +651,15 @@ impl App {
                     ui.dl, modal.x, modal.y, modal.w, modal.h, ui.scale, ui.pal, 1.0,
                 );
                 self.draw_diff_pane(&mut ui, modal);
+            }
+
+            if self.usage_dashboard_open {
+                draw_modal_scrim(ui.dl, root.w, body_h, ui.pal, 1.0);
+                let inset = Rect::from_size(root.w, body_h).inset_xy(ui.px(44.0), ui.px(28.0));
+                let mw = inset.w.clamp(ui.px(520.0), ui.px(960.0));
+                let mh = inset.h.clamp(ui.px(400.0), ui.px(660.0));
+                let modal = Rect::from_size(root.w, body_h).center_box(mw, mh);
+                self.draw_usage_dashboard(&mut ui, modal);
             }
 
             // Toast

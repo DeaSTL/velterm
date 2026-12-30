@@ -24,6 +24,9 @@ use velterm_harness::checkpoints::{
 use velterm_harness::models::discover_account_models;
 use velterm_harness::quota::poll_account_quotas;
 use velterm_harness::store::{QueuedPrompt, StoredEvent, StoredThread, VeltermStore};
+use velterm_harness::usage::{
+    ThreadUsageTotals, UsageDashboardSummary, UsageRecord, estimate_cost_usd,
+};
 use velterm_harness::worktrees::{
     BranchStatus, create_thread_worktree, inspect_branch_status, remove_thread_worktree,
 };
@@ -57,6 +60,7 @@ pub struct HydratedThread {
     pub checkpoints: Vec<CheckpointRecord>,
     pub queued_prompts: Vec<QueuedPrompt>,
     pub branch_status: Option<BranchStatus>,
+    pub usage: ThreadUsageTotals,
 }
 
 #[derive(Debug, Clone)]
@@ -134,6 +138,7 @@ pub enum RuntimeCmd {
         model: Option<String>,
     },
     RefreshAccounts,
+    RefreshUsageDashboard,
     CaptureCheckpoint {
         thread_id: String,
         cwd: PathBuf,
@@ -311,6 +316,7 @@ pub enum RuntimeEvent {
         thread_id: String,
         status: BranchStatus,
     },
+    UsageDashboardReady(UsageDashboardSummary),
     Notice {
         text: String,
         is_error: bool,
@@ -389,16 +395,24 @@ impl SdkRuntime {
                             } else {
                                 None
                             };
+                            let usage = guard
+                                .thread_usage_totals(&th.thread_id)
+                                .unwrap_or_default();
                             hydrated.push(HydratedThread {
                                 thread: th,
                                 events,
                                 checkpoints,
                                 queued_prompts,
                                 branch_status,
+                                usage,
                             });
                         }
                         if !hydrated.is_empty() {
                             emit(RuntimeEvent::HydratedThreads(hydrated));
+                        }
+                        let now = velterm_core::model::now_secs() as i64;
+                        if let Ok(dash) = guard.query_usage_dashboard(14, now) {
+                            emit(RuntimeEvent::UsageDashboardReady(dash));
                         }
                     }
 
@@ -978,6 +992,16 @@ impl SdkRuntime {
                                     is_error: false,
                                 });
                             }
+                            RuntimeCmd::RefreshUsageDashboard => {
+                                if let Some(ref db) = store
+                                    && let Ok(guard) = db.lock()
+                                {
+                                    let now = velterm_core::model::now_secs() as i64;
+                                    if let Ok(dash) = guard.query_usage_dashboard(14, now) {
+                                        emit(RuntimeEvent::UsageDashboardReady(dash));
+                                    }
+                                }
+                            }
                             RuntimeCmd::SendPrompt {
                                 host_id,
                                 thread_id,
@@ -1081,8 +1105,30 @@ impl SdkRuntime {
                                                     let tx_sub = ev_tx.clone();
                                                     let w_sub = waker.clone();
                                                     let st_sub = store.clone();
+                                                    let default_acct = account.descriptor.account_id.clone();
+                                                    let default_drv = account.descriptor.driver;
+                                                    let default_mdl = account
+                                                        .descriptor
+                                                        .default_model
+                                                        .clone()
+                                                        .unwrap_or_default();
                                                     tokio::spawn(async move {
+                                                        let mut cur_acct = default_acct;
+                                                        let mut cur_model = default_mdl;
                                                         while let Ok(ev) = rx.recv().await {
+                                                            if let NormalizedEvent::TurnStarted {
+                                                                ref model,
+                                                                ref account_id,
+                                                                ..
+                                                            } = ev
+                                                            {
+                                                                if !account_id.is_empty() {
+                                                                    cur_acct = account_id.clone();
+                                                                }
+                                                                if let Some(m) = model {
+                                                                    cur_model = m.clone();
+                                                                }
+                                                            }
                                                             if !matches!(
                                                                 ev,
                                                                 NormalizedEvent::CmdOutputDelta { .. }
@@ -1095,6 +1141,40 @@ impl SdkRuntime {
                                                                 let _ = g.append_event(
                                                                     &tid_sub, &ev, now,
                                                                 );
+                                                                if let NormalizedEvent::UsageUpdated {
+                                                                    input_tokens,
+                                                                    output_tokens,
+                                                                    cached_tokens,
+                                                                } = ev
+                                                                {
+                                                                    let cost_usd = estimate_cost_usd(
+                                                                        default_drv,
+                                                                        &cur_model,
+                                                                        input_tokens,
+                                                                        output_tokens,
+                                                                        cached_tokens,
+                                                                    );
+                                                                    let _ = g.record_usage(&UsageRecord {
+                                                                        thread_id: tid_sub.clone(),
+                                                                        account_id: cur_acct.clone(),
+                                                                        driver: default_drv,
+                                                                        model: cur_model.clone(),
+                                                                        input_tokens,
+                                                                        output_tokens,
+                                                                        cached_tokens,
+                                                                        cost_usd,
+                                                                        created_at: now,
+                                                                    });
+                                                                    if let Ok(dash) =
+                                                                        g.query_usage_dashboard(14, now)
+                                                                    {
+                                                                        let _ = tx_sub.send(
+                                                                            RuntimeEvent::UsageDashboardReady(
+                                                                                dash,
+                                                                            ),
+                                                                        );
+                                                                    }
+                                                                }
                                                             }
                                                             let _ = tx_sub.send(
                                                                 RuntimeEvent::HarnessEvent {

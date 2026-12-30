@@ -69,6 +69,7 @@ impl App {
                         checkpoints: Vec::new(),
                         queued_prompts: Vec::new(),
                         branch_status: None,
+                        usage: ThreadUsageTotals::default(),
                     }));
                     added += 1;
                 }
@@ -237,10 +238,35 @@ impl App {
                     NormalizedEvent::UsageUpdated {
                         input_tokens,
                         output_tokens,
-                        ..
+                        cached_tokens,
                     } => {
-                        t.input_tokens = input_tokens;
-                        t.output_tokens = output_tokens;
+                        let drv = self
+                            .accounts
+                            .iter()
+                            .find(|a| a.account_id == t.account_id)
+                            .map(|a| a.driver)
+                            .unwrap_or(DriverKind::Claude);
+                        let mdl = t
+                            .model
+                            .as_deref()
+                            .or_else(|| {
+                                self.accounts
+                                    .iter()
+                                    .find(|a| a.account_id == t.account_id)
+                                    .and_then(|a| a.default_model.as_deref())
+                            })
+                            .unwrap_or("");
+                        let turn_cost = estimate_cost_usd(
+                            drv,
+                            mdl,
+                            input_tokens,
+                            output_tokens,
+                            cached_tokens,
+                        );
+                        t.input_tokens = t.input_tokens.saturating_add(input_tokens);
+                        t.output_tokens = t.output_tokens.saturating_add(output_tokens);
+                        t.cached_tokens = t.cached_tokens.saturating_add(cached_tokens);
+                        t.cost_usd += turn_cost;
                     }
                     NormalizedEvent::TurnCompleted { outcome, error, .. } => {
                         t.active_turn_id = None;
@@ -466,6 +492,7 @@ impl App {
                     checkpoints: Vec::new(),
                     queued_prompts: Vec::new(),
                     branch_status,
+                    usage: ThreadUsageTotals::default(),
                 });
                 tv.pending_handoff = pending_handoff;
                 self.threads.insert(0, tv);
@@ -479,6 +506,9 @@ impl App {
                     t.branch = status.branch.clone();
                     t.branch_status = Some(status);
                 }
+            }
+            RuntimeEvent::UsageDashboardReady(summary) => {
+                self.usage_summary = summary;
             }
             RuntimeEvent::Notice { text, is_error } => {
                 self.set_toast(text, is_error);
@@ -613,8 +643,10 @@ fn rebuild_thread_from_hydrated(h: HydratedThread) -> ThreadView {
         branch_status: h.branch_status,
         pending_handoff: None,
         next_suggestions,
-        input_tokens: 0,
-        output_tokens: 0,
+        input_tokens: h.usage.input_tokens,
+        output_tokens: h.usage.output_tokens,
+        cached_tokens: h.usage.cached_tokens,
+        cost_usd: h.usage.cost_usd,
     }
 }
 

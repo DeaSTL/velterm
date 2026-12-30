@@ -356,7 +356,7 @@ impl App {
         }
 
         let th = self.active_thread();
-        let right_reserve = ui.px(285.0);
+        let right_reserve = ui.px(380.0);
         let tw = ui.text_elided(
             FontFace::UiSemiBold,
             FONT_TITLE,
@@ -527,6 +527,52 @@ impl App {
                 &lbl,
             );
             ui.hit(br, HitTarget::ToggleDiff);
+            right_strip.cut_right(ui.px(6.0));
+        }
+
+        // Live Cost & Usage Dashboard pill
+        {
+            let tot_tok = th.input_tokens + th.output_tokens;
+            let lbl = if th.cost_usd > 0.0 || tot_tok > 0 {
+                format!("{} · {}", format_usd(th.cost_usd), format_tokens_compact(tot_tok))
+            } else if self.usage_summary.total_cost_usd > 0.0 {
+                format!("Usage · {}", format_usd(self.usage_summary.total_cost_usd))
+            } else {
+                "Usage".to_owned()
+            };
+            let bw = ui.text.measure(FontFace::Mono, ui.px(FONT_META), &lbl) + ui.px(18.0);
+            let br = right_strip.cut_right(bw);
+            let bg = if self.usage_dashboard_open {
+                pal.sel
+            } else if ui.is_hovered(&HitTarget::ToggleUsageDashboard) {
+                pal.hov
+            } else {
+                pal.bg
+            };
+            ui.card(
+                br,
+                ui.px(R_SM),
+                bg,
+                if self.usage_dashboard_open {
+                    pal.acc
+                } else {
+                    pal.bdr
+                },
+            );
+            ui.text_line(
+                FontFace::Mono,
+                FONT_META,
+                br.x + ui.px(9.0),
+                baseline_center(br.y, br.h, ui.px(FONT_META)),
+                bw - ui.px(12.0),
+                if self.usage_dashboard_open {
+                    pal.fg
+                } else {
+                    pal.mut_fg
+                },
+                &lbl,
+            );
+            ui.hit(br, HitTarget::ToggleUsageDashboard);
         }
     }
 

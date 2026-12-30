@@ -4,10 +4,15 @@
 //! so restored backups or fresh databases cleanly trigger snapshot refresh on remote clients.
 
 use crate::checkpoints::CheckpointRecord;
+use crate::usage::{
+    AccountUsageRow, DailyUsageBucket, ModelUsageRow, ThreadUsageTotals, UsageDashboardSummary,
+    UsageRecord, estimate_cache_savings_usd, format_day_label,
+};
 use crate::{DriverKind, NormalizedEvent};
 use anyhow::{Context, Result};
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::Path;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -109,7 +114,22 @@ impl VeltermStore {
                  thread_id  TEXT NOT NULL,
                  prompt     TEXT NOT NULL,
                  created_at INTEGER NOT NULL
-             );",
+             );
+
+             CREATE TABLE IF NOT EXISTS usage_ledger (
+                 id            INTEGER PRIMARY KEY AUTOINCREMENT,
+                 thread_id     TEXT NOT NULL,
+                 account_id    TEXT NOT NULL,
+                 driver        TEXT NOT NULL,
+                 model         TEXT NOT NULL,
+                 input_tokens  INTEGER NOT NULL,
+                 output_tokens INTEGER NOT NULL,
+                 cached_tokens INTEGER NOT NULL,
+                 cost_usd      REAL NOT NULL,
+                 created_at    INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_usage_created ON usage_ledger(created_at);
+             CREATE INDEX IF NOT EXISTS idx_usage_account ON usage_ledger(account_id);",
         )
         .context("initialize sqlite WAL schema")?;
 
@@ -364,6 +384,171 @@ impl VeltermStore {
         )?;
         Ok(())
     }
+
+    pub fn record_usage(&self, rec: &UsageRecord) -> Result<i64> {
+        let driver = serde_json::to_string(&rec.driver)?;
+        self.conn.execute(
+            "INSERT INTO usage_ledger(thread_id, account_id, driver, model, input_tokens, output_tokens, cached_tokens, cost_usd, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                rec.thread_id,
+                rec.account_id,
+                driver,
+                rec.model,
+                rec.input_tokens as i64,
+                rec.output_tokens as i64,
+                rec.cached_tokens as i64,
+                rec.cost_usd,
+                rec.created_at,
+            ],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn thread_usage_totals(&self, thread_id: &str) -> Result<ThreadUsageTotals> {
+        let row = self.conn.query_row(
+            "SELECT COALESCE(SUM(input_tokens), 0),
+                    COALESCE(SUM(output_tokens), 0),
+                    COALESCE(SUM(cached_tokens), 0),
+                    COALESCE(SUM(cost_usd), 0.0)
+             FROM usage_ledger WHERE thread_id = ?1",
+            params![thread_id],
+            |r| {
+                Ok(ThreadUsageTotals {
+                    input_tokens: r.get::<_, i64>(0)?.max(0) as u64,
+                    output_tokens: r.get::<_, i64>(1)?.max(0) as u64,
+                    cached_tokens: r.get::<_, i64>(2)?.max(0) as u64,
+                    cost_usd: r.get::<_, f64>(3)?.max(0.0),
+                })
+            },
+        )?;
+        Ok(row)
+    }
+
+    /// Aggregates durable cost & token usage across all accounts, models, and the last `days` calendar days.
+    pub fn query_usage_dashboard(
+        &self,
+        days: u32,
+        now_secs: i64,
+    ) -> Result<UsageDashboardSummary> {
+        let days = days.clamp(1, 90);
+        let today_idx = now_secs / 86_400;
+        let first_day_idx = today_idx - (days as i64 - 1);
+
+        let mut summary = UsageDashboardSummary::default();
+        let mut by_acct: HashMap<String, AccountUsageRow> = HashMap::new();
+        let mut by_model: HashMap<(String, DriverKind), ModelUsageRow> = HashMap::new();
+        let mut daily: Vec<DailyUsageBucket> = (0..days as i64)
+            .map(|off| {
+                let d = first_day_idx + off;
+                DailyUsageBucket {
+                    day_index: d,
+                    label: format_day_label(d),
+                    input_tokens: 0,
+                    output_tokens: 0,
+                    cached_tokens: 0,
+                    cost_usd: 0.0,
+                    turns: 0,
+                }
+            })
+            .collect();
+
+        let mut stmt = self.conn.prepare(
+            "SELECT account_id, driver, model, input_tokens, output_tokens, cached_tokens, cost_usd, created_at
+             FROM usage_ledger ORDER BY created_at ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)?.max(0) as u64,
+                r.get::<_, i64>(4)?.max(0) as u64,
+                r.get::<_, i64>(5)?.max(0) as u64,
+                r.get::<_, f64>(6)?.max(0.0),
+                r.get::<_, i64>(7)?,
+            ))
+        })?;
+
+        for row in rows {
+            let (acct_id, drv_raw, model, inp, out, cached, cost, ts) = row?;
+            let driver = serde_json::from_str(&drv_raw).unwrap_or(DriverKind::Claude);
+            summary.total_input_tokens += inp;
+            summary.total_output_tokens += out;
+            summary.total_cached_tokens += cached;
+            summary.total_cost_usd += cost;
+            summary.estimated_cache_savings_usd +=
+                estimate_cache_savings_usd(driver, &model, cached);
+            summary.turn_count += 1;
+
+            let a = by_acct.entry(acct_id.clone()).or_insert_with(|| AccountUsageRow {
+                account_id: acct_id,
+                driver,
+                input_tokens: 0,
+                output_tokens: 0,
+                cached_tokens: 0,
+                cost_usd: 0.0,
+                turns: 0,
+            });
+            a.input_tokens += inp;
+            a.output_tokens += out;
+            a.cached_tokens += cached;
+            a.cost_usd += cost;
+            a.turns += 1;
+
+            let model_key = if model.trim().is_empty() {
+                format!("{} (default)", driver.display_name())
+            } else {
+                model
+            };
+            let m = by_model
+                .entry((model_key.clone(), driver))
+                .or_insert_with(|| ModelUsageRow {
+                    model: model_key,
+                    driver,
+                    input_tokens: 0,
+                    output_tokens: 0,
+                    cached_tokens: 0,
+                    cost_usd: 0.0,
+                    turns: 0,
+                });
+            m.input_tokens += inp;
+            m.output_tokens += out;
+            m.cached_tokens += cached;
+            m.cost_usd += cost;
+            m.turns += 1;
+
+            let d_idx = ts / 86_400;
+            if d_idx >= first_day_idx && d_idx <= today_idx {
+                let slot = (d_idx - first_day_idx) as usize;
+                if let Some(b) = daily.get_mut(slot) {
+                    b.input_tokens += inp;
+                    b.output_tokens += out;
+                    b.cached_tokens += cached;
+                    b.cost_usd += cost;
+                    b.turns += 1;
+                }
+            }
+        }
+
+        let mut acct_vec: Vec<AccountUsageRow> = by_acct.into_values().collect();
+        acct_vec.sort_by(|a, b| {
+            b.cost_usd
+                .total_cmp(&a.cost_usd)
+                .then_with(|| (b.input_tokens + b.output_tokens).cmp(&(a.input_tokens + a.output_tokens)))
+        });
+        let mut model_vec: Vec<ModelUsageRow> = by_model.into_values().collect();
+        model_vec.sort_by(|a, b| {
+            b.cost_usd
+                .total_cmp(&a.cost_usd)
+                .then_with(|| (b.input_tokens + b.output_tokens).cmp(&(a.input_tokens + a.output_tokens)))
+        });
+
+        summary.by_account = acct_vec;
+        summary.by_model = model_vec;
+        summary.daily_buckets = daily;
+        Ok(summary)
+    }
 }
 
 #[cfg(test)]
@@ -442,6 +627,47 @@ mod tests {
         assert_eq!(popped.prompt, "follow up 1");
         store.delete_queued_prompt(q2.id).unwrap();
         assert!(store.list_queued_prompts("thr-1").unwrap().is_empty());
+
+        let day_now = 20817 * 86_400 + 3600;
+        store
+            .record_usage(&UsageRecord {
+                thread_id: "thr-1".to_owned(),
+                account_id: "claude-personal".to_owned(),
+                driver: DriverKind::Claude,
+                model: "claude-sonnet-4-5".to_owned(),
+                input_tokens: 100_000,
+                output_tokens: 20_000,
+                cached_tokens: 50_000,
+                cost_usd: 0.465,
+                created_at: day_now,
+            })
+            .unwrap();
+        store
+            .record_usage(&UsageRecord {
+                thread_id: "thr-1".to_owned(),
+                account_id: "codex-work".to_owned(),
+                driver: DriverKind::Codex,
+                model: "gpt-5-codex".to_owned(),
+                input_tokens: 40_000,
+                output_tokens: 10_000,
+                cached_tokens: 0,
+                cost_usd: 0.20,
+                created_at: day_now - 86_400,
+            })
+            .unwrap();
+        let totals = store.thread_usage_totals("thr-1").unwrap();
+        assert_eq!(totals.input_tokens, 140_000);
+        assert_eq!(totals.output_tokens, 30_000);
+        assert!((totals.cost_usd - 0.665).abs() < 1e-6);
+
+        let dash = store.query_usage_dashboard(14, day_now).unwrap();
+        assert_eq!(dash.turn_count, 2);
+        assert_eq!(dash.by_account.len(), 2);
+        assert_eq!(dash.by_account[0].account_id, "claude-personal");
+        assert_eq!(dash.by_model.len(), 2);
+        assert_eq!(dash.daily_buckets.len(), 14);
+        assert_eq!(dash.daily_buckets[13].turns, 1);
+        assert_eq!(dash.daily_buckets[12].turns, 1);
 
         store.delete_thread("thr-1").unwrap();
         assert!(store.list_threads().unwrap().is_empty());

@@ -12,6 +12,7 @@ pub mod opencode;
 pub mod quota;
 pub mod store;
 pub mod suggestions;
+pub mod usage;
 pub mod worktrees;
 
 use anyhow::Result;

@@ -182,30 +182,62 @@ impl App {
             })
             .unwrap_or_else(|| thread.account_id.clone());
         let acct_col = acct.map_or(pal.acc, |a| Color(a.accent_rgba));
+        let quota_pct = acct.and_then(max_quota_used_pct);
+        let low_quota = acct.is_some_and(is_account_low_quota);
+        let failover_candidate = if low_quota {
+            acct.and_then(|a| select_failover_account(a, &self.accounts))
+                .map(|cand| (cand.account_id.clone(), cand.display_name.clone()))
+        } else {
+            None
+        };
 
-        let ap_w = ui.text.measure(FontFace::UiRegular, ui.px(FONT_META), &acct_lbl) + ui.px(28.0);
+        let icon_lead = if quota_pct.is_some() { ui.px(24.0) } else { ui.px(19.0) };
+        let ap_w = ui.text.measure(FontFace::UiRegular, ui.px(FONT_META), &acct_lbl)
+            + icon_lead
+            + ui.px(10.0);
         let ap_r = Rect::new(box_r.x + ui.px(10.0), bar_y, ap_w, pill_h);
         let ap_bg = if ui.is_hovered(&HitTarget::ToggleAcctPopover) {
             pal.hov
         } else {
             pal.sec
         };
-        ui.card(ap_r, ui.px(R_SM), ap_bg, pal.bdr);
-        ui.dl.rect(
-            ap_r.x + ui.px(8.0),
-            ap_r.y + ui.px(9.0),
-            ui.px(6.0),
-            ui.px(6.0),
-            ui.px(3.0),
-            acct_col,
-        );
+        let ap_bdr = if low_quota { pal.warn } else { pal.bdr };
+        ui.card(ap_r, ui.px(R_SM), ap_bg, ap_bdr);
+        if let Some(pct) = quota_pct {
+            let ring_col = if pct >= 85.0 {
+                pal.err
+            } else if pct >= 70.0 {
+                pal.warn
+            } else {
+                pal.ok
+            };
+            ui.ring(
+                ap_r.x + ui.px(12.0),
+                ap_r.center().1,
+                ui.px(6.0),
+                ui.px(2.0),
+                0.0,
+                (pct / 100.0).clamp(0.03, 1.0),
+                ring_col,
+                pal.bdr,
+            );
+        } else {
+            ui.dl.rect(
+                ap_r.x + ui.px(8.0),
+                ap_r.y + ui.px(9.0),
+                ui.px(6.0),
+                ui.px(6.0),
+                ui.px(3.0),
+                acct_col,
+            );
+        }
         ui.text_line(
             FontFace::UiRegular,
             FONT_META,
-            ap_r.x + ui.px(19.0),
+            ap_r.x + icon_lead,
             baseline_center(ap_r.y, ap_r.h, ui.px(FONT_META)),
-            ap_w - ui.px(22.0),
-            pal.fg,
+            ap_w - icon_lead - ui.px(4.0),
+            if low_quota { pal.warn } else { pal.fg },
             &acct_lbl,
         );
         ui.hit(ap_r, HitTarget::ToggleAcctPopover);
@@ -277,6 +309,30 @@ impl App {
         ui.hit(pm_r, HitTarget::CyclePermMode);
 
         let mut next_x = pm_r.right() + ui.px(8.0);
+        if let Some((cand_id, cand_name)) = failover_candidate {
+            let fl = format!("Failover -> {cand_name}");
+            let fw = (ui.text.measure(FontFace::UiSemiBold, ui.px(FONT_MICRO), &fl) + ui.px(16.0))
+                .min(ui.px(170.0));
+            let fr = Rect::new(next_x, bar_y, fw, pill_h);
+            let tgt = HitTarget::FailoverAccount(cand_id);
+            let fbg = if ui.is_hovered(&tgt) {
+                pal.warn.alpha(0.22)
+            } else {
+                pal.warn.alpha(0.11)
+            };
+            ui.card(fr, ui.px(R_SM), fbg, pal.warn);
+            ui.text_elided(
+                FontFace::UiSemiBold,
+                FONT_MICRO,
+                fr.x + ui.px(8.0),
+                baseline_center(fr.y, fr.h, ui.px(FONT_MICRO)),
+                fw - ui.px(12.0),
+                pal.warn,
+                &fl,
+            );
+            ui.hit(fr, tgt);
+            next_x += fw + ui.px(6.0);
+        }
         if thread.pending_handoff.is_some() {
             let hl = "Handoff armed";
             let hw = ui.text.measure(FontFace::UiSemiBold, ui.px(FONT_MICRO), hl) + ui.px(16.0);

@@ -252,6 +252,8 @@ pub enum NormalizedEvent {
         input_tokens: u64,
         output_tokens: u64,
         cached_tokens: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cost_usd: Option<f64>,
     },
     TurnCompleted {
         turn_id: String,

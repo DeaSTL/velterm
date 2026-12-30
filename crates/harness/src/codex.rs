@@ -286,7 +286,59 @@ fn handle_codex_notification(
                 command_or_detail: detail,
             });
         }
+        "thread/tokenUsage/updated" => {
+            let u = params.get("tokenUsage").or_else(|| params.get("usage")).unwrap_or(params);
+            let last = u.get("last").unwrap_or(u);
+            let input = last
+                .get("inputTokens")
+                .or_else(|| last.get("input_tokens"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let output = last
+                .get("outputTokens")
+                .or_else(|| last.get("output_tokens"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let cached = last
+                .get("cachedInputTokens")
+                .or_else(|| last.get("cached_input_tokens"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            if input > 0 || output > 0 {
+                let _ = tx.send(NormalizedEvent::UsageUpdated {
+                    input_tokens: input,
+                    output_tokens: output,
+                    cached_tokens: cached,
+                    cost_usd: None,
+                });
+            }
+        }
         "turn/completed" => {
+            if let Some(u) = params.pointer("/turn/usage").or_else(|| params.get("usage")) {
+                let input = u
+                    .get("inputTokens")
+                    .or_else(|| u.get("input_tokens"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let output = u
+                    .get("outputTokens")
+                    .or_else(|| u.get("output_tokens"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let cached = u
+                    .get("cachedInputTokens")
+                    .or_else(|| u.get("cached_input_tokens"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                if input > 0 || output > 0 {
+                    let _ = tx.send(NormalizedEvent::UsageUpdated {
+                        input_tokens: input,
+                        output_tokens: output,
+                        cached_tokens: cached,
+                        cost_usd: None,
+                    });
+                }
+            }
             let status = params
                 .pointer("/turn/status")
                 .and_then(Value::as_str)

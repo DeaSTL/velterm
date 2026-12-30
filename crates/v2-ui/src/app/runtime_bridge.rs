@@ -239,6 +239,7 @@ impl App {
                         input_tokens,
                         output_tokens,
                         cached_tokens,
+                        cost_usd: reported_cost,
                     } => {
                         let drv = self
                             .accounts
@@ -256,13 +257,17 @@ impl App {
                                     .and_then(|a| a.default_model.as_deref())
                             })
                             .unwrap_or("");
-                        let turn_cost = estimate_cost_usd(
-                            drv,
-                            mdl,
-                            input_tokens,
-                            output_tokens,
-                            cached_tokens,
-                        );
+                        let turn_cost = reported_cost
+                            .filter(|&c| c > 0.0)
+                            .unwrap_or_else(|| {
+                                estimate_cost_usd(
+                                    drv,
+                                    mdl,
+                                    input_tokens,
+                                    output_tokens,
+                                    cached_tokens,
+                                )
+                            });
                         t.input_tokens = t.input_tokens.saturating_add(input_tokens);
                         t.output_tokens = t.output_tokens.saturating_add(output_tokens);
                         t.cached_tokens = t.cached_tokens.saturating_add(cached_tokens);

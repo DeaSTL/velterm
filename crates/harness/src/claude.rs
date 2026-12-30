@@ -289,6 +289,10 @@ fn handle_claude_frame(
         }
         "result" => {
             if let Some(usage) = val.get("usage") {
+                let exact_cost = val
+                    .get("total_cost_usd")
+                    .or_else(|| val.get("cost_usd"))
+                    .and_then(Value::as_f64);
                 let _ = tx.send(NormalizedEvent::UsageUpdated {
                     input_tokens: usage.get("input_tokens").and_then(Value::as_u64).unwrap_or(0),
                     output_tokens: usage
@@ -299,6 +303,7 @@ fn handle_claude_frame(
                         .get("cache_read_input_tokens")
                         .and_then(Value::as_u64)
                         .unwrap_or(0),
+                    cost_usd: exact_cost,
                 });
             }
             let is_err = val.get("is_error").and_then(Value::as_bool).unwrap_or(false);

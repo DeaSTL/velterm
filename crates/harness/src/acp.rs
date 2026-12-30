@@ -266,6 +266,38 @@ fn handle_acp_method(
                         duration_ms: None,
                     });
                 }
+                "usage_update" | "turn_usage" => {
+                    let u = update.get("usage").unwrap_or(update);
+                    let input = u
+                        .get("inputTokens")
+                        .or_else(|| u.get("input_tokens"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let output = u
+                        .get("outputTokens")
+                        .or_else(|| u.get("output_tokens"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let cached = u
+                        .get("cachedReadTokens")
+                        .or_else(|| u.get("cached_tokens"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let cost_usd = u
+                        .get("costUsd")
+                        .or_else(|| u.get("cost_usd"))
+                        .or_else(|| u.get("cost"))
+                        .and_then(Value::as_f64)
+                        .filter(|&c| c > 0.0);
+                    if input > 0 || output > 0 || cost_usd.is_some() {
+                        let _ = tx.send(NormalizedEvent::UsageUpdated {
+                            input_tokens: input,
+                            output_tokens: output,
+                            cached_tokens: cached,
+                            cost_usd,
+                        });
+                    }
+                }
                 _ => {}
             }
         }

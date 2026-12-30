@@ -1145,15 +1145,20 @@ impl SdkRuntime {
                                                                     input_tokens,
                                                                     output_tokens,
                                                                     cached_tokens,
+                                                                    cost_usd: reported_cost,
                                                                 } = ev
                                                                 {
-                                                                    let cost_usd = estimate_cost_usd(
-                                                                        default_drv,
-                                                                        &cur_model,
-                                                                        input_tokens,
-                                                                        output_tokens,
-                                                                        cached_tokens,
-                                                                    );
+                                                                    let cost_usd = reported_cost
+                                                                        .filter(|&c| c > 0.0)
+                                                                        .unwrap_or_else(|| {
+                                                                            estimate_cost_usd(
+                                                                                default_drv,
+                                                                                &cur_model,
+                                                                                input_tokens,
+                                                                                output_tokens,
+                                                                                cached_tokens,
+                                                                            )
+                                                                        });
                                                                     let _ = g.record_usage(&UsageRecord {
                                                                         thread_id: tid_sub.clone(),
                                                                         account_id: cur_acct.clone(),

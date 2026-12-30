@@ -28,7 +28,7 @@ impl HarnessDriver for OpenCodeDriver {
             can_fork: false,
             streams_cmd_output: true,
             supports_approvals: false,
-            supports_usage: false,
+            supports_usage: true,
             multiplexes_threads: false,
         }
     }
@@ -109,6 +109,7 @@ impl HarnessSession for OpenCodeSession {
             tokio::spawn(async move {
                 let mut lines = BufReader::new(stdout).lines();
                 let item_id = next_id("oc");
+                let mut last_error: Option<String> = None;
                 while let Ok(Some(line)) = lines.next_line().await {
                     let Ok(val) = serde_json::from_str::<Value>(line.trim()) else {
                         continue;
@@ -116,42 +117,18 @@ impl HarnessSession for OpenCodeSession {
                     if let Some(sid) = val.get("sessionID").and_then(Value::as_str) {
                         *sid_store.lock().await = Some(sid.to_owned());
                     }
-                    let kind = val.get("type").and_then(Value::as_str).unwrap_or("");
-                    match kind {
-                        "text" => {
-                            if let Some(text) =
-                                val.pointer("/part/text").and_then(Value::as_str)
-                            {
-                                let _ = tx.send(NormalizedEvent::TextDelta {
-                                    turn_id: tid.clone(),
-                                    item_id: item_id.clone(),
-                                    chunk: text.to_owned(),
-                                });
-                            }
-                        }
-                        "tool_use" => {
-                            let name = val
-                                .pointer("/part/tool")
-                                .and_then(Value::as_str)
-                                .unwrap_or("Tool")
-                                .to_owned();
-                            let _ = tx.send(NormalizedEvent::ToolCall {
-                                turn_id: tid.clone(),
-                                item_id: next_id("tool"),
-                                name: name.clone(),
-                                target: name,
-                                input: val.clone(),
-                                status: ToolStatus::Completed,
-                                duration_ms: None,
-                            });
-                        }
-                        _ => {}
+                    if let Some(err) = handle_opencode_frame(&val, &tid, &item_id, &tx) {
+                        last_error = Some(err);
                     }
                 }
                 let _ = tx.send(NormalizedEvent::TurnCompleted {
                     turn_id: tid,
-                    outcome: TurnOutcome::Completed,
-                    error: None,
+                    outcome: if last_error.is_some() {
+                        TurnOutcome::Failed
+                    } else {
+                        TurnOutcome::Completed
+                    },
+                    error: last_error,
                 });
             });
 
@@ -194,5 +171,128 @@ impl HarnessSession for OpenCodeSession {
             }
             Ok(())
         })
+    }
+}
+
+fn handle_opencode_frame(
+    val: &Value,
+    tid: &str,
+    item_id: &str,
+    tx: &broadcast::Sender<NormalizedEvent>,
+) -> Option<String> {
+    let kind = val.get("type").and_then(Value::as_str).unwrap_or("");
+    match kind {
+        "text" => {
+            if let Some(text) = val.pointer("/part/text").and_then(Value::as_str) {
+                let _ = tx.send(NormalizedEvent::TextDelta {
+                    turn_id: tid.to_owned(),
+                    item_id: item_id.to_owned(),
+                    chunk: text.to_owned(),
+                });
+            }
+        }
+        "reasoning" => {
+            if let Some(text) = val.pointer("/part/text").and_then(Value::as_str) {
+                let _ = tx.send(NormalizedEvent::ThinkingDelta {
+                    turn_id: tid.to_owned(),
+                    item_id: item_id.to_owned(),
+                    chunk: text.to_owned(),
+                });
+            }
+        }
+        "tool_use" => {
+            let name = val
+                .pointer("/part/tool")
+                .and_then(Value::as_str)
+                .unwrap_or("Tool")
+                .to_owned();
+            let _ = tx.send(NormalizedEvent::ToolCall {
+                turn_id: tid.to_owned(),
+                item_id: next_id("tool"),
+                name: name.clone(),
+                target: name,
+                input: val.clone(),
+                status: ToolStatus::Completed,
+                duration_ms: None,
+            });
+        }
+        "step_finish" | "step-finish" => {
+            let part = val.get("part").unwrap_or(val);
+            if let Some(tokens) = part.get("tokens") {
+                let input = tokens.get("input").and_then(Value::as_u64).unwrap_or(0);
+                let output = tokens.get("output").and_then(Value::as_u64).unwrap_or(0);
+                let reasoning = tokens.get("reasoning").and_then(Value::as_u64).unwrap_or(0);
+                let cached = tokens
+                    .pointer("/cache/read")
+                    .or_else(|| tokens.get("cacheRead"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let cost_usd = part
+                    .get("cost")
+                    .and_then(Value::as_f64)
+                    .filter(|&c| c > 0.0);
+                if input > 0 || output > 0 || reasoning > 0 || cost_usd.is_some() {
+                    let _ = tx.send(NormalizedEvent::UsageUpdated {
+                        input_tokens: input,
+                        output_tokens: output.saturating_add(reasoning),
+                        cached_tokens: cached,
+                        cost_usd,
+                    });
+                }
+            }
+        }
+        "error" => {
+            let msg = val
+                .pointer("/error/message")
+                .or_else(|| val.get("message"))
+                .and_then(Value::as_str)
+                .unwrap_or("OpenCode error")
+                .to_owned();
+            return Some(msg);
+        }
+        _ => {}
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn parses_real_opencode_step_finish_tokens_and_exact_cost() {
+        let (tx, mut rx) = broadcast::channel(8);
+        let frame = json!({
+            "type": "step_finish",
+            "timestamp": 1798657113198i64,
+            "sessionID": "ses_demo",
+            "part": {
+                "type": "step-finish",
+                "reason": "stop",
+                "cost": 0.000362713,
+                "tokens": {
+                    "input": 10299,
+                    "output": 3,
+                    "reasoning": 13,
+                    "cache": { "read": 512, "write": 0 }
+                }
+            }
+        });
+        assert!(handle_opencode_frame(&frame, "t1", "oc1", &tx).is_none());
+        match rx.try_recv().ok() {
+            Some(NormalizedEvent::UsageUpdated {
+                input_tokens,
+                output_tokens,
+                cached_tokens,
+                cost_usd,
+            }) => {
+                assert_eq!(input_tokens, 10299);
+                assert_eq!(output_tokens, 16);
+                assert_eq!(cached_tokens, 512);
+                assert!((cost_usd.unwrap_or(0.0) - 0.000362713).abs() < 1e-9);
+            }
+            other => panic!("expected UsageUpdated, got {other:?}"),
+        }
     }
 }

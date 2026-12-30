@@ -154,6 +154,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             for wev in win_events {
                 app.handle_event(wev, &rt);
             }
+            window.set_cursor_shape(app.cursor_shape());
         }
     }
 

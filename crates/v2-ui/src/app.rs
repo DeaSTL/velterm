@@ -11,12 +11,12 @@ use crate::runtime::{HostStatus, HydratedThread, RuntimeCmd, RuntimeEvent, SdkRu
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
-use vellum::clipboard::{read_clipboard, write_clipboard};
+use vellum::clipboard::{read_clipboard, read_clipboard_image, write_clipboard};
 use vellum::cmdbar::{CommandBar, CommandBarEvent, Suggestion};
 use vellum::event::{
-    BTN_LEFT, KEY_A, KEY_B, KEY_BACKSPACE, KEY_C, KEY_D, KEY_DELETE, KEY_DOWN, KEY_END, KEY_ENTER,
-    KEY_ESC, KEY_HOME, KEY_J, KEY_K, KEY_KPENTER, KEY_LEFT, KEY_N, KEY_RIGHT, KEY_SEMICOLON,
-    KEY_T, KEY_TAB, KEY_UP, KEY_V, KEY_W, KEY_Y, KEY_Z, Modifiers, WindowEvent,
+    BTN_LEFT, CursorShape, KEY_A, KEY_B, KEY_BACKSPACE, KEY_C, KEY_D, KEY_DELETE, KEY_DOWN,
+    KEY_END, KEY_ENTER, KEY_ESC, KEY_HOME, KEY_J, KEY_K, KEY_KPENTER, KEY_LEFT, KEY_N, KEY_RIGHT,
+    KEY_SEMICOLON, KEY_T, KEY_TAB, KEY_UP, KEY_V, KEY_W, KEY_Y, KEY_Z, Modifiers, WindowEvent,
 };
 use vellum::prim::{DrawList, rgba};
 use vellum::style::{
@@ -306,6 +306,7 @@ pub struct App {
     hits: HitList<HitTarget>,
     hovered: Option<HitTarget>,
     pub pointer: (f32, f32),
+    pub window_focused: bool,
     pub toast: Option<(String, bool, Instant)>,
     pub last_prim_count: usize,
     pub last_frame_ms: f32,
@@ -456,10 +457,24 @@ impl App {
             hits: HitList::new(),
             hovered: None,
             pointer: (0.0, 0.0),
+            window_focused: true,
             toast: None,
             last_prim_count: 0,
             last_frame_ms: 0.0,
         }
+    }
+
+    pub fn cursor_shape(&self) -> CursorShape {
+        let (x, y) = self.pointer;
+        let hit_cur = self.hits.cursor_at(x, y);
+        if hit_cur != CursorShape::Default {
+            return hit_cur;
+        }
+        let [tx, ty, tw, th] = self.timeline_rect;
+        if x >= tx && x <= tx + tw && y >= ty && y <= ty + th {
+            return CursorShape::Text;
+        }
+        CursorShape::Default
     }
 
     pub fn active_thread(&self) -> &ThreadView {
@@ -1295,6 +1310,27 @@ impl App {
                 self.dirty = true;
             }
             WindowEvent::Frame | WindowEvent::KeyboardLeave => {}
+            WindowEvent::FocusChanged(focused) => {
+                self.window_focused = focused;
+                self.dirty = true;
+            }
+            WindowEvent::FileDrop(paths) => {
+                if !paths.is_empty() {
+                    let cwd = self.active_thread().cwd.clone();
+                    let mut attached = 0usize;
+                    for p in paths {
+                        let display = p
+                            .strip_prefix(&cwd)
+                            .map(|rel| format!("@{} ", rel.display()))
+                            .unwrap_or_else(|_| format!("{} ", p.display()));
+                        self.composer.insert_str(&display);
+                        attached += 1;
+                    }
+                    self.mode = UiMode::Compose;
+                    self.set_toast(format!("Attached {attached} dropped file(s) to prompt"), false);
+                    self.dirty = true;
+                }
+            }
             WindowEvent::PointerLeave => {
                 if self.hovered.take().is_some() {
                     self.dirty = true;
@@ -1336,6 +1372,7 @@ impl App {
                 pressed,
                 x,
                 y,
+                clicks,
             } => {
                 self.pointer = (x, y);
                 if button == BTN_LEFT {
@@ -1346,14 +1383,37 @@ impl App {
                         if in_timeline && self.hits.hit_at(x, y).is_none() {
                             let scroll = self.active_thread().scroll_y;
                             let tid = self.active_thread().id.clone();
-                            self.timeline_sel = Some(TimelineSelection {
-                                thread_id: tid,
-                                anchor_x: x,
-                                anchor_y: y + scroll,
-                                focus_x: x,
-                                focus_y: y + scroll,
-                                dragging: true,
-                            });
+                            let cy = y + scroll;
+                            if clicks >= 2
+                                && let Some(ln) = self
+                                    .selectable_lines
+                                    .iter()
+                                    .find(|l| cy >= l.content_y_top && cy <= l.content_y_bot)
+                                    .cloned()
+                            {
+                                let (sx, ex) = if clicks >= 3 {
+                                    (ln.x_left, ln.x_right)
+                                } else {
+                                    word_bounds_x(&ln, x)
+                                };
+                                self.timeline_sel = Some(TimelineSelection {
+                                    thread_id: tid,
+                                    anchor_x: sx,
+                                    anchor_y: ln.content_y_top + 1.0,
+                                    focus_x: ex,
+                                    focus_y: ln.content_y_bot - 1.0,
+                                    dragging: false,
+                                });
+                            } else {
+                                self.timeline_sel = Some(TimelineSelection {
+                                    thread_id: tid,
+                                    anchor_x: x,
+                                    anchor_y: cy,
+                                    focus_x: x,
+                                    focus_y: cy,
+                                    dragging: true,
+                                });
+                            }
                             self.dirty = true;
                         } else {
                             self.timeline_sel = None;
@@ -2091,8 +2151,8 @@ impl App {
     fn handle_key(&mut self, kc: u32, mods: Modifiers, text: Option<char>, rt: &SdkRuntime) {
         self.dirty = true;
 
-        // Cmd+C / Ctrl+C copies any active mouse selection in the timeline
-        if mods.ctrl && !mods.shift && kc == KEY_C && self.mode != UiMode::Term
+        // Cmd+C (macOS) / Ctrl+C (Linux) copies any active mouse selection in the timeline
+        if mods.primary() && !mods.shift && kc == KEY_C && self.mode != UiMode::Term
             && let Some(selected) = self.extract_selected_timeline_text()
         {
             write_clipboard(&selected);
@@ -2201,6 +2261,7 @@ impl App {
                     }
                     _ => {
                         if !mods.ctrl
+                            && !mods.cmd
                             && !mods.alt
                             && let Some(ch) = text
                             && !ch.is_control()
@@ -2339,13 +2400,22 @@ impl App {
                     }
                     return;
                 }
-                if mods.ctrl && kc == KEY_V {
+                if mods.primary() && kc == KEY_V {
                     if let Some(clip) = read_clipboard() {
                         self.composer.insert_str(&clip);
+                    } else if let Some(png) = read_clipboard_image() {
+                        let tmp = std::env::temp_dir().join(format!(
+                            "velterm-paste-{}.png",
+                            velterm_harness::next_id("img")
+                        ));
+                        if std::fs::write(&tmp, png).is_ok() {
+                            self.composer.insert_str(&format!("{} ", tmp.display()));
+                            self.set_toast("Attached clipboard screenshot PNG", false);
+                        }
                     }
                     return;
                 }
-                if mods.ctrl && kc == KEY_Z {
+                if mods.primary() && kc == KEY_Z {
                     if mods.shift {
                         self.composer.redo();
                     } else {
@@ -2377,6 +2447,7 @@ impl App {
                     KEY_END => self.composer.move_end(),
                     _ => {
                         if !mods.ctrl
+                            && !mods.cmd
                             && !mods.alt
                             && let Some(ch) = text
                             && !ch.is_control()
@@ -4593,7 +4664,7 @@ impl App {
         let col_w = (cw - 32.0 * s).min(MAX_TIMELINE_W * s).max(180.0 * s);
         let col_x = cx + (cw - col_w) * 0.5;
         let box_r = [col_x, cy + 10.0 * s, col_w, ch - 20.0 * s];
-        let focused = self.mode == UiMode::Compose;
+        let focused = self.mode == UiMode::Compose && self.window_focused;
         dl.rect_bordered(
             box_r[0],
             box_r[1],
@@ -4604,7 +4675,8 @@ impl App {
             bdr,
             to_u32(if focused { pal.acc } else { pal.bdr }),
         );
-        self.hits.push(box_r, HitTarget::FocusComposer);
+        self.hits
+            .push_cursor(box_r, HitTarget::FocusComposer, CursorShape::Text);
 
         let ghost_suffix = self.active_ghost_suffix();
         let sug_count = self.active_thread().next_suggestions.len();
@@ -6825,6 +6897,29 @@ fn sanitize_display_text(raw: &str) -> String {
         out.push(ch);
     }
     out
+}
+
+fn word_bounds_x(ln: &SelectableLine, click_x: f32) -> (f32, f32) {
+    let chars: Vec<char> = ln.text.chars().collect();
+    if chars.is_empty() {
+        return (ln.x_left, ln.x_right);
+    }
+    let w = (ln.x_right - ln.x_left).max(1.0);
+    let frac = ((click_x - ln.x_left) / w).clamp(0.0, 0.999);
+    let idx = ((frac * chars.len() as f32).floor() as usize).min(chars.len() - 1);
+    let is_word = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-' | '/' | '.');
+    let target_word = is_word(chars[idx]);
+    let mut start = idx;
+    while start > 0 && is_word(chars[start - 1]) == target_word {
+        start -= 1;
+    }
+    let mut end = idx + 1;
+    while end < chars.len() && is_word(chars[end]) == target_word {
+        end += 1;
+    }
+    let x0 = ln.x_left + (start as f32 / chars.len() as f32) * w;
+    let x1 = ln.x_left + (end as f32 / chars.len() as f32) * w;
+    (x0, x1)
 }
 
 fn code_span_color(style: SpanStyle, pal: &Palette) -> u32 {

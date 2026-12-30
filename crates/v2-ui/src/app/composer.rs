@@ -3,59 +3,48 @@
 use super::*;
 
 impl App {
-    pub(super) fn draw_composer(
-        &mut self,
-        dl: &mut DrawList,
-        text: &mut TextEngine,
-        pal: &Palette,
-        rect: [f32; 4],
-        s: f32,
-        bdr: f32,
-    ) {
-        let r = Rect::from(rect);
-        dl.rect_sides(r, R_NONE, pal.sec, bdr, pal.bdr, Sides::TOP);
+    pub(super) fn draw_composer(&mut self, ui: &mut Ui<'_, HitTarget>, area: Rect) {
+        let pal = ui.pal;
+        let s = ui.scale;
+        ui.panel(area, pal.sec, Sides::TOP, pal.bdr);
 
-        let col_w = (r.w - 32.0 * s).min(MAX_TIMELINE_W * s).max(180.0 * s);
-        let box_r = r.center_box(col_w, r.h - 20.0 * s);
+        let col_w = (area.w - ui.px(32.0))
+            .min(ui.px(MAX_TIMELINE_W))
+            .max(ui.px(180.0));
+        let box_r = area.center_box(col_w, area.h - ui.px(20.0));
         let focused = self.mode == UiMode::Compose && self.window_focused;
-        dl.rect_bordered(
-            box_r.x,
-            box_r.y,
-            box_r.w,
-            box_r.h,
-            R_MD * s,
+        ui.card(
+            box_r,
+            ui.px(R_MD),
             pal.bg,
-            bdr,
             if focused { pal.acc } else { pal.bdr },
         );
-        self.hits
-            .push_cursor(box_r, HitTarget::FocusComposer, CursorShape::Text);
+        ui.hit_cursor(box_r, HitTarget::FocusComposer, CursorShape::Text);
 
         let ghost_suffix = self.active_ghost_suffix();
-        let sug_count = self.active_thread().next_suggestions.len();
-        let has_question = self.active_thread().pending_question().is_some();
-        let next_queued_preview = self
-            .active_thread()
+        let thread = self.active_thread();
+        let sug_count = thread.next_suggestions.len();
+        let has_question = thread.pending_question().is_some();
+        let next_queued_preview = thread
             .queued_prompts
             .first()
             .map(|q| format!("Next queued: {}", q.prompt));
         let text_clip = Rect::new(
-            box_r.x + 10.0 * s,
-            box_r.y + 6.0 * s,
-            box_r.w - 20.0 * s,
-            (box_r.h - 34.0 * s).max(18.0 * s),
+            box_r.x + ui.px(10.0),
+            box_r.y + ui.px(6.0),
+            box_r.w - ui.px(20.0),
+            (box_r.h - ui.px(34.0)).max(ui.px(18.0)),
         );
-        dl.with_clip(text_clip, |dl| {
+        ui.clipped(text_clip, |ui| {
             if self.composer.is_empty() {
-                let ghost_owned: String = if has_question {
-                    "Answer agent's question and press Enter...".to_owned()
+                let ghost_text: &str = if has_question {
+                    "Answer agent's question and press Enter..."
                 } else if let Some(ref qprev) = next_queued_preview {
-                    qprev.clone()
+                    qprev.as_str()
                 } else {
-                    ghost_suffix
-                        .as_deref()
-                        .unwrap_or("Message agent via native SDK... (/ for commands, Shift+Enter newline)")
-                        .to_owned()
+                    ghost_suffix.as_deref().unwrap_or(
+                        "Message agent via native SDK... (/ for commands, Shift+Enter newline)",
+                    )
                 };
                 let show_tab_hint =
                     !has_question && next_queued_preview.is_none() && ghost_suffix.is_some();
@@ -65,79 +54,75 @@ impl App {
                     "Tab".to_owned()
                 };
                 let tab_w = if show_tab_hint {
-                    text.measure(FontFace::Mono, FONT_MICRO * s, &hint_lbl) + 14.0 * s
+                    ui.text.measure(FontFace::Mono, ui.px(FONT_MICRO), &hint_lbl) + ui.px(14.0)
                 } else {
                     0.0
                 };
-                text.draw_elided(
-                    dl,
+                ui.text_elided(
                     FontFace::UiRegular,
-                    FONT_BODY * s,
-                    box_r.x + 14.0 * s,
-                    box_r.y + 22.0 * s,
-                    (box_r.w - 28.0 * s - tab_w).max(40.0 * s),
+                    FONT_BODY,
+                    box_r.x + ui.px(14.0),
+                    box_r.y + ui.px(22.0),
+                    (box_r.w - ui.px(28.0) - tab_w).max(ui.px(40.0)),
                     if has_question {
                         pal.warn.alpha(0.90)
                     } else {
                         pal.ph
                     },
-                    &ghost_owned,
+                    ghost_text,
                 );
                 if show_tab_hint {
                     let tr = Rect::new(
-                        box_r.right() - tab_w - 10.0 * s,
-                        box_r.y + 10.0 * s,
+                        box_r.right() - tab_w - ui.px(10.0),
+                        box_r.y + ui.px(10.0),
                         tab_w,
-                        18.0 * s,
+                        ui.px(18.0),
                     );
-                    dl.rect_bordered(tr.x, tr.y, tr.w, tr.h, 3.0 * s, pal.sec, bdr, pal.bdr);
-                    text.draw_line(
-                        dl,
+                    ui.card(tr, ui.px(3.0), pal.sec, pal.bdr);
+                    ui.text_line(
                         FontFace::Mono,
-                        FONT_MICRO * s,
-                        tr.x + 6.0 * s,
-                        baseline_center(tr.y, tr.h, FONT_MICRO * s),
-                        tab_w - 8.0 * s,
+                        FONT_MICRO,
+                        tr.x + ui.px(6.0),
+                        baseline_center(tr.y, tr.h, ui.px(FONT_MICRO)),
+                        tab_w - ui.px(8.0),
                         pal.mut_fg,
                         &hint_lbl,
                     );
                 }
                 if focused {
-                    dl.rect(
-                        box_r.x + 12.0 * s,
-                        box_r.y + 10.0 * s,
-                        1.8 * s,
-                        15.0 * s,
+                    ui.dl.rect(
+                        box_r.x + ui.px(12.0),
+                        box_r.y + ui.px(10.0),
+                        ui.px(1.8),
+                        ui.px(15.0),
                         0.0,
                         pal.acc,
                     );
                 }
             } else {
-                let lh = 17.0 * s;
+                let lh = ui.px(17.0);
                 let start_row = self.composer.row.saturating_sub(2);
                 for (vi, row_idx) in (start_row..self.composer.lines.len()).take(3).enumerate() {
                     let line = &self.composer.lines[row_idx];
-                    let base_y = box_r.y + 21.0 * s + (vi as f32) * lh;
-                    let drawn_w = text.draw_line(
-                        dl,
+                    let base_y = box_r.y + ui.px(21.0) + (vi as f32) * lh;
+                    let drawn_w = ui.text_line(
                         FontFace::UiRegular,
-                        FONT_BODY * s,
-                        box_r.x + 12.0 * s,
+                        FONT_BODY,
+                        box_r.x + ui.px(12.0),
                         base_y,
-                        box_r.w - 24.0 * s,
+                        box_r.w - ui.px(24.0),
                         pal.fg,
                         line,
                     );
                     if row_idx == 0
                         && let Some(ref suf) = ghost_suffix
                     {
-                        let gx = box_r.x + 12.0 * s + drawn_w;
-                        let rem = (box_r.right() - 54.0 * s - gx).max(0.0);
-                        if rem > 12.0 * s {
-                            text.draw_elided(
-                                dl,
+                        let gx = box_r.x + ui.px(12.0) + drawn_w;
+                        let rem = (box_r.right() - ui.px(54.0) - gx).max(0.0);
+                        if rem > ui.px(12.0) {
+                            ui.text_elided(
                                 FontFace::UiRegular,
-                                FONT_BODY * s,
+                                FONT_BODY,
                                 gx,
                                 base_y,
                                 rem,
@@ -145,21 +130,18 @@ impl App {
                                 suf,
                             );
                             let tr = Rect::new(
-                                box_r.right() - 42.0 * s,
-                                box_r.y + 10.0 * s,
-                                32.0 * s,
-                                18.0 * s,
+                                box_r.right() - ui.px(42.0),
+                                box_r.y + ui.px(10.0),
+                                ui.px(32.0),
+                                ui.px(18.0),
                             );
-                            dl.rect_bordered(
-                                tr.x, tr.y, tr.w, tr.h, 3.0 * s, pal.sec, bdr, pal.bdr,
-                            );
-                            text.draw_line(
-                                dl,
+                            ui.card(tr, ui.px(3.0), pal.sec, pal.bdr);
+                            ui.text_line(
                                 FontFace::Mono,
-                                FONT_MICRO * s,
-                                tr.x + 6.0 * s,
-                                baseline_center(tr.y, tr.h, FONT_MICRO * s),
-                                24.0 * s,
+                                FONT_MICRO,
+                                tr.x + ui.px(6.0),
+                                baseline_center(tr.y, tr.h, ui.px(FONT_MICRO)),
+                                ui.px(24.0),
                                 pal.mut_fg,
                                 "Tab",
                             );
@@ -168,20 +150,27 @@ impl App {
                     if focused && row_idx == self.composer.row {
                         let prefix = &line[..self.composer.col.min(line.len())];
                         let cx_pos = box_r.x
-                            + 12.0 * s
-                            + text.measure(FontFace::UiRegular, FONT_BODY * s, prefix);
-                        dl.rect(cx_pos, base_y - 12.0 * s, 1.8 * s, 15.0 * s, 0.0, pal.acc);
+                            + ui.px(12.0)
+                            + ui.text
+                                .measure(FontFace::UiRegular, ui.px(FONT_BODY), prefix);
+                        ui.dl.rect(
+                            cx_pos,
+                            base_y - ui.px(12.0),
+                            ui.px(1.8),
+                            ui.px(15.0),
+                            0.0,
+                            pal.acc,
+                        );
                     }
                 }
             }
         });
 
         // Bottom control strip inside composer
-        let bar_y = box_r.bottom() - 30.0 * s;
-        let pill_h = 24.0 * s;
-        let acct = self.account_by_id(&self.active_thread().account_id).cloned();
+        let bar_y = box_r.bottom() - ui.px(30.0);
+        let pill_h = ui.px(24.0);
+        let acct = self.account_by_id(&thread.account_id);
         let acct_lbl = acct
-            .as_ref()
             .map(|a| {
                 if a.auth_state == AuthState::LoginRequired {
                     format!("{} · Sign in", a.display_name)
@@ -191,208 +180,189 @@ impl App {
                     a.display_name.clone()
                 }
             })
-            .unwrap_or_else(|| self.active_thread().account_id.clone());
-        let acct_col = acct
-            .as_ref()
-            .map(|a| Color(a.accent_rgba))
-            .unwrap_or(pal.acc);
+            .unwrap_or_else(|| thread.account_id.clone());
+        let acct_col = acct.map_or(pal.acc, |a| Color(a.accent_rgba));
 
-        let ap_w = text.measure(FontFace::UiRegular, FONT_META * s, &acct_lbl) + 28.0 * s;
-        let ap_r = Rect::new(box_r.x + 10.0 * s, bar_y, ap_w, pill_h);
-        let ap_bg = if self.is_hovered(&HitTarget::ToggleAcctPopover) {
+        let ap_w = ui.text.measure(FontFace::UiRegular, ui.px(FONT_META), &acct_lbl) + ui.px(28.0);
+        let ap_r = Rect::new(box_r.x + ui.px(10.0), bar_y, ap_w, pill_h);
+        let ap_bg = if ui.is_hovered(&HitTarget::ToggleAcctPopover) {
             pal.hov
         } else {
             pal.sec
         };
-        dl.rect_bordered(ap_r.x, ap_r.y, ap_r.w, ap_r.h, R_SM * s, ap_bg, bdr, pal.bdr);
-        dl.rect(
-            ap_r.x + 8.0 * s,
-            ap_r.y + 9.0 * s,
-            6.0 * s,
-            6.0 * s,
-            3.0 * s,
+        ui.card(ap_r, ui.px(R_SM), ap_bg, pal.bdr);
+        ui.dl.rect(
+            ap_r.x + ui.px(8.0),
+            ap_r.y + ui.px(9.0),
+            ui.px(6.0),
+            ui.px(6.0),
+            ui.px(3.0),
             acct_col,
         );
-        text.draw_line(
-            dl,
+        ui.text_line(
             FontFace::UiRegular,
-            FONT_META * s,
-            ap_r.x + 19.0 * s,
-            baseline_center(ap_r.y, ap_r.h, FONT_META * s),
-            ap_w - 22.0 * s,
+            FONT_META,
+            ap_r.x + ui.px(19.0),
+            baseline_center(ap_r.y, ap_r.h, ui.px(FONT_META)),
+            ap_w - ui.px(22.0),
             pal.fg,
             &acct_lbl,
         );
-        self.hits.push(ap_r, HitTarget::ToggleAcctPopover);
+        ui.hit(ap_r, HitTarget::ToggleAcctPopover);
 
         // Live Model selector pill right beside Account pill
-        let active_model_id = self
-            .active_thread()
+        let active_model_id = thread
             .model
-            .clone()
-            .or_else(|| acct.as_ref().and_then(|a| a.default_model.clone()));
-        let model_lbl = match active_model_id.as_deref() {
+            .as_deref()
+            .or_else(|| acct.and_then(|a| a.default_model.as_deref()));
+        let model_lbl = match active_model_id {
             Some(mid) => acct
-                .as_ref()
                 .and_then(|a| a.models.iter().find(|m| m.id == mid))
-                .map(|m| m.label.clone())
-                .unwrap_or_else(|| mid.to_owned()),
-            None => "Model · Auto".to_owned(),
+                .map(|m| m.label.as_str())
+                .unwrap_or(mid),
+            None => "Model · Auto",
         };
-        let md_w = (text.measure(FontFace::UiRegular, FONT_META * s, &model_lbl) + 20.0 * s)
-            .min(185.0 * s);
-        let md_r = Rect::new(ap_r.right() + 6.0 * s, bar_y, md_w, pill_h);
+        let md_w = (ui
+            .text
+            .measure(FontFace::UiRegular, ui.px(FONT_META), model_lbl)
+            + ui.px(20.0))
+        .min(ui.px(185.0));
+        let md_r = Rect::new(ap_r.right() + ui.px(6.0), bar_y, md_w, pill_h);
         let md_bg = if self.model_popover_open {
             pal.sel
-        } else if self.is_hovered(&HitTarget::ToggleModelPopover) {
+        } else if ui.is_hovered(&HitTarget::ToggleModelPopover) {
             pal.hov
         } else {
             pal.sec
         };
-        dl.rect_bordered(
-            md_r.x,
-            md_r.y,
-            md_r.w,
-            md_r.h,
-            R_SM * s,
+        ui.card(
+            md_r,
+            ui.px(R_SM),
             md_bg,
-            bdr,
-            if self.model_popover_open { pal.acc } else { pal.bdr },
+            if self.model_popover_open {
+                pal.acc
+            } else {
+                pal.bdr
+            },
         );
-        text.draw_elided(
-            dl,
+        ui.text_elided(
             FontFace::UiRegular,
-            FONT_META * s,
-            md_r.x + 9.0 * s,
-            baseline_center(md_r.y, md_r.h, FONT_META * s),
-            md_w - 16.0 * s,
+            FONT_META,
+            md_r.x + ui.px(9.0),
+            baseline_center(md_r.y, md_r.h, ui.px(FONT_META)),
+            md_w - ui.px(16.0),
             pal.fg,
-            &model_lbl,
+            model_lbl,
         );
-        self.hits.push(md_r, HitTarget::ToggleModelPopover);
+        ui.hit(md_r, HitTarget::ToggleModelPopover);
 
         let pm_lbl = self.perm_mode.label();
-        let pm_w = text.measure(FontFace::UiRegular, FONT_META * s, pm_lbl) + 18.0 * s;
-        let pm_r = Rect::new(md_r.right() + 6.0 * s, bar_y, pm_w, pill_h);
-        let pm_bg = if self.is_hovered(&HitTarget::CyclePermMode) {
+        let pm_w = ui.text.measure(FontFace::UiRegular, ui.px(FONT_META), pm_lbl) + ui.px(18.0);
+        let pm_r = Rect::new(md_r.right() + ui.px(6.0), bar_y, pm_w, pill_h);
+        let pm_bg = if ui.is_hovered(&HitTarget::CyclePermMode) {
             pal.hov
         } else {
             pal.sec
         };
-        dl.rect_bordered(pm_r.x, pm_r.y, pm_r.w, pm_r.h, R_SM * s, pm_bg, bdr, pal.bdr);
-        text.draw_line(
-            dl,
+        ui.card(pm_r, ui.px(R_SM), pm_bg, pal.bdr);
+        ui.text_line(
             FontFace::UiRegular,
-            FONT_META * s,
-            pm_r.x + 9.0 * s,
-            baseline_center(pm_r.y, pm_r.h, FONT_META * s),
-            pm_w - 14.0 * s,
+            FONT_META,
+            pm_r.x + ui.px(9.0),
+            baseline_center(pm_r.y, pm_r.h, ui.px(FONT_META)),
+            pm_w - ui.px(14.0),
             pal.mut_fg,
             pm_lbl,
         );
-        self.hits.push(pm_r, HitTarget::CyclePermMode);
+        ui.hit(pm_r, HitTarget::CyclePermMode);
 
-        let mut next_x = pm_r.right() + 8.0 * s;
-        if self.active_thread().pending_handoff.is_some() {
+        let mut next_x = pm_r.right() + ui.px(8.0);
+        if thread.pending_handoff.is_some() {
             let hl = "Handoff armed";
-            let hw = text.measure(FontFace::UiSemiBold, FONT_MICRO * s, hl) + 16.0 * s;
-            dl.rect_bordered(
-                next_x,
-                bar_y,
-                hw,
-                pill_h,
-                R_SM * s,
-                pal.warn.alpha(0.095),
-                bdr,
-                pal.warn,
-            );
-            text.draw_line(
-                dl,
+            let hw = ui.text.measure(FontFace::UiSemiBold, ui.px(FONT_MICRO), hl) + ui.px(16.0);
+            let hr = Rect::new(next_x, bar_y, hw, pill_h);
+            ui.card(hr, ui.px(R_SM), pal.warn.alpha(0.095), pal.warn);
+            ui.text_line(
                 FontFace::UiSemiBold,
-                FONT_MICRO * s,
-                next_x + 8.0 * s,
-                baseline_center(bar_y, pill_h, FONT_MICRO * s),
-                hw - 10.0 * s,
+                FONT_MICRO,
+                hr.x + ui.px(8.0),
+                baseline_center(hr.y, hr.h, ui.px(FONT_MICRO)),
+                hw - ui.px(10.0),
                 pal.warn,
                 hl,
             );
-            next_x += hw + 6.0 * s;
+            next_x += hw + ui.px(6.0);
         }
 
-        let q_len = self.active_thread().queued_prompts.len();
+        let q_len = thread.queued_prompts.len();
         if q_len > 0 {
             let steer_lbl = format!("Steer ({q_len})");
-            let sw_btn = text.measure(FontFace::UiSemiBold, FONT_MICRO * s, &steer_lbl) + 18.0 * s;
+            let sw_btn =
+                ui.text.measure(FontFace::UiSemiBold, ui.px(FONT_MICRO), &steer_lbl) + ui.px(18.0);
             let st_r = Rect::new(next_x, bar_y, sw_btn, pill_h);
-            dl.rect_bordered(
-                st_r.x,
-                st_r.y,
-                st_r.w,
-                st_r.h,
-                R_SM * s,
-                pal.info.alpha(0.11),
-                bdr,
-                pal.info,
-            );
-            text.draw_line(
-                dl,
+            ui.card(st_r, ui.px(R_SM), pal.info.alpha(0.11), pal.info);
+            ui.text_line(
                 FontFace::UiSemiBold,
-                FONT_MICRO * s,
-                st_r.x + 9.0 * s,
-                baseline_center(st_r.y, st_r.h, FONT_MICRO * s),
-                sw_btn - 12.0 * s,
+                FONT_MICRO,
+                st_r.x + ui.px(9.0),
+                baseline_center(st_r.y, st_r.h, ui.px(FONT_MICRO)),
+                sw_btn - ui.px(12.0),
                 pal.fg,
                 &steer_lbl,
             );
-            self.hits.push(st_r, HitTarget::SteerNow);
-            let mut qx = st_r.right() + 4.0 * s;
+            ui.hit(st_r, HitTarget::SteerNow);
+            let mut qx = st_r.right() + ui.px(4.0);
             if q_len > 1 {
-                let pop_r = Rect::new(qx, bar_y, 34.0 * s, pill_h);
-                dl.rect_bordered(
-                    pop_r.x, pop_r.y, pop_r.w, pop_r.h, R_SM * s, pal.sec, bdr, pal.bdr,
-                );
-                text.draw_line(
-                    dl,
+                let pop_r = Rect::new(qx, bar_y, ui.px(34.0), pill_h);
+                ui.card(pop_r, ui.px(R_SM), pal.sec, pal.bdr);
+                ui.text_line(
                     FontFace::UiRegular,
-                    FONT_MICRO * s,
-                    pop_r.x + 7.0 * s,
-                    baseline_center(pop_r.y, pop_r.h, FONT_MICRO * s),
-                    24.0 * s,
+                    FONT_MICRO,
+                    pop_r.x + ui.px(7.0),
+                    baseline_center(pop_r.y, pop_r.h, ui.px(FONT_MICRO)),
+                    ui.px(24.0),
                     pal.mut_fg,
                     "Pop",
                 );
-                self.hits.push(pop_r, HitTarget::DropNextQueued);
-                qx = pop_r.right() + 4.0 * s;
+                ui.hit(pop_r, HitTarget::DropNextQueued);
+                qx = pop_r.right() + ui.px(4.0);
             }
             let cn_r = Rect::new(qx, bar_y, pill_h, pill_h);
-            dl.rect_bordered(cn_r.x, cn_r.y, cn_r.w, cn_r.h, R_SM * s, pal.sec, bdr, pal.bdr);
+            ui.card(cn_r, ui.px(R_SM), pal.sec, pal.bdr);
             let (cn_cx, cn_cy) = cn_r.center();
-            draw_close_icon(text, dl, cn_cx, cn_cy, 11.0, s, pal.mut_fg);
-            self.hits.push(cn_r, HitTarget::CancelQueue);
+            draw_close_icon(ui.text, ui.dl, cn_cx, cn_cy, 11.0, s, pal.mut_fg);
+            ui.hit(cn_r, HitTarget::CancelQueue);
         }
 
         // Send button with crisp SDF arrow icon
         let send_lbl = if has_question {
             "Answer"
-        } else if self.active_thread().active_turn_id.is_some() {
+        } else if thread.active_turn_id.is_some() {
             "Queue"
         } else {
             "Send"
         };
-        let sw = 72.0 * s;
-        let sr = Rect::new(box_r.right() - sw - 10.0 * s, bar_y, sw, pill_h);
-        dl.fill_rect(sr, R_SM * s, pal.acc);
-        draw_send_icon(text, dl, sr.x + 15.0 * s, sr.center().1, 11.0, s, pal.acc_fg);
-        text.draw_line(
-            dl,
+        let sw = ui.px(72.0);
+        let sr = Rect::new(box_r.right() - sw - ui.px(10.0), bar_y, sw, pill_h);
+        ui.dl.fill_rect(sr, ui.px(R_SM), pal.acc);
+        draw_send_icon(
+            ui.text,
+            ui.dl,
+            sr.x + ui.px(15.0),
+            sr.center().1,
+            11.0,
+            s,
+            pal.acc_fg,
+        );
+        ui.text_line(
             FontFace::UiSemiBold,
-            FONT_META * s,
-            sr.x + 25.0 * s,
-            baseline_center(sr.y, sr.h, FONT_META * s),
-            sw - 28.0 * s,
+            FONT_META,
+            sr.x + ui.px(25.0),
+            baseline_center(sr.y, sr.h, ui.px(FONT_META)),
+            sw - ui.px(28.0),
             pal.acc_fg,
             send_lbl,
         );
-        self.hits.push(sr, HitTarget::SendPrompt);
+        ui.hit(sr, HitTarget::SendPrompt);
     }
 }

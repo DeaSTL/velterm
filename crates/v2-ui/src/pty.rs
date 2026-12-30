@@ -12,14 +12,16 @@ use std::ffi::CString;
 use std::os::fd::RawFd;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use vellum::color::Color as VColor;
 use vellum::event::{
     KEY_BACKSPACE, KEY_DELETE, KEY_DOWN, KEY_END, KEY_ENTER, KEY_HOME, KEY_KPENTER, KEY_LEFT,
     KEY_PAGEDOWN, KEY_PAGEUP, KEY_RIGHT, KEY_TAB, KEY_UP, Modifiers, evdev_to_ascii,
 };
-use vellum::prim::{DrawList, rgba};
+use vellum::geom::Rect;
+use vellum::prim::DrawList;
 use vellum::style::{FONT_META, R_NONE};
 use vellum::text::{FontFace, TextEngine};
-use vellum::theme::{Palette, to_u32};
+use vellum::theme::Palette;
 use vellum::waker::WakerSender;
 
 const SCROLLBACK_LINES: usize = 1000;
@@ -337,89 +339,89 @@ impl EmbeddedPty {
         dl: &mut DrawList,
         text: &mut TextEngine,
         pal: &Palette,
-        rect: [f32; 4],
+        rect: impl Into<Rect>,
         s: f32,
         focused: bool,
     ) {
-        let [px, py, pw, ph] = rect;
+        let area = rect.into();
         let fs = FONT_META * s;
         let cell_w = text.measure(FontFace::Mono, fs, "M").max(6.0 * s);
         let cell_h = (16.0 * s).max(12.0);
         let pad_x = 10.0 * s;
         let pad_y = 6.0 * s;
 
-        let cols = (((pw - pad_x * 2.0) / cell_w).floor() as u16).max(20);
-        let rows = (((ph - pad_y * 2.0) / cell_h).floor() as u16).max(4);
+        let cols = (((area.w - pad_x * 2.0) / cell_w).floor() as u16).max(20);
+        let rows = (((area.h - pad_y * 2.0) / cell_h).floor() as u16).max(4);
         self.resize(cols, rows);
 
         let Ok(g) = self.shared.lock() else {
             return;
         };
 
-        dl.push_clip(px, py, pw, ph);
-        let grid = g.term.grid();
-        let default_fg = to_u32(pal.fg);
-        let default_bg = to_u32(pal.bg);
-        let cursor = grid.cursor.point;
+        dl.with_clip(area, |dl| {
+            let grid = g.term.grid();
+            let default_fg = pal.fg;
+            let default_bg = pal.bg;
+            let cursor = grid.cursor.point;
 
-        let vis_rows = (g.rows as usize).min(rows as usize);
-        let vis_cols = (g.cols as usize).min(cols as usize);
+            let vis_rows = (g.rows as usize).min(rows as usize);
+            let vis_cols = (g.cols as usize).min(cols as usize);
 
-        for r in 0..vis_rows {
-            let line = Line(r as i32);
-            let y0 = py + pad_y + (r as f32) * cell_h;
-            let baseline = y0 + cell_h * 0.78;
-            for c in 0..vis_cols {
-                let cell = &grid[line][Column(c)];
-                if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
-                    continue;
-                }
-                let x0 = px + pad_x + (c as f32) * cell_w;
-                let mut fg = resolve_color(cell.fg, pal, true);
-                let mut bg = resolve_color(cell.bg, pal, false);
-                if cell.flags.contains(Flags::INVERSE) {
-                    std::mem::swap(&mut fg, &mut bg);
-                }
-                if bg != default_bg {
-                    dl.rect(x0, y0, cell_w + 0.5, cell_h + 0.5, R_NONE, bg);
-                }
-                let is_cursor = focused && cursor.line == line && cursor.column == Column(c);
-                if is_cursor {
-                    dl.rect(x0, y0, cell_w, cell_h, 1.5 * s, to_u32(pal.acc));
-                    fg = to_u32(pal.acc_fg);
-                }
-                let ch = cell.c;
-                if ch != ' ' && ch != '\0' {
-                    let face = if cell.flags.contains(Flags::BOLD) {
-                        FontFace::MonoBold
-                    } else {
-                        FontFace::Mono
-                    };
-                    let mut buf = [0u8; 4];
-                    let s_ch = ch.encode_utf8(&mut buf);
-                    let fg_final = if fg == default_fg && cell.flags.contains(Flags::DIM) {
-                        to_u32(pal.mut_fg)
-                    } else {
-                        fg
-                    };
-                    text.draw_line(dl, face, fs, x0, baseline, cell_w * 2.0, fg_final, s_ch);
+            for r in 0..vis_rows {
+                let line = Line(r as i32);
+                let y0 = area.y + pad_y + (r as f32) * cell_h;
+                let baseline = y0 + cell_h * 0.78;
+                for c in 0..vis_cols {
+                    let cell = &grid[line][Column(c)];
+                    if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                        continue;
+                    }
+                    let x0 = area.x + pad_x + (c as f32) * cell_w;
+                    let mut fg = resolve_color(cell.fg, pal, true);
+                    let mut bg = resolve_color(cell.bg, pal, false);
+                    if cell.flags.contains(Flags::INVERSE) {
+                        std::mem::swap(&mut fg, &mut bg);
+                    }
+                    if bg != default_bg {
+                        dl.rect(x0, y0, cell_w + 0.5, cell_h + 0.5, R_NONE, bg);
+                    }
+                    let is_cursor = focused && cursor.line == line && cursor.column == Column(c);
+                    if is_cursor {
+                        dl.rect(x0, y0, cell_w, cell_h, 1.5 * s, pal.acc);
+                        fg = pal.acc_fg;
+                    }
+                    let ch = cell.c;
+                    if ch != ' ' && ch != '\0' {
+                        let face = if cell.flags.contains(Flags::BOLD) {
+                            FontFace::MonoBold
+                        } else {
+                            FontFace::Mono
+                        };
+                        let mut buf = [0u8; 4];
+                        let s_ch = ch.encode_utf8(&mut buf);
+                        let fg_final = if fg == default_fg && cell.flags.contains(Flags::DIM) {
+                            pal.mut_fg
+                        } else {
+                            fg
+                        };
+                        text.draw_line(dl, face, fs, x0, baseline, cell_w * 2.0, fg_final, s_ch);
+                    }
                 }
             }
-        }
 
-        if g.exited {
-            text.draw_line(
-                dl,
-                FontFace::UiRegular,
-                FONT_META * s,
-                px + pad_x,
-                py + ph - 8.0 * s,
-                pw - pad_x * 2.0,
-                to_u32(pal.mut_fg),
-                "[shell exited]",
-            );
-        }
-        dl.pop_clip();
+            if g.exited {
+                text.draw_line(
+                    dl,
+                    FontFace::UiRegular,
+                    FONT_META * s,
+                    area.x + pad_x,
+                    area.bottom() - 8.0 * s,
+                    area.w - pad_x * 2.0,
+                    pal.mut_fg,
+                    "[shell exited]",
+                );
+            }
+        });
     }
 }
 
@@ -442,34 +444,34 @@ impl Drop for EmbeddedPty {
     }
 }
 
-fn resolve_color(color: Color, pal: &Palette, is_fg: bool) -> u32 {
+fn resolve_color(color: Color, pal: &Palette, is_fg: bool) -> VColor {
     match color {
-        Color::Spec(rgb) => rgba(rgb.r, rgb.g, rgb.b, 255),
+        Color::Spec(rgb) => VColor::rgb(rgb.r, rgb.g, rgb.b),
         Color::Named(named) => match named {
-            NamedColor::Foreground | NamedColor::BrightForeground => to_u32(pal.fg),
-            NamedColor::Background => to_u32(pal.bg),
-            NamedColor::DimForeground => to_u32(pal.mut_fg),
-            NamedColor::Black => rgba(24, 24, 28, 255),
-            NamedColor::Red => rgba(229, 107, 95, 255),
-            NamedColor::Green => rgba(74, 222, 128, 255),
-            NamedColor::Yellow => rgba(234, 179, 84, 255),
-            NamedColor::Blue => rgba(108, 176, 255, 255),
-            NamedColor::Magenta => rgba(184, 148, 255, 255),
-            NamedColor::Cyan => rgba(94, 212, 200, 255),
-            NamedColor::White => rgba(226, 224, 218, 255),
-            NamedColor::BrightBlack => rgba(112, 112, 120, 255),
-            NamedColor::BrightRed => rgba(248, 128, 116, 255),
-            NamedColor::BrightGreen => rgba(110, 236, 158, 255),
-            NamedColor::BrightYellow => rgba(248, 204, 118, 255),
-            NamedColor::BrightBlue => rgba(142, 198, 255, 255),
-            NamedColor::BrightMagenta => rgba(208, 178, 255, 255),
-            NamedColor::BrightCyan => rgba(132, 230, 220, 255),
-            NamedColor::BrightWhite => rgba(250, 249, 245, 255),
+            NamedColor::Foreground | NamedColor::BrightForeground => pal.fg,
+            NamedColor::Background => pal.bg,
+            NamedColor::DimForeground => pal.mut_fg,
+            NamedColor::Black => VColor::rgb(24, 24, 28),
+            NamedColor::Red => pal.err,
+            NamedColor::Green => pal.ok,
+            NamedColor::Yellow => pal.warn,
+            NamedColor::Blue => pal.info,
+            NamedColor::Magenta => VColor::rgb(184, 148, 255),
+            NamedColor::Cyan => VColor::rgb(94, 212, 200),
+            NamedColor::White => VColor::rgb(226, 224, 218),
+            NamedColor::BrightBlack => VColor::rgb(112, 112, 120),
+            NamedColor::BrightRed => VColor::rgb(248, 128, 116),
+            NamedColor::BrightGreen => VColor::rgb(110, 236, 158),
+            NamedColor::BrightYellow => VColor::rgb(248, 204, 118),
+            NamedColor::BrightBlue => VColor::rgb(142, 198, 255),
+            NamedColor::BrightMagenta => VColor::rgb(208, 178, 255),
+            NamedColor::BrightCyan => VColor::rgb(132, 230, 220),
+            NamedColor::BrightWhite => VColor::rgb(250, 249, 245),
             _ => {
                 if is_fg {
-                    to_u32(pal.fg)
+                    pal.fg
                 } else {
-                    to_u32(pal.bg)
+                    pal.bg
                 }
             }
         },
@@ -477,7 +479,7 @@ fn resolve_color(color: Color, pal: &Palette, is_fg: bool) -> u32 {
     }
 }
 
-fn indexed_color(idx: u8, pal: &Palette, is_fg: bool) -> u32 {
+fn indexed_color(idx: u8, pal: &Palette, is_fg: bool) -> VColor {
     match idx {
         0..=15 => {
             let named = match idx {
@@ -506,11 +508,11 @@ fn indexed_color(idx: u8, pal: &Palette, is_fg: bool) -> u32 {
             let g = (v % 36) / 6;
             let b = v % 6;
             let comp = |c: u8| if c == 0 { 0 } else { 55 + c * 40 };
-            rgba(comp(r), comp(g), comp(b), 255)
+            VColor::rgb(comp(r), comp(g), comp(b))
         }
         232..=255 => {
             let gray = 8 + (idx - 232) * 10;
-            rgba(gray, gray, gray, 255)
+            VColor::rgb(gray, gray, gray)
         }
     }
 }

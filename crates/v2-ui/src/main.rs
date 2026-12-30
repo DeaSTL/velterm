@@ -152,7 +152,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         if let Ok(win_events) = window.poll_events() {
             for wev in win_events {
-                app.handle_event(wev, &rt);
+                app.handle_event(wev, &mut text, &rt);
             }
             window.set_cursor_shape(app.cursor_shape());
         }

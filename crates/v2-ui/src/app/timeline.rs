@@ -2,196 +2,221 @@
 
 use super::*;
 
-impl App {
-    pub(super) fn draw_timeline(
+#[derive(Clone, Copy)]
+struct SpanStyleCtx {
+    base_face: FontFace,
+    body_fs: f32,
+    code_fs: f32,
+    base_color: Color,
+}
+
+struct SelTracker {
+    lines: Vec<SelectableLine>,
+    active_sel: Option<(f32, f32, f32, f32)>,
+    scroll_y: f32,
+    highlight: Color,
+    scale: f32,
+}
+
+impl SelTracker {
+    fn record(
         &mut self,
         dl: &mut DrawList,
-        text: &mut TextEngine,
-        pal: &Palette,
-        rect: [f32; 4],
-        s: f32,
-        bdr: f32,
+        bounds: Rect,
+        face: FontFace,
+        font_px: f32,
+        text: String,
     ) {
-        let area = Rect::from(rect);
-        self.timeline_rect = rect;
-        self.selectable_lines.clear();
+        let x_l = bounds.x;
+        let x_r = bounds.right().max(x_l);
+        let y_top = bounds.y;
+        let y_bot = bounds.bottom().max(y_top);
+        let cy_top = y_top + self.scroll_y;
+        let cy_bot = y_bot + self.scroll_y;
+        if let Some((sx, sy, ex, ey)) = self.active_sel
+            && cy_bot >= sy
+            && cy_top <= ey
+        {
+            let is_first = cy_top <= sy && sy <= cy_bot;
+            let is_last = cy_top <= ey && ey <= cy_bot;
+            let hl_x0 = if is_first { sx.clamp(x_l, x_r) } else { x_l };
+            let hl_x1 = if is_last { ex.clamp(x_l, x_r) } else { x_r };
+            if hl_x1 > hl_x0 + 1.0 {
+                dl.rect(
+                    hl_x0,
+                    y_top,
+                    hl_x1 - hl_x0,
+                    (y_bot - y_top).max(12.0 * self.scale),
+                    2.0 * self.scale,
+                    self.highlight,
+                );
+            }
+        }
+        self.lines.push(SelectableLine {
+            content_y_top: cy_top,
+            content_y_bot: cy_bot,
+            x_left: x_l,
+            x_right: x_r,
+            face,
+            font_px,
+            text,
+        });
+    }
+}
+
+impl App {
+    pub(super) fn draw_timeline(&mut self, ui: &mut Ui<'_, HitTarget>, area: Rect) {
+        self.timeline_rect = area.to_array();
+        let pal = *ui.pal;
+        let s = ui.scale;
+        let px = |v: f32| v * s;
+        let bdr = ui.bdr();
         let scroll_y = self.active_thread().scroll_y;
         let active_sel = self.normalized_timeline_selection();
         let visible = |y: f32, h: f32| y + h >= area.y && y <= area.bottom();
 
         // Centered ~74ch editorial reading column
-        let col_w = (area.w - 56.0 * s).min(MAX_TIMELINE_W * s).max(180.0 * s);
+        let col_w = (area.w - px(56.0))
+            .min(px(MAX_TIMELINE_W))
+            .max(px(180.0));
         let col_x = area.x + (area.w - col_w) * 0.5;
-        let body_fs = (FONT_BODY + 0.5) * s;
-        let inline_code_fs = FONT_META * s;
-        let line_h = 22.5 * s;
-        let code_lh = 18.5 * s;
+        let body_logical = FONT_BODY + 0.5;
+        let heading_logical = FONT_TITLE + 1.0;
+        let body_fs = px(body_logical);
+        let heading_fs = px(heading_logical);
+        let meta_fs = px(FONT_META);
+        let micro_fs = px(FONT_MICRO);
+        let inline_code_fs = meta_fs;
+        let line_h = px(22.5);
+        let code_lh = px(18.5);
 
-        let turns = self.active_thread().turns.clone();
-        let active_tid = self.active_thread().id.clone();
-        let mut cursor_y = area.y + 24.0 * s - scroll_y;
-        let start_y = cursor_y;
-
-        let paint_sel = |dl: &mut DrawList,
-                         sel_lines: &mut Vec<SelectableLine>,
-                         y_top: f32,
-                         y_bot: f32,
-                         x_l: f32,
-                         x_r: f32,
-                         line_txt: String| {
-            let cy_top = y_top + scroll_y;
-            let cy_bot = y_bot + scroll_y;
-            if let Some((sx, sy, ex, ey)) = active_sel
-                && cy_bot >= sy
-                && cy_top <= ey
-            {
-                let is_first = cy_top <= sy && sy <= cy_bot;
-                let is_last = cy_top <= ey && ey <= cy_bot;
-                let hl_x0 = if is_first { sx.clamp(x_l, x_r) } else { x_l };
-                let hl_x1 = if is_last { ex.clamp(x_l, x_r) } else { x_r };
-                if hl_x1 > hl_x0 + 1.0 {
-                    dl.rect(
-                        hl_x0,
-                        y_top,
-                        hl_x1 - hl_x0,
-                        (y_bot - y_top).max(12.0 * s),
-                        2.0 * s,
-                        pal.info.alpha(0.24),
-                    );
-                }
-            }
-            sel_lines.push(SelectableLine {
-                content_y_top: cy_top,
-                content_y_bot: cy_bot,
-                x_left: x_l,
-                x_right: x_r,
-                text: line_txt,
-            });
+        let mut sel = SelTracker {
+            lines: Vec::with_capacity(self.selectable_lines.len()),
+            active_sel,
+            scroll_y,
+            highlight: pal.info.alpha(0.24),
+            scale: s,
         };
 
-        dl.with_clip(area, |dl| {
+        let mut cursor_y = area.y + px(24.0) - scroll_y;
+        let start_y = cursor_y;
+
+        let thread = self.active_thread();
+        let turns = &thread.turns;
+        let active_tid = &thread.id;
+
+        ui.clipped(area, |ui| {
             for (ti, turn) in turns.iter().enumerate() {
                 if turn.is_user {
                     let clean = sanitize_display_text(&turn.text);
-                    let max_bubble_w = (col_w * 0.78).max(120.0 * s);
-                    let pad_x = 15.0 * s;
-                    let pad_y = 10.0 * s;
+                    let max_bubble_w = (col_w * 0.78).max(px(120.0));
+                    let pad_x = px(15.0);
+                    let pad_y = px(10.0);
                     let wrapped = wrap_text(&clean, max_bubble_w - pad_x * 2.0, |seg| {
-                        text.measure(FontFace::UiRegular, body_fs, seg)
+                        ui.text.measure(FontFace::UiRegular, body_fs, seg)
                     });
                     let max_line_w = wrapped
                         .iter()
-                        .map(|l| text.measure(FontFace::UiRegular, body_fs, l))
+                        .map(|l| ui.text.measure(FontFace::UiRegular, body_fs, l))
                         .fold(0.0f32, f32::max);
-                    let bubble_w = (max_line_w + pad_x * 2.0).clamp(72.0 * s, max_bubble_w);
-                    let bubble_h = pad_y * 2.0 + (wrapped.len().max(1) as f32) * line_h - 4.0 * s;
+                    let bubble_w = (max_line_w + pad_x * 2.0).clamp(px(72.0), max_bubble_w);
+                    let bubble_h =
+                        pad_y * 2.0 + (wrapped.len().max(1) as f32) * line_h - px(4.0);
                     let bubble = Rect::new(col_x + col_w - bubble_w, cursor_y, bubble_w, bubble_h);
 
                     if visible(bubble.y, bubble.h) {
-                        dl.rect_sides(
-                            bubble,
-                            (R_MD + 4.0) * s,
-                            pal.sec,
-                            bdr,
-                            pal.bdr,
-                            Sides::ALL,
-                        );
-                        let mut ly = bubble.y + pad_y + 13.5 * s;
+                        ui.card(bubble, px(R_MD + 4.0), pal.sec, pal.bdr);
+                        let mut ly = bubble.y + pad_y + px(13.5);
+                        let inner_w = (bubble.w - pad_x * 2.0).max(0.0);
                         for line in &wrapped {
-                            let lw = text.measure(FontFace::UiRegular, body_fs, line);
-                            paint_sel(
-                                dl,
-                                &mut self.selectable_lines,
-                                ly - 14.0 * s,
-                                ly + 5.0 * s,
-                                bubble.x + pad_x,
-                                (bubble.x + pad_x + lw).min(bubble.right() - pad_x),
-                                line.clone(),
-                            );
-                            text.draw_line(
-                                dl,
+                            let lw = ui.text.measure(FontFace::UiRegular, body_fs, line);
+                            sel.record(
+                                ui.dl,
+                                Rect::new(
+                                    bubble.x + pad_x,
+                                    ly - px(14.0),
+                                    lw.min(inner_w),
+                                    px(19.0),
+                                ),
                                 FontFace::UiRegular,
                                 body_fs,
+                                line.clone(),
+                            );
+                            ui.text_line(
+                                FontFace::UiRegular,
+                                body_logical,
                                 bubble.x + pad_x,
                                 ly,
-                                bubble.w - pad_x * 2.0,
+                                inner_w,
                                 pal.fg,
                                 line,
                             );
                             ly += line_h;
                         }
                     }
-                    cursor_y += bubble_h + 22.0 * s;
+                    cursor_y += bubble_h + px(22.0);
                     continue;
                 }
 
                 // Assistant header: quiet dot + account name + subtle model tag
-                let acct_name = self
-                    .account_by_id(&turn.account_id)
-                    .map(|a| a.display_name.clone())
-                    .unwrap_or_else(|| turn.account_id.clone());
-                let acct_col = self
-                    .account_by_id(&turn.account_id)
-                    .map(|a| Color(a.accent_rgba))
-                    .unwrap_or(pal.acc);
-                if visible(cursor_y, 24.0 * s) {
-                    dl.rect(
+                let acct = self.account_by_id(&turn.account_id);
+                let acct_name = acct.map_or(turn.account_id.as_str(), |a| a.display_name.as_str());
+                let acct_col = acct.map_or(pal.acc, |a| Color(a.accent_rgba));
+                if visible(cursor_y, px(24.0)) {
+                    ui.dl.rect(
                         col_x,
-                        cursor_y + 5.0 * s,
-                        6.0 * s,
-                        6.0 * s,
-                        3.0 * s,
+                        cursor_y + px(5.0),
+                        px(6.0),
+                        px(6.0),
+                        px(3.0),
                         acct_col,
                     );
-                    let adv = text.draw_line(
-                        dl,
+                    let adv = ui.text_line(
                         FontFace::UiSemiBold,
-                        FONT_META * s,
-                        col_x + 13.0 * s,
-                        cursor_y + 12.0 * s,
+                        FONT_META,
+                        col_x + px(13.0),
+                        cursor_y + px(12.0),
                         col_w * 0.6,
                         pal.fg,
-                        &acct_name,
+                        acct_name,
                     );
                     if let Some(ref mdl) = turn.model {
                         let short_m = mdl.rsplit('/').next().unwrap_or(mdl);
-                        text.draw_elided(
-                            dl,
+                        ui.text_elided(
                             FontFace::Mono,
-                            FONT_MICRO * s,
-                            col_x + 21.0 * s + adv,
-                            cursor_y + 12.0 * s,
-                            (col_w - adv - 76.0 * s).max(0.0),
+                            FONT_MICRO,
+                            col_x + px(21.0) + adv,
+                            cursor_y + px(12.0),
+                            (col_w - adv - px(76.0)).max(0.0),
                             pal.ph,
                             short_m,
                         );
                     }
                     if !turn.text.is_empty() {
                         let cp_r = Rect::new(
-                            col_x + col_w - 40.0 * s,
-                            cursor_y - 1.0 * s,
-                            40.0 * s,
-                            19.0 * s,
+                            col_x + col_w - px(40.0),
+                            cursor_y - px(1.0),
+                            px(40.0),
+                            px(19.0),
                         );
                         let cp_tgt = HitTarget::CopyTurn(ti);
-                        let hovered = self.is_hovered(&cp_tgt);
+                        let hovered = ui.is_hovered(&cp_tgt);
                         if hovered {
-                            dl.fill_rect(cp_r, R_SM * s, pal.hov);
+                            ui.dl.fill_rect(cp_r, px(R_SM), pal.hov);
                         }
-                        text.draw_line(
-                            dl,
+                        ui.text_line(
                             FontFace::UiRegular,
-                            FONT_MICRO * s,
-                            cp_r.x + 6.0 * s,
-                            baseline_center(cp_r.y, cp_r.h, FONT_MICRO * s),
-                            32.0 * s,
+                            FONT_MICRO,
+                            cp_r.x + px(6.0),
+                            baseline_center(cp_r.y, cp_r.h, micro_fs),
+                            px(32.0),
                             if hovered { pal.fg } else { pal.ph },
                             "Copy",
                         );
-                        self.hits.push_clipped(cp_r, area, cp_tgt);
+                        ui.hit(cp_r, cp_tgt);
                     }
                 }
-                cursor_y += 24.0 * s;
+                cursor_y += px(24.0);
 
                 // Whisper-quiet collapsible Thinking / Reasoning disclosure
                 if !turn.thinking.is_empty() {
@@ -199,82 +224,88 @@ impl App {
                     let words = clean_think.split_whitespace().count();
                     let lbl = format!("Thought · {words} words");
                     let pill_w =
-                        (text.measure(FontFace::UiRegular, FONT_META * s, &lbl) + 34.0 * s)
+                        (ui.text.measure(FontFace::UiRegular, meta_fs, &lbl) + px(34.0))
                             .min(col_w);
-                    let hdr_r = Rect::new(col_x, cursor_y, pill_w, 23.0 * s);
+                    let hdr_r = Rect::new(col_x, cursor_y, pill_w, px(23.0));
                     if visible(hdr_r.y, hdr_r.h) {
                         let tgt = HitTarget::ToggleThinking(ti);
-                        let hovered = self.is_hovered(&tgt);
+                        let hovered = ui.is_hovered(&tgt);
                         if hovered || turn.thinking_expanded {
-                            dl.fill_rect(hdr_r, R_SM * s, if hovered { pal.hov } else { pal.sec });
+                            ui.dl.fill_rect(
+                                hdr_r,
+                                px(R_SM),
+                                if hovered { pal.hov } else { pal.sec },
+                            );
                         }
                         draw_chevron_icon(
-                            text,
-                            dl,
-                            hdr_r.x + 10.0 * s,
+                            ui.text,
+                            ui.dl,
+                            hdr_r.x + px(10.0),
                             hdr_r.center().1,
                             10.0,
                             s,
                             pal.ph,
                             turn.thinking_expanded,
                         );
-                        text.draw_line(
-                            dl,
+                        ui.text_line(
                             FontFace::UiRegular,
-                            FONT_META * s,
-                            hdr_r.x + 21.0 * s,
-                            baseline_center(hdr_r.y, hdr_r.h, FONT_META * s),
-                            hdr_r.w - 26.0 * s,
+                            FONT_META,
+                            hdr_r.x + px(21.0),
+                            baseline_center(hdr_r.y, hdr_r.h, meta_fs),
+                            hdr_r.w - px(26.0),
                             pal.ph,
                             &lbl,
                         );
-                        self.hits.push_clipped(hdr_r, area, tgt);
+                        ui.hit(hdr_r, tgt);
                     }
-                    cursor_y += 26.0 * s;
+                    cursor_y += px(26.0);
 
                     if turn.thinking_expanded {
                         let guide_start = cursor_y;
-                        let think_lh = 18.5 * s;
-                        let wrapped = wrap_text(&clean_think, col_w - 22.0 * s, |seg| {
-                            text.measure(FontFace::UiRegular, FONT_META * s, seg)
+                        let think_lh = px(18.5);
+                        let wrapped = wrap_text(&clean_think, col_w - px(22.0), |seg| {
+                            ui.text.measure(FontFace::UiRegular, meta_fs, seg)
                         });
+                        let think_max_w = (col_w - px(16.0)).max(0.0);
                         for line in wrapped.iter().take(40) {
                             if visible(cursor_y, think_lh) {
-                                let lw = text.measure(FontFace::UiRegular, FONT_META * s, line);
-                                paint_sel(
-                                    dl,
-                                    &mut self.selectable_lines,
-                                    cursor_y,
-                                    cursor_y + think_lh,
-                                    col_x + 16.0 * s,
-                                    (col_x + 16.0 * s + lw).min(col_x + col_w),
+                                let lw = ui.text.measure(FontFace::UiRegular, meta_fs, line);
+                                sel.record(
+                                    ui.dl,
+                                    Rect::new(
+                                        col_x + px(16.0),
+                                        cursor_y,
+                                        lw.min(think_max_w),
+                                        think_lh,
+                                    ),
+                                    FontFace::UiRegular,
+                                    meta_fs,
                                     line.clone(),
                                 );
-                                text.draw_line(
-                                    dl,
+                                ui.text_line(
                                     FontFace::UiRegular,
-                                    FONT_META * s,
-                                    col_x + 16.0 * s,
-                                    cursor_y + 13.0 * s,
-                                    col_w - 20.0 * s,
+                                    FONT_META,
+                                    col_x + px(16.0),
+                                    cursor_y + px(13.0),
+                                    col_w - px(20.0),
                                     pal.mut_fg,
                                     line,
                                 );
                             }
                             cursor_y += think_lh;
                         }
-                        let guide_h = (cursor_y - guide_start - 3.0 * s).max(0.0);
+                        let guide_h = (cursor_y - guide_start - px(3.0)).max(0.0);
                         if guide_h > 0.0 && visible(guide_start, guide_h) {
-                            dl.rect(
-                                col_x + 6.0 * s,
+                            ui.dl.rect(
+                                col_x + px(6.0),
                                 guide_start,
-                                (1.5 * s).max(1.0),
+                                px(1.5).max(1.0),
                                 guide_h,
                                 R_NONE,
                                 pal.bdr,
                             );
                         }
-                        cursor_y += 8.0 * s;
+                        cursor_y += px(8.0);
                     }
                 }
 
@@ -286,209 +317,193 @@ impl App {
                         format!("{} tool steps", turn.tools.len())
                     };
                     let pill_w =
-                        (text.measure(FontFace::UiRegular, FONT_META * s, &lbl) + 34.0 * s)
+                        (ui.text.measure(FontFace::UiRegular, meta_fs, &lbl) + px(34.0))
                             .min(col_w);
-                    let hdr_r = Rect::new(col_x, cursor_y, pill_w, 24.0 * s);
+                    let hdr_r = Rect::new(col_x, cursor_y, pill_w, px(24.0));
                     if visible(hdr_r.y, hdr_r.h) {
                         let tgt = HitTarget::ToggleTools(ti);
-                        let hovered = self.is_hovered(&tgt);
+                        let hovered = ui.is_hovered(&tgt);
                         if hovered || turn.tools_expanded {
-                            dl.fill_rect(hdr_r, R_SM * s, if hovered { pal.hov } else { pal.sec });
+                            ui.dl.fill_rect(
+                                hdr_r,
+                                px(R_SM),
+                                if hovered { pal.hov } else { pal.sec },
+                            );
                         }
                         draw_chevron_icon(
-                            text,
-                            dl,
-                            hdr_r.x + 10.0 * s,
+                            ui.text,
+                            ui.dl,
+                            hdr_r.x + px(10.0),
                             hdr_r.center().1,
                             10.0,
                             s,
                             pal.mut_fg,
                             turn.tools_expanded,
                         );
-                        text.draw_line(
-                            dl,
+                        ui.text_line(
                             FontFace::UiRegular,
-                            FONT_META * s,
-                            hdr_r.x + 21.0 * s,
-                            baseline_center(hdr_r.y, hdr_r.h, FONT_META * s),
-                            hdr_r.w - 26.0 * s,
+                            FONT_META,
+                            hdr_r.x + px(21.0),
+                            baseline_center(hdr_r.y, hdr_r.h, meta_fs),
+                            hdr_r.w - px(26.0),
                             pal.mut_fg,
                             &lbl,
                         );
-                        self.hits.push_clipped(hdr_r, area, tgt);
+                        ui.hit(hdr_r, tgt);
                     }
-                    cursor_y += 28.0 * s;
+                    cursor_y += px(28.0);
 
                     if turn.tools_expanded {
                         let guide_start = cursor_y;
                         for (si, step) in turn.tools.iter().enumerate() {
-                            let sr = Rect::new(col_x + 14.0 * s, cursor_y, col_w - 14.0 * s, 22.0 * s);
+                            let sr = Rect::new(
+                                col_x + px(14.0),
+                                cursor_y,
+                                col_w - px(14.0),
+                                px(22.0),
+                            );
                             if visible(sr.y, sr.h) {
                                 let line = format!("{}  {}", step.name, step.target);
-                                text.draw_elided(
-                                    dl,
+                                ui.text_elided(
                                     FontFace::Mono,
-                                    FONT_MICRO * s,
-                                    sr.x + 4.0 * s,
-                                    baseline_center(sr.y, sr.h, FONT_MICRO * s),
-                                    sr.w - 60.0 * s,
+                                    FONT_MICRO,
+                                    sr.x + px(4.0),
+                                    baseline_center(sr.y, sr.h, micro_fs),
+                                    sr.w - px(60.0),
                                     pal.mut_fg,
                                     &line,
                                 );
                                 if !step.output.is_empty() {
                                     let ob = Rect::new(
-                                        sr.right() - 48.0 * s,
-                                        sr.y + 2.0 * s,
-                                        44.0 * s,
-                                        18.0 * s,
+                                        sr.right() - px(48.0),
+                                        sr.y + px(2.0),
+                                        px(44.0),
+                                        px(18.0),
                                     );
                                     let otgt = HitTarget::ToggleToolOutput(ti, si);
-                                    if self.is_hovered(&otgt) {
-                                        dl.fill_rect(ob, R_SM * s, pal.hov);
+                                    if ui.is_hovered(&otgt) {
+                                        ui.dl.fill_rect(ob, px(R_SM), pal.hov);
                                     }
-                                    text.draw_line(
-                                        dl,
+                                    ui.text_line(
                                         FontFace::UiRegular,
-                                        FONT_MICRO * s,
-                                        ob.x + 5.0 * s,
-                                        baseline_center(ob.y, ob.h, FONT_MICRO * s),
-                                        38.0 * s,
+                                        FONT_MICRO,
+                                        ob.x + px(5.0),
+                                        baseline_center(ob.y, ob.h, micro_fs),
+                                        px(38.0),
                                         pal.mut_fg,
                                         if step.expanded { "Hide" } else { "Output" },
                                     );
-                                    self.hits.push_clipped(ob, area, otgt);
+                                    ui.hit(ob, otgt);
                                 }
                             }
-                            cursor_y += 23.0 * s;
+                            cursor_y += px(23.0);
 
                             if step.expanded && !step.output.is_empty() {
                                 let out_lines: Vec<&str> = step.output.lines().take(12).collect();
-                                let oh = (out_lines.len() as f32) * code_lh + 12.0 * s;
-                                let out_box =
-                                    Rect::new(col_x + 16.0 * s, cursor_y, col_w - 16.0 * s, oh);
+                                let oh = (out_lines.len() as f32) * code_lh + px(12.0);
+                                let out_box = Rect::new(
+                                    col_x + px(16.0),
+                                    cursor_y,
+                                    col_w - px(16.0),
+                                    oh,
+                                );
                                 if visible(out_box.y, out_box.h) {
-                                    dl.rect_sides(
-                                        out_box,
-                                        R_SM * s,
-                                        pal.sec,
-                                        bdr,
-                                        pal.bdr,
-                                        Sides::ALL,
-                                    );
-                                    let mut oy = out_box.y + 15.0 * s;
+                                    ui.card(out_box, px(R_SM), pal.sec, pal.bdr);
+                                    let mut oy = out_box.y + px(15.0);
                                     for ol in out_lines {
-                                        text.draw_elided(
-                                            dl,
+                                        ui.text_elided(
                                             FontFace::Mono,
-                                            FONT_MICRO * s,
-                                            out_box.x + 8.0 * s,
+                                            FONT_MICRO,
+                                            out_box.x + px(8.0),
                                             oy,
-                                            out_box.w - 24.0 * s,
+                                            out_box.w - px(24.0),
                                             pal.mut_fg,
                                             ol,
                                         );
                                         oy += code_lh;
                                     }
                                 }
-                                cursor_y += oh + 6.0 * s;
+                                cursor_y += oh + px(6.0);
                             }
                         }
-                        let guide_h = (cursor_y - guide_start - 4.0 * s).max(0.0);
+                        let guide_h = (cursor_y - guide_start - px(4.0)).max(0.0);
                         if guide_h > 0.0 && visible(guide_start, guide_h) {
-                            dl.rect(
-                                col_x + 6.0 * s,
+                            ui.dl.rect(
+                                col_x + px(6.0),
                                 guide_start,
-                                (1.5 * s).max(1.0),
+                                px(1.5).max(1.0),
                                 guide_h,
                                 R_NONE,
                                 pal.bdr,
                             );
                         }
-                        cursor_y += 8.0 * s;
+                        cursor_y += px(8.0);
                     }
                 }
 
                 // Rich styled Markdown blocks (inline code pills + bold + italic quotes + syntax-highlighted blocks)
                 if !turn.text.is_empty() {
-                    let draw_wrapped_spans = |dl: &mut DrawList,
-                                              text: &mut TextEngine,
-                                              sel_lines: &mut Vec<SelectableLine>,
+                    let draw_wrapped_spans = |ui: &mut Ui<'_, HitTarget>,
+                                              sel: &mut SelTracker,
                                               spans: &[StyledSpan],
                                               x_off: f32,
                                               wrap_w: f32,
-                                              base_face: FontFace,
-                                              base_col: Color,
+                                              style: SpanStyleCtx,
                                               bullet: bool,
                                               quote_bar: bool,
                                               cy: &mut f32| {
                         let wrapped = wrap_styled_spans(spans, wrap_w, |seg, st| {
-                            measure_styled_span(text, seg, st, base_face, body_fs, inline_code_fs, s)
+                            measure_styled_span(ui.text, seg, st, style, s)
                         });
                         if quote_bar {
                             let qh = (wrapped.len().max(1) as f32) * line_h;
                             if visible(*cy, qh) {
-                                dl.rect(
-                                    col_x + 2.0 * s,
-                                    *cy + 2.0 * s,
-                                    2.0 * s,
-                                    (qh - 4.0 * s).max(8.0 * s),
-                                    1.0 * s,
+                                ui.dl.rect(
+                                    col_x + px(2.0),
+                                    *cy + px(2.0),
+                                    px(2.0),
+                                    (qh - px(4.0)).max(px(8.0)),
+                                    px(1.0),
                                     pal.bdr,
                                 );
                             }
                         }
                         let lx = col_x + x_off;
+                        let max_line_w = (col_w - x_off).max(0.0);
                         for (li, line) in wrapped.iter().enumerate() {
                             if visible(*cy, line_h) {
                                 if bullet && li == 0 {
-                                    dl.rect(
-                                        col_x + 5.0 * s,
-                                        *cy + 9.5 * s,
-                                        4.0 * s,
-                                        4.0 * s,
-                                        2.0 * s,
+                                    ui.dl.rect(
+                                        col_x + px(5.0),
+                                        *cy + px(9.5),
+                                        px(4.0),
+                                        px(4.0),
+                                        px(2.0),
                                         pal.mut_fg,
                                     );
                                 }
                                 let lw: f32 = line
                                     .iter()
                                     .map(|sp| {
-                                        measure_styled_span(
-                                            text,
-                                            &sp.text,
-                                            sp.style,
-                                            base_face,
-                                            body_fs,
-                                            inline_code_fs,
-                                            s,
-                                        )
+                                        measure_styled_span(ui.text, &sp.text, sp.style, style, s)
                                     })
                                     .sum();
                                 let plain: String =
                                     line.iter().map(|sp| sp.text.as_str()).collect();
-                                paint_sel(
-                                    dl,
-                                    sel_lines,
-                                    *cy,
-                                    *cy + line_h,
-                                    lx,
-                                    (lx + lw).min(col_x + col_w),
+                                sel.record(
+                                    ui.dl,
+                                    Rect::new(lx, *cy, lw.min(max_line_w), line_h),
+                                    style.base_face,
+                                    body_fs,
                                     plain,
                                 );
                                 draw_styled_spans_line(
-                                    dl,
-                                    text,
-                                    pal,
+                                    ui,
                                     lx,
-                                    *cy + 15.0 * s,
-                                    col_w - x_off,
+                                    *cy + px(15.0),
+                                    max_line_w,
                                     line,
-                                    base_face,
-                                    body_fs,
-                                    inline_code_fs,
-                                    base_col,
-                                    s,
-                                    bdr,
+                                    style,
                                 );
                             }
                             *cy += line_h;
@@ -499,165 +514,167 @@ impl App {
                     for blk in blocks {
                         match blk {
                             MdBlock::Heading { text: heading, .. } => {
-                                cursor_y += 6.0 * s;
-                                if visible(cursor_y, 26.0 * s) {
-                                    let hw = text.measure(
+                                cursor_y += px(6.0);
+                                if visible(cursor_y, px(26.0)) {
+                                    let hw = ui.text.measure(
                                         FontFace::UiSemiBold,
-                                        (FONT_TITLE + 1.0) * s,
+                                        heading_fs,
                                         &heading,
                                     );
-                                    paint_sel(
-                                        dl,
-                                        &mut self.selectable_lines,
-                                        cursor_y,
-                                        cursor_y + 24.0 * s,
-                                        col_x,
-                                        (col_x + hw).min(col_x + col_w),
+                                    sel.record(
+                                        ui.dl,
+                                        Rect::new(
+                                            col_x,
+                                            cursor_y,
+                                            hw.min(col_w),
+                                            px(24.0),
+                                        ),
+                                        FontFace::UiSemiBold,
+                                        heading_fs,
                                         heading.clone(),
                                     );
-                                    text.draw_elided(
-                                        dl,
+                                    ui.text_elided(
                                         FontFace::UiSemiBold,
-                                        (FONT_TITLE + 1.0) * s,
+                                        heading_logical,
                                         col_x,
-                                        cursor_y + 17.0 * s,
+                                        cursor_y + px(17.0),
                                         col_w,
                                         pal.fg,
                                         &heading,
                                     );
                                 }
-                                cursor_y += 28.0 * s;
+                                cursor_y += px(28.0);
                             }
                             MdBlock::Paragraph { spans } => {
                                 draw_wrapped_spans(
-                                    dl,
-                                    text,
-                                    &mut self.selectable_lines,
+                                    ui,
+                                    &mut sel,
                                     &spans,
                                     0.0,
                                     col_w,
-                                    FontFace::UiRegular,
-                                    pal.fg,
+                                    SpanStyleCtx {
+                                        base_face: FontFace::UiRegular,
+                                        body_fs,
+                                        code_fs: inline_code_fs,
+                                        base_color: pal.fg,
+                                    },
                                     false,
                                     false,
                                     &mut cursor_y,
                                 );
-                                cursor_y += 10.0 * s;
+                                cursor_y += px(10.0);
                             }
                             MdBlock::Quote { spans } => {
                                 draw_wrapped_spans(
-                                    dl,
-                                    text,
-                                    &mut self.selectable_lines,
+                                    ui,
+                                    &mut sel,
                                     &spans,
-                                    14.0 * s,
-                                    col_w - 16.0 * s,
-                                    FontFace::UiItalic,
-                                    pal.mut_fg,
+                                    px(14.0),
+                                    col_w - px(16.0),
+                                    SpanStyleCtx {
+                                        base_face: FontFace::UiItalic,
+                                        body_fs,
+                                        code_fs: inline_code_fs,
+                                        base_color: pal.mut_fg,
+                                    },
                                     false,
                                     true,
                                     &mut cursor_y,
                                 );
-                                cursor_y += 10.0 * s;
+                                cursor_y += px(10.0);
                             }
                             MdBlock::ListItem { spans, .. } => {
                                 draw_wrapped_spans(
-                                    dl,
-                                    text,
-                                    &mut self.selectable_lines,
+                                    ui,
+                                    &mut sel,
                                     &spans,
-                                    18.0 * s,
-                                    col_w - 20.0 * s,
-                                    FontFace::UiRegular,
-                                    pal.fg,
+                                    px(18.0),
+                                    col_w - px(20.0),
+                                    SpanStyleCtx {
+                                        base_face: FontFace::UiRegular,
+                                        body_fs,
+                                        code_fs: inline_code_fs,
+                                        base_color: pal.fg,
+                                    },
                                     true,
                                     false,
                                     &mut cursor_y,
                                 );
-                                cursor_y += 5.5 * s;
+                                cursor_y += px(5.5);
                             }
                             MdBlock::CodeBlock { lang, raw, lines } => {
-                                let box_h =
-                                    28.0 * s + (lines.len().max(1) as f32) * code_lh + 12.0 * s;
+                                let box_h = px(28.0)
+                                    + (lines.len().max(1) as f32) * code_lh
+                                    + px(12.0);
                                 let code_box = Rect::new(col_x, cursor_y, col_w, box_h);
                                 if visible(code_box.y, code_box.h) {
-                                    dl.rect_sides(
-                                        code_box,
-                                        R_MD * s,
-                                        pal.sec,
-                                        bdr,
-                                        pal.bdr,
-                                        Sides::ALL,
-                                    );
-                                    dl.rect(
+                                    ui.card(code_box, px(R_MD), pal.sec, pal.bdr);
+                                    ui.dl.rect(
                                         code_box.x,
-                                        code_box.y + 25.0 * s,
+                                        code_box.y + px(25.0),
                                         code_box.w,
                                         bdr,
                                         R_NONE,
                                         pal.bdr,
                                     );
-                                    text.draw_line(
-                                        dl,
+                                    ui.text_line(
                                         FontFace::Mono,
-                                        FONT_MICRO * s,
-                                        code_box.x + 12.0 * s,
-                                        code_box.y + 16.0 * s,
-                                        code_box.w - 72.0 * s,
+                                        FONT_MICRO,
+                                        code_box.x + px(12.0),
+                                        code_box.y + px(16.0),
+                                        code_box.w - px(72.0),
                                         pal.mut_fg,
                                         if lang.is_empty() { "code" } else { &lang },
                                     );
                                     let cp_r = Rect::new(
-                                        code_box.right() - 50.0 * s,
-                                        code_box.y + 3.0 * s,
-                                        44.0 * s,
-                                        19.0 * s,
+                                        code_box.right() - px(50.0),
+                                        code_box.y + px(3.0),
+                                        px(44.0),
+                                        px(19.0),
                                     );
                                     let cp_tgt = HitTarget::CopyCode(raw);
-                                    let hovered = self.is_hovered(&cp_tgt);
+                                    let hovered = ui.is_hovered(&cp_tgt);
                                     if hovered {
-                                        dl.fill_rect(cp_r, R_SM * s, pal.hov);
+                                        ui.dl.fill_rect(cp_r, px(R_SM), pal.hov);
                                     }
-                                    text.draw_line(
-                                        dl,
+                                    ui.text_line(
                                         FontFace::UiRegular,
-                                        FONT_MICRO * s,
-                                        cp_r.x + 8.0 * s,
-                                        baseline_center(cp_r.y, cp_r.h, FONT_MICRO * s),
-                                        32.0 * s,
+                                        FONT_MICRO,
+                                        cp_r.x + px(8.0),
+                                        baseline_center(cp_r.y, cp_r.h, micro_fs),
+                                        px(32.0),
                                         if hovered { pal.fg } else { pal.mut_fg },
                                         "Copy",
                                     );
-                                    self.hits.push_clipped(cp_r, area, cp_tgt);
-                                    let mut cy = code_box.y + 42.0 * s;
+                                    ui.hit(cp_r, cp_tgt);
+                                    let mut cy = code_box.y + px(42.0);
+                                    let code_inner_w = (code_box.w - px(24.0)).max(0.0);
                                     for code_line in &lines {
                                         let plain_code: String =
                                             code_line.iter().map(|sp| sp.text.as_str()).collect();
-                                        let cw = text.measure(
+                                        let cw =
+                                            ui.text.measure(FontFace::Mono, meta_fs, &plain_code);
+                                        sel.record(
+                                            ui.dl,
+                                            Rect::new(
+                                                code_box.x + px(12.0),
+                                                cy - px(13.0),
+                                                cw.min(code_inner_w),
+                                                px(18.0),
+                                            ),
                                             FontFace::Mono,
-                                            FONT_META * s,
-                                            &plain_code,
-                                        );
-                                        paint_sel(
-                                            dl,
-                                            &mut self.selectable_lines,
-                                            cy - 13.0 * s,
-                                            cy + 5.0 * s,
-                                            code_box.x + 12.0 * s,
-                                            (code_box.x + 12.0 * s + cw)
-                                                .min(code_box.right() - 12.0 * s),
+                                            meta_fs,
                                             plain_code,
                                         );
-                                        let mut cx = code_box.x + 12.0 * s;
+                                        let mut cx = code_box.x + px(12.0);
                                         for sp in code_line {
-                                            let col = code_span_color(sp.style, pal);
-                                            let adv = text.draw_line(
-                                                dl,
+                                            let col = code_span_color(sp.style, &pal);
+                                            let adv = ui.text_line(
                                                 FontFace::Mono,
-                                                FONT_META * s,
+                                                FONT_META,
                                                 cx,
                                                 cy,
-                                                (code_box.right() - 12.0 * s - cx).max(0.0),
+                                                (code_box.right() - px(12.0) - cx).max(0.0),
                                                 col,
                                                 &sp.text,
                                             );
@@ -666,7 +683,7 @@ impl App {
                                         cy += code_lh;
                                     }
                                 }
-                                cursor_y += box_h + 12.0 * s;
+                                cursor_y += box_h + px(12.0);
                             }
                         }
                     }
@@ -674,7 +691,11 @@ impl App {
 
                 // Live Interactive Approval Card (full 1px semantic border + subtle tint)
                 if let Some(ap) = &turn.approval {
-                    let card_h = if ap.resolved.is_some() { 58.0 * s } else { 104.0 * s };
+                    let card_h = if ap.resolved.is_some() {
+                        px(58.0)
+                    } else {
+                        px(104.0)
+                    };
                     let card = Rect::new(col_x, cursor_y, col_w, card_h);
                     if visible(card.y, card.h) {
                         let (bdr_col, fill_col, title_txt) = match ap.resolved {
@@ -682,260 +703,280 @@ impl App {
                             Some(true) => (pal.bdr, pal.ok.alpha(0.09), "Approved"),
                             Some(false) => (pal.bdr, pal.err.alpha(0.09), "Denied"),
                         };
-                        dl.rect_sides(card, R_MD * s, fill_col, bdr, bdr_col, Sides::ALL);
+                        ui.card(card, px(R_MD), fill_col, bdr_col);
                         let kind_lbl = match ap.kind {
                             ApprovalKind::ShellCommand => "Shell",
                             ApprovalKind::FileEdit => "File Edit",
                             ApprovalKind::Permission => "Permission",
                             ApprovalKind::UserQuestion => "Question",
                         };
-                        text.draw_line(
-                            dl,
+                        ui.text_line(
                             FontFace::UiSemiBold,
-                            FONT_META * s,
-                            card.x + 12.0 * s,
-                            card.y + 18.0 * s,
-                            card.w - 24.0 * s,
+                            FONT_META,
+                            card.x + px(12.0),
+                            card.y + px(18.0),
+                            card.w - px(24.0),
                             bdr_col,
                             &format!("{title_txt} · {kind_lbl} · {}", ap.summary),
                         );
-                        let detail_box =
-                            Rect::new(card.x + 12.0 * s, card.y + 26.0 * s, card.w - 24.0 * s, 26.0 * s);
-                        dl.rect_sides(detail_box, R_SM * s, pal.bg, bdr, pal.bdr, Sides::ALL);
-                        text.draw_elided(
-                            dl,
+                        let detail_box = Rect::new(
+                            card.x + px(12.0),
+                            card.y + px(26.0),
+                            card.w - px(24.0),
+                            px(26.0),
+                        );
+                        ui.card(detail_box, px(R_SM), pal.bg, pal.bdr);
+                        ui.text_elided(
                             FontFace::Mono,
-                            FONT_META * s,
-                            detail_box.x + 8.0 * s,
-                            baseline_center(detail_box.y, detail_box.h, FONT_META * s),
-                            detail_box.w - 16.0 * s,
+                            FONT_META,
+                            detail_box.x + px(8.0),
+                            baseline_center(detail_box.y, detail_box.h, meta_fs),
+                            detail_box.w - px(16.0),
                             pal.fg,
                             &ap.detail,
                         );
                         if ap.resolved.is_none() {
-                            let by = card.y + 62.0 * s;
+                            let by = card.y + px(62.0);
                             if ap.kind == ApprovalKind::UserQuestion {
-                                text.draw_line(
-                                    dl,
+                                ui.text_line(
                                     FontFace::UiRegular,
-                                    FONT_META * s,
-                                    card.x + 12.0 * s,
-                                    baseline_center(by, 28.0 * s, FONT_META * s),
-                                    card.w - 116.0 * s,
+                                    FONT_META,
+                                    card.x + px(12.0),
+                                    baseline_center(by, px(28.0), meta_fs),
+                                    card.w - px(116.0),
                                     pal.mut_fg,
                                     "Type your answer in the composer below and press Enter",
                                 );
-                                let b3 = Rect::new(card.right() - 92.0 * s, by, 80.0 * s, 28.0 * s);
-                                dl.rect_sides(b3, R_SM * s, pal.bg, bdr, pal.err, Sides::ALL);
-                                text.draw_line(
-                                    dl,
+                                let b3 = Rect::new(
+                                    card.right() - px(92.0),
+                                    by,
+                                    px(80.0),
+                                    px(28.0),
+                                );
+                                ui.card(b3, px(R_SM), pal.bg, pal.err);
+                                ui.text_line(
                                     FontFace::UiRegular,
-                                    FONT_META * s,
-                                    b3.x + 10.0 * s,
-                                    baseline_center(b3.y, b3.h, FONT_META * s),
-                                    64.0 * s,
+                                    FONT_META,
+                                    b3.x + px(10.0),
+                                    baseline_center(b3.y, b3.h, meta_fs),
+                                    px(64.0),
                                     pal.err,
                                     "Cancel [n]",
                                 );
-                                self.hits.push_clipped(
+                                ui.hit(
                                     b3,
-                                    area,
-                                    HitTarget::DenyApproval(active_tid.clone(), ap.req_id.clone()),
+                                    HitTarget::DenyApproval(
+                                        active_tid.to_owned(),
+                                        ap.req_id.clone(),
+                                    ),
                                 );
                             } else {
-                                let b1 = Rect::new(card.x + 12.0 * s, by, 96.0 * s, 28.0 * s);
-                                let b2 = Rect::new(card.x + 116.0 * s, by, 96.0 * s, 28.0 * s);
-                                let b3 = Rect::new(card.x + 220.0 * s, by, 80.0 * s, 28.0 * s);
-                                dl.fill_rect(b1, R_SM * s, pal.ok);
-                                text.draw_line(
-                                    dl,
+                                let b1 = Rect::new(
+                                    card.x + px(12.0),
+                                    by,
+                                    px(96.0),
+                                    px(28.0),
+                                );
+                                let b2 = Rect::new(
+                                    card.x + px(116.0),
+                                    by,
+                                    px(96.0),
+                                    px(28.0),
+                                );
+                                let b3 = Rect::new(
+                                    card.x + px(220.0),
+                                    by,
+                                    px(80.0),
+                                    px(28.0),
+                                );
+                                ui.dl.fill_rect(b1, px(R_SM), pal.ok);
+                                ui.text_line(
                                     FontFace::UiSemiBold,
-                                    FONT_META * s,
-                                    b1.x + 12.0 * s,
-                                    baseline_center(b1.y, b1.h, FONT_META * s),
-                                    80.0 * s,
+                                    FONT_META,
+                                    b1.x + px(12.0),
+                                    baseline_center(b1.y, b1.h, meta_fs),
+                                    px(80.0),
                                     pal.acc_fg,
                                     "Approve [y]",
                                 );
-                                dl.rect_sides(b2, R_SM * s, pal.bg, bdr, pal.bdr, Sides::ALL);
-                                text.draw_line(
-                                    dl,
+                                ui.card(b2, px(R_SM), pal.bg, pal.bdr);
+                                ui.text_line(
                                     FontFace::UiRegular,
-                                    FONT_META * s,
-                                    b2.x + 12.0 * s,
-                                    baseline_center(b2.y, b2.h, FONT_META * s),
-                                    80.0 * s,
+                                    FONT_META,
+                                    b2.x + px(12.0),
+                                    baseline_center(b2.y, b2.h, meta_fs),
+                                    px(80.0),
                                     pal.fg,
                                     "Session [a]",
                                 );
-                                dl.rect_sides(b3, R_SM * s, pal.bg, bdr, pal.err, Sides::ALL);
-                                text.draw_line(
-                                    dl,
+                                ui.card(b3, px(R_SM), pal.bg, pal.err);
+                                ui.text_line(
                                     FontFace::UiRegular,
-                                    FONT_META * s,
-                                    b3.x + 14.0 * s,
-                                    baseline_center(b3.y, b3.h, FONT_META * s),
-                                    64.0 * s,
+                                    FONT_META,
+                                    b3.x + px(14.0),
+                                    baseline_center(b3.y, b3.h, meta_fs),
+                                    px(64.0),
                                     pal.err,
                                     "Deny [n]",
                                 );
 
-                                self.hits.push_clipped(
+                                ui.hit(
                                     b1,
-                                    area,
-                                    HitTarget::ApproveOnce(active_tid.clone(), ap.req_id.clone()),
-                                );
-                                self.hits.push_clipped(
-                                    b2,
-                                    area,
-                                    HitTarget::ApproveSession(
-                                        active_tid.clone(),
+                                    HitTarget::ApproveOnce(
+                                        active_tid.to_owned(),
                                         ap.req_id.clone(),
                                     ),
                                 );
-                                self.hits.push_clipped(
+                                ui.hit(
+                                    b2,
+                                    HitTarget::ApproveSession(
+                                        active_tid.to_owned(),
+                                        ap.req_id.clone(),
+                                    ),
+                                );
+                                ui.hit(
                                     b3,
-                                    area,
-                                    HitTarget::DenyApproval(active_tid.clone(), ap.req_id.clone()),
+                                    HitTarget::DenyApproval(
+                                        active_tid.to_owned(),
+                                        ap.req_id.clone(),
+                                    ),
                                 );
                             }
                         }
                     }
-                    cursor_y += card_h + 12.0 * s;
+                    cursor_y += card_h + px(12.0);
                 }
 
                 // Whisper-quiet hairline checkpoint strip (NO heavy box; only shown when files changed)
                 if let Some(cp) = &turn.checkpoint
                     && cp.files_changed > 0
                 {
-                    let row_h = 26.0 * s;
+                    let row_h = px(26.0);
                     if visible(cursor_y, row_h) {
-                        dl.rect(col_x, cursor_y, col_w, bdr, R_NONE, pal.bdr);
-                        let base_y = baseline_center(cursor_y + 2.0 * s, row_h, FONT_MICRO * s);
+                        ui.dl.rect(col_x, cursor_y, col_w, bdr, R_NONE, pal.bdr);
+                        let base_y = baseline_center(cursor_y + px(2.0), row_h, micro_fs);
                         let mut mx = col_x;
                         let turn_lbl = format!("Turn {}  ", cp.turn_number);
-                        mx += text.draw_line(
-                            dl,
+                        mx += ui.text_line(
                             FontFace::UiRegular,
-                            FONT_MICRO * s,
+                            FONT_MICRO,
                             mx,
                             base_y,
-                            80.0 * s,
+                            px(80.0),
                             pal.ph,
                             &turn_lbl,
                         );
                         let add_lbl = format!("+{} ", cp.additions);
-                        mx += text.draw_line(
-                            dl,
+                        mx += ui.text_line(
                             FontFace::Mono,
-                            FONT_MICRO * s,
+                            FONT_MICRO,
                             mx,
                             base_y,
-                            80.0 * s,
+                            px(80.0),
                             pal.ok,
                             &add_lbl,
                         );
                         let del_lbl = format!("-{}  ", cp.deletions);
-                        mx += text.draw_line(
-                            dl,
+                        mx += ui.text_line(
                             FontFace::Mono,
-                            FONT_MICRO * s,
+                            FONT_MICRO,
                             mx,
                             base_y,
-                            80.0 * s,
+                            px(80.0),
                             pal.err,
                             &del_lbl,
                         );
                         let files_lbl = format!("{} files", cp.files_changed);
-                        text.draw_line(
-                            dl,
+                        ui.text_line(
                             FontFace::Mono,
-                            FONT_MICRO * s,
+                            FONT_MICRO,
                             mx,
                             base_y,
-                            120.0 * s,
+                            px(120.0),
                             pal.ph,
                             &files_lbl,
                         );
 
-                        let mut actions = Rect::new(col_x, cursor_y + 3.0 * s, col_w, 22.0 * s);
-                        let rw = actions.cut_right(52.0 * s);
-                        actions.cut_right(6.0 * s);
-                        let fk = actions.cut_right(38.0 * s);
-                        actions.cut_right(6.0 * s);
-                        let vd = actions.cut_right(60.0 * s);
+                        let mut actions =
+                            Rect::new(col_x, cursor_y + px(3.0), col_w, px(22.0));
+                        let rw = actions.cut_right(px(52.0));
+                        actions.cut_right(px(6.0));
+                        let fk = actions.cut_right(px(38.0));
+                        actions.cut_right(px(6.0));
+                        let vd = actions.cut_right(px(60.0));
 
-                        if self.is_hovered(&HitTarget::ToggleDiff) {
-                            dl.fill_rect(vd, R_SM * s, pal.hov);
+                        if ui.is_hovered(&HitTarget::ToggleDiff) {
+                            ui.dl.fill_rect(vd, px(R_SM), pal.hov);
                         }
                         let fk_tgt = HitTarget::ForkThread(Some(cp.turn_number));
-                        if self.is_hovered(&fk_tgt) {
-                            dl.fill_rect(fk, R_SM * s, pal.hov);
+                        if ui.is_hovered(&fk_tgt) {
+                            ui.dl.fill_rect(fk, px(R_SM), pal.hov);
                         }
-                        if self.is_hovered(&HitTarget::RewindLatest) {
-                            dl.fill_rect(rw, R_SM * s, pal.hov);
+                        if ui.is_hovered(&HitTarget::RewindLatest) {
+                            ui.dl.fill_rect(rw, px(R_SM), pal.hov);
                         }
-                        text.draw_line(
-                            dl,
+                        ui.text_line(
                             FontFace::UiRegular,
-                            FONT_MICRO * s,
-                            vd.x + 4.0 * s,
+                            FONT_MICRO,
+                            vd.x + px(4.0),
                             base_y,
-                            56.0 * s,
+                            px(56.0),
                             pal.mut_fg,
                             "View diff",
                         );
-                        text.draw_line(
-                            dl,
+                        ui.text_line(
                             FontFace::UiRegular,
-                            FONT_MICRO * s,
-                            fk.x + 6.0 * s,
+                            FONT_MICRO,
+                            fk.x + px(6.0),
                             base_y,
-                            30.0 * s,
+                            px(30.0),
                             pal.mut_fg,
                             "Fork",
                         );
-                        text.draw_line(
-                            dl,
+                        ui.text_line(
                             FontFace::UiRegular,
-                            FONT_MICRO * s,
-                            rw.x + 6.0 * s,
+                            FONT_MICRO,
+                            rw.x + px(6.0),
                             base_y,
-                            46.0 * s,
+                            px(46.0),
                             pal.mut_fg,
                             "Rewind",
                         );
-                        self.hits.push_clipped(vd, area, HitTarget::ToggleDiff);
-                        self.hits.push_clipped(fk, area, fk_tgt);
-                        self.hits.push_clipped(rw, area, HitTarget::RewindLatest);
+                        ui.hit(vd, HitTarget::ToggleDiff);
+                        ui.hit(fk, fk_tgt);
+                        ui.hit(rw, HitTarget::RewindLatest);
                     }
-                    cursor_y += row_h + 6.0 * s;
+                    cursor_y += row_h + px(6.0);
                 }
 
-                cursor_y += 22.0 * s;
-            }
-
-            let total_h = (cursor_y - start_y).max(0.0);
-            let max_scroll = (total_h + 32.0 * s - area.h).max(0.0);
-            if self.active_thread().sticky_bottom {
-                self.active_thread_mut().scroll_y = max_scroll;
-            } else {
-                let cur = self.active_thread().scroll_y.clamp(0.0, max_scroll);
-                self.active_thread_mut().scroll_y = cur;
-            }
-
-            if let Some(sb) = ScrollbarGeom::compute(
-                area.right() - 8.0 * s,
-                area.y + 4.0 * s,
-                4.0 * s,
-                area.h - 8.0 * s,
-                total_h + 32.0 * s,
-                self.active_thread().scroll_y,
-                24.0 * s,
-            ) {
-                dl.fill_rect(sb.thumb, 2.0 * s, pal.bdr);
+                cursor_y += px(22.0);
             }
         });
+
+        self.selectable_lines = sel.lines;
+        let total_h = (cursor_y - start_y).max(0.0);
+        let max_scroll = (total_h + px(32.0) - area.h).max(0.0);
+        let next_scroll = {
+            let t = self.active_thread_mut();
+            if t.sticky_bottom {
+                t.scroll_y = max_scroll;
+            } else {
+                t.scroll_y = t.scroll_y.clamp(0.0, max_scroll);
+            }
+            t.scroll_y
+        };
+
+        if let Some(sb) = ScrollbarGeom::compute(
+            area.right() - px(8.0),
+            area.y + px(4.0),
+            px(4.0),
+            area.h - px(8.0),
+            total_h + px(32.0),
+            next_scroll,
+            px(24.0),
+        ) {
+            ui.dl.fill_rect(sb.thumb, px(2.0), pal.bdr);
+        }
     }
 }
 
@@ -953,26 +994,51 @@ fn sanitize_display_text(raw: &str) -> String {
     out
 }
 
-pub(super) fn word_bounds_x(ln: &SelectableLine, click_x: f32) -> (f32, f32) {
-    let chars: Vec<char> = ln.text.chars().collect();
-    if chars.is_empty() {
+pub(super) fn word_bounds_x(
+    ln: &SelectableLine,
+    click_x: f32,
+    text_engine: &mut TextEngine,
+) -> (f32, f32) {
+    if ln.text.is_empty() {
         return (ln.x_left, ln.x_right);
     }
-    let w = (ln.x_right - ln.x_left).max(1.0);
-    let frac = ((click_x - ln.x_left) / w).clamp(0.0, 0.999);
-    let idx = ((frac * chars.len() as f32).floor() as usize).min(chars.len() - 1);
+    let rel_x = (click_x - ln.x_left).max(0.0);
+    let mut off = text_engine.hit_test_x(ln.face, ln.font_px, &ln.text, rel_x);
+    if off >= ln.text.len() {
+        off = ln
+            .text
+            .char_indices()
+            .next_back()
+            .map_or(0, |(idx, _)| idx);
+    }
     let is_word = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-' | '/' | '.');
-    let target_word = is_word(chars[idx]);
-    let mut start = idx;
-    while start > 0 && is_word(chars[start - 1]) == target_word {
-        start -= 1;
-    }
-    let mut end = idx + 1;
-    while end < chars.len() && is_word(chars[end]) == target_word {
-        end += 1;
-    }
-    let x0 = ln.x_left + (start as f32 / chars.len() as f32) * w;
-    let x1 = ln.x_left + (end as f32 / chars.len() as f32) * w;
+    let Some(ch) = ln.text[off..].chars().next() else {
+        return (ln.x_left, ln.x_right);
+    };
+    let (anchor_off, anchor_len, target_word) = if !is_word(ch)
+        && let Some((prev_idx, prev_ch)) = ln.text[..off].char_indices().next_back()
+        && is_word(prev_ch)
+    {
+        (prev_idx, prev_ch.len_utf8(), true)
+    } else {
+        (off, ch.len_utf8(), is_word(ch))
+    };
+
+    let start_byte = ln.text[..anchor_off]
+        .char_indices()
+        .rev()
+        .take_while(|&(_, c)| is_word(c) == target_word)
+        .last()
+        .map_or(anchor_off, |(idx, _)| idx);
+
+    let after_anchor = anchor_off + anchor_len;
+    let end_byte = ln.text[after_anchor..]
+        .char_indices()
+        .find(|&(_, c)| is_word(c) != target_word)
+        .map_or(ln.text.len(), |(rel_idx, _)| after_anchor + rel_idx);
+
+    let x0 = ln.x_left + text_engine.measure(ln.face, ln.font_px, &ln.text[..start_byte]);
+    let x1 = ln.x_left + text_engine.measure(ln.face, ln.font_px, &ln.text[..end_byte]);
     (x0, x1)
 }
 
@@ -992,37 +1058,32 @@ pub(super) fn code_span_color(style: SpanStyle, pal: &Palette) -> Color {
 fn measure_styled_span(
     text: &mut TextEngine,
     seg: &str,
-    style: SpanStyle,
-    base_face: FontFace,
-    body_fs: f32,
-    code_fs: f32,
-    s: f32,
+    span_style: SpanStyle,
+    ctx: SpanStyleCtx,
+    scale: f32,
 ) -> f32 {
-    match style {
-        SpanStyle::Bold => text.measure(FontFace::UiSemiBold, body_fs, seg),
-        SpanStyle::CodeInline => text.measure(FontFace::Mono, code_fs, seg) + 12.0 * s,
-        _ => text.measure(base_face, body_fs, seg),
+    match span_style {
+        SpanStyle::Bold => text.measure(FontFace::UiSemiBold, ctx.body_fs, seg),
+        SpanStyle::CodeInline => text.measure(FontFace::Mono, ctx.code_fs, seg) + 12.0 * scale,
+        _ => text.measure(ctx.base_face, ctx.body_fs, seg),
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn draw_styled_spans_line(
-    dl: &mut DrawList,
-    text: &mut TextEngine,
-    pal: &Palette,
+    ui: &mut Ui<'_, HitTarget>,
     x: f32,
     baseline_y: f32,
     max_w: f32,
     spans: &[StyledSpan],
-    base_face: FontFace,
-    body_fs: f32,
-    code_fs: f32,
-    base_color: Color,
-    s: f32,
-    bdr: f32,
+    style: SpanStyleCtx,
 ) {
     let mut cx = x;
     let right_limit = x + max_w;
+    let s = ui.scale;
+    let px = |v: f32| v * s;
+    let fg = ui.pal.fg;
+    let sec = ui.pal.sec;
+    let bdr = ui.pal.bdr;
     for sp in spans {
         let rem = (right_limit - cx).max(0.0);
         if rem <= 1.0 {
@@ -1030,49 +1091,49 @@ fn draw_styled_spans_line(
         }
         match sp.style {
             SpanStyle::Bold => {
-                cx += text.draw_line(
-                    dl,
+                cx += ui.text.draw_line(
+                    ui.dl,
                     FontFace::UiSemiBold,
-                    body_fs,
+                    style.body_fs,
                     cx,
                     baseline_y,
                     rem,
-                    pal.fg,
+                    fg,
                     &sp.text,
                 );
             }
             SpanStyle::CodeInline => {
-                let tw = text.measure(FontFace::Mono, code_fs, &sp.text);
-                let pad_x = 5.0 * s;
+                let tw = ui.text.measure(FontFace::Mono, style.code_fs, &sp.text);
+                let pad_x = px(5.0);
                 let pill_w = (tw + pad_x * 2.0).min(rem);
                 let pill = Rect::new(
-                    cx + 1.0 * s,
-                    baseline_y - 13.0 * s,
-                    (pill_w - 2.0 * s).max(4.0 * s),
-                    18.0 * s,
+                    cx + px(1.0),
+                    baseline_y - px(13.0),
+                    (pill_w - px(2.0)).max(px(4.0)),
+                    px(18.0),
                 );
-                dl.rect_sides(pill, R_SM * s, pal.sec, bdr, pal.bdr, Sides::ALL);
-                text.draw_elided(
-                    dl,
+                ui.card(pill, px(R_SM), sec, bdr);
+                ui.text.draw_elided(
+                    ui.dl,
                     FontFace::Mono,
-                    code_fs,
+                    style.code_fs,
                     cx + pad_x,
-                    baseline_y - 0.5 * s,
+                    baseline_y - px(0.5),
                     (pill_w - pad_x * 2.0).max(0.0),
-                    pal.fg,
+                    fg,
                     &sp.text,
                 );
-                cx += pill_w + 2.0 * s;
+                cx += pill_w + px(2.0);
             }
             _ => {
-                cx += text.draw_line(
-                    dl,
-                    base_face,
-                    body_fs,
+                cx += ui.text.draw_line(
+                    ui.dl,
+                    style.base_face,
+                    style.body_fs,
                     cx,
                     baseline_y,
                     rem,
-                    base_color,
+                    style.base_color,
                     &sp.text,
                 );
             }

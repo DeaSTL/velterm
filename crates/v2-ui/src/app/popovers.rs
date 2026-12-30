@@ -3,76 +3,93 @@
 use super::*;
 
 impl App {
-    fn popover_viewport(&self, s: f32) -> Rect {
-        let mut vp = Rect::from_size(self.width, self.height);
-        vp.cut_top(HEADER_H * s);
-        vp.cut_bottom(BAR_H * s);
+    fn popover_viewport(ui: &Ui<'_, HitTarget>) -> Rect {
+        let mut vp = ui.viewport;
+        vp.cut_top(ui.px(HEADER_H));
+        vp.cut_bottom(ui.px(BAR_H));
         vp
     }
 
-    pub(super) fn draw_account_popover(
-        &mut self,
-        dl: &mut DrawList,
-        text: &mut TextEngine,
-        pal: &Palette,
-        x: f32,
-        bottom_y: f32,
-        s: f32,
-        bdr: f32,
-    ) {
-        let pw = 452.0 * s;
-        let row_h = 66.0 * s;
-        let hdr_h = 34.0 * s;
-        let ph = hdr_h + (self.accounts.len().max(1) as f32) * row_h + 10.0 * s;
-        let anchor = Rect::new(x, bottom_y, 0.0, 0.0);
-        let pop = anchor_popover(anchor, pw, ph, self.popover_viewport(s), 0.0, 8.0 * s, true);
+    pub(super) fn draw_account_popover(&mut self, ui: &mut Ui<'_, HitTarget>, anchor: Rect) {
+        let pal = ui.pal;
+        let r_sm = ui.px(R_SM);
+        let micro_px = ui.px(FONT_MICRO);
+        let pw = ui.px(452.0);
+        let row_h = ui.px(66.0);
+        let hdr_h = ui.px(34.0);
+        let ph = hdr_h + (self.accounts.len().max(1) as f32) * row_h + ui.px(10.0);
+        let pop = anchor_popover(
+            anchor,
+            pw,
+            ph,
+            Self::popover_viewport(ui),
+            0.0,
+            ui.px(8.0),
+            true,
+        );
 
-        draw_modal_card(dl, pop.x, pop.y, pop.w, pop.h, s, pal, 1.0);
+        draw_modal_card(ui.dl, pop.x, pop.y, pop.w, pop.h, ui.scale, pal, 1.0);
         let mut body = pop;
         let hdr = body.cut_top(hdr_h);
-        dl.rect_sides(hdr, R_NONE, Color::TRANSPARENT, bdr, pal.bdr, Sides::BOTTOM);
+        ui.panel(hdr, Color::TRANSPARENT, Sides::BOTTOM, pal.bdr);
 
-        text.draw_line(
-            dl,
+        ui.text_line(
             FontFace::UiSemiBold,
-            FONT_META * s,
-            hdr.x + 12.0 * s,
-            baseline_center(hdr.y, hdr.h, FONT_META * s),
-            (hdr.w - 148.0 * s).max(0.0),
+            FONT_META,
+            hdr.x + ui.px(12.0),
+            baseline_center(hdr.y, hdr.h, ui.px(FONT_META)),
+            (hdr.w - ui.px(148.0)).max(0.0),
             pal.fg,
             "Accounts & Live Auth",
         );
 
-        let rf_r = Rect::new(hdr.right() - 126.0 * s, hdr.y + 5.0 * s, 58.0 * s, 24.0 * s);
-        let add_r = Rect::new(hdr.right() - 62.0 * s, hdr.y + 5.0 * s, 52.0 * s, 24.0 * s);
-        let rf_fill = if self.is_hovered(&HitTarget::RefreshAccounts) { pal.hov } else { pal.bg };
-        dl.rect_sides(rf_r, R_SM * s, rf_fill, bdr, pal.bdr, Sides::ALL);
-        text.draw_line(
-            dl,
+        let rf_r = Rect::new(
+            hdr.right() - ui.px(126.0),
+            hdr.y + ui.px(5.0),
+            ui.px(58.0),
+            ui.px(24.0),
+        );
+        let add_r = Rect::new(
+            hdr.right() - ui.px(62.0),
+            hdr.y + ui.px(5.0),
+            ui.px(52.0),
+            ui.px(24.0),
+        );
+        let rf_fill = if ui.is_hovered(&HitTarget::RefreshAccounts) {
+            pal.hov
+        } else {
+            pal.bg
+        };
+        ui.card(rf_r, ui.px(R_SM), rf_fill, pal.bdr);
+        ui.text_line(
             FontFace::UiRegular,
-            FONT_MICRO * s,
-            rf_r.x + 9.0 * s,
-            baseline_center(rf_r.y, rf_r.h, FONT_MICRO * s),
-            44.0 * s,
+            FONT_MICRO,
+            rf_r.x + ui.px(9.0),
+            baseline_center(rf_r.y, rf_r.h, ui.px(FONT_MICRO)),
+            ui.px(44.0),
             pal.mut_fg,
             "Refresh",
         );
-        self.hits.push(rf_r, HitTarget::RefreshAccounts);
+        ui.hit(rf_r, HitTarget::RefreshAccounts);
 
-        let add_fill = if self.is_hovered(&HitTarget::OpenAddAccountCmd) { pal.hov } else { pal.bg };
-        dl.rect_sides(add_r, R_SM * s, add_fill, bdr, pal.acc, Sides::ALL);
-        draw_plus_icon(text, dl, add_r.x + 12.0 * s, add_r.center().1, 10.0, s, pal.fg);
-        text.draw_line(
-            dl,
+        let add_fill = if ui.is_hovered(&HitTarget::OpenAddAccountCmd) {
+            pal.hov
+        } else {
+            pal.bg
+        };
+        let plus_x = add_r.x + ui.px(12.0);
+        ui.card(add_r, r_sm, add_fill, pal.acc);
+        draw_plus_icon(ui.text, ui.dl, plus_x, add_r.center().1, 10.0, ui.scale, pal.fg);
+        ui.text_line(
             FontFace::UiSemiBold,
-            FONT_MICRO * s,
-            add_r.x + 21.0 * s,
-            baseline_center(add_r.y, add_r.h, FONT_MICRO * s),
-            28.0 * s,
+            FONT_MICRO,
+            add_r.x + ui.px(21.0),
+            baseline_center(add_r.y, add_r.h, ui.px(FONT_MICRO)),
+            ui.px(28.0),
             pal.fg,
             "Add",
         );
-        self.hits.push(add_r, HitTarget::OpenAddAccountCmd);
+        ui.hit(add_r, HitTarget::OpenAddAccountCmd);
 
         let active_id = self.active_thread().account_id.clone();
         let active_cont = self
@@ -80,27 +97,35 @@ impl App {
             .map(|a| a.continuation_key.clone())
             .unwrap_or_default();
 
-        dl.with_clip(body, |dl| {
-            let mut ry = body.y + 4.0 * s;
+        ui.clipped(body, |ui| {
+            let mut ry = body.y + ui.px(4.0);
             for ac in &self.accounts {
-                let rr = Rect::new(body.x + 4.0 * s, ry, (body.w - 8.0 * s).max(0.0), row_h - 4.0 * s);
-                let pick_w = (rr.w - 88.0 * s).max(0.0);
+                let rr = Rect::new(
+                    body.x + ui.px(4.0),
+                    ry,
+                    (body.w - ui.px(8.0)).max(0.0),
+                    row_h - ui.px(4.0),
+                );
+                let pick_w = (rr.w - ui.px(88.0)).max(0.0);
                 let pick_r = Rect::new(rr.x, rr.y, pick_w, rr.h);
                 let tgt = HitTarget::PickAccount(ac.account_id.clone());
                 let is_active = ac.account_id == active_id;
                 if is_active {
-                    dl.fill_rect(rr, R_SM * s, pal.sel);
-                } else if self.is_hovered(&tgt) {
-                    dl.fill_rect(rr, R_SM * s, pal.hov);
+                    ui.dl.fill_rect(rr, r_sm, pal.sel);
+                } else if ui.is_hovered(&tgt) {
+                    ui.dl.fill_rect(rr, r_sm, pal.hov);
                 }
-                dl.rect(rr.x + 10.0 * s, rr.y + 11.0 * s, 6.0 * s, 6.0 * s, 3.0 * s, Color(ac.accent_rgba));
-                text.draw_elided(
-                    dl,
+                let dot_x = rr.x + ui.px(10.0);
+                let dot_y = rr.y + ui.px(11.0);
+                let dot_sz = ui.px(6.0);
+                ui.dl
+                    .rect(dot_x, dot_y, dot_sz, dot_sz, dot_sz * 0.5, Color(ac.accent_rgba));
+                ui.text_elided(
                     FontFace::UiSemiBold,
-                    FONT_BODY * s,
-                    rr.x + 22.0 * s,
-                    rr.y + 18.0 * s,
-                    (pick_w - 110.0 * s).max(0.0),
+                    FONT_BODY,
+                    rr.x + ui.px(22.0),
+                    rr.y + ui.px(18.0),
+                    (pick_w - ui.px(110.0)).max(0.0),
                     pal.fg,
                     &ac.display_name,
                 );
@@ -122,14 +147,13 @@ impl App {
                     AuthState::Unavailable => ("Missing", pal.err),
                     AuthState::Checking => ("Checking", pal.mut_fg),
                 };
-                let aw = text.measure(FontFace::UiSemiBold, FONT_MICRO * s, auth_lbl);
-                text.draw_line(
-                    dl,
+                let aw = ui.text.measure(FontFace::UiSemiBold, micro_px, auth_lbl);
+                ui.text_line(
                     FontFace::UiSemiBold,
-                    FONT_MICRO * s,
-                    pick_r.right() - aw - 8.0 * s,
-                    rr.y + 18.0 * s,
-                    aw + 4.0 * s,
+                    FONT_MICRO,
+                    pick_r.right() - aw - ui.px(8.0),
+                    rr.y + ui.px(18.0),
+                    aw + ui.px(4.0),
                     auth_col,
                     auth_lbl,
                 );
@@ -141,20 +165,19 @@ impl App {
                     .as_deref()
                     .unwrap_or(&ac.isolation_label);
                 let sub = format!("{detail} · {dir_hint} · {}", ac.host_id);
-                text.draw_elided(
-                    dl,
+                ui.text_elided(
                     FontFace::Mono,
-                    FONT_MICRO * s,
-                    rr.x + 22.0 * s,
-                    rr.y + 34.0 * s,
-                    (pick_w - 28.0 * s).max(0.0),
+                    FONT_MICRO,
+                    rr.x + ui.px(22.0),
+                    rr.y + ui.px(34.0),
+                    (pick_w - ui.px(28.0)).max(0.0),
                     pal.mut_fg,
                     &sub,
                 );
 
                 // Line 3: Real live quota ring + bar (only when CLI reports real quota)
-                let bar_x = rr.x + 22.0 * s;
-                let bar_y = rr.y + 48.0 * s;
+                let bar_x = rr.x + ui.px(22.0);
+                let bar_y = rr.y + ui.px(48.0);
                 if let Some(q) = ac.quotas.first() {
                     let q_txt = ac
                         .quotas
@@ -171,73 +194,99 @@ impl App {
                     } else {
                         pal.ok
                     };
-                    let ring_r = 6.5 * s;
-                    dl.ring(bar_x + ring_r, bar_y - 2.5 * s, ring_r, 2.2 * s, 0.0, used_frac, ring_col, pal.bdr);
+                    let ring_r = ui.px(6.5);
+                    ui.ring(
+                        bar_x + ring_r,
+                        bar_y - ui.px(2.5),
+                        ring_r,
+                        ui.px(2.2),
+                        0.0,
+                        used_frac,
+                        ring_col,
+                        pal.bdr,
+                    );
 
-                    let bar_x0 = bar_x + ring_r * 2.0 + 6.0 * s;
-                    let bar_w = 78.0 * s;
-                    let bar_h = 3.5 * s;
-                    dl.rect(bar_x0, bar_y - 4.0 * s, bar_w, bar_h, 1.5 * s, pal.bg);
-                    let fw = (bar_w * used_frac).max(2.0 * s);
-                    dl.rect(bar_x0, bar_y - 4.0 * s, fw, bar_h, 1.5 * s, ring_col);
-                    let q_x = bar_x0 + bar_w + 8.0 * s;
-                    text.draw_elided(
-                        dl,
+                    let bar_x0 = bar_x + ring_r * 2.0 + ui.px(6.0);
+                    let bar_y0 = bar_y - ui.px(4.0);
+                    let bar_w = ui.px(78.0);
+                    let bar_h = ui.px(3.5);
+                    let bar_r = ui.px(1.5);
+                    let fw = (bar_w * used_frac).max(ui.px(2.0));
+                    ui.dl.rect(bar_x0, bar_y0, bar_w, bar_h, bar_r, pal.bg);
+                    ui.dl.rect(bar_x0, bar_y0, fw, bar_h, bar_r, ring_col);
+                    let q_x = bar_x0 + bar_w + ui.px(8.0);
+                    ui.text_elided(
                         FontFace::Mono,
-                        FONT_MICRO * s,
+                        FONT_MICRO,
                         q_x,
                         bar_y,
-                        (pick_r.right() - q_x - 8.0 * s).max(0.0),
+                        (pick_r.right() - q_x - ui.px(8.0)).max(0.0),
                         pal.mut_fg,
                         &q_txt,
                     );
                 } else {
                     let msg = format!("{} · live CLI quota N/A", ac.isolation_label);
-                    text.draw_elided(
-                        dl,
+                    ui.text_elided(
                         FontFace::Mono,
-                        FONT_MICRO * s,
+                        FONT_MICRO,
                         bar_x,
                         bar_y,
-                        (pick_w - 28.0 * s).max(0.0),
+                        (pick_w - ui.px(28.0)).max(0.0),
                         pal.ph,
                         &msg,
                     );
                 }
 
-                self.hits.push_clipped(pick_r, body, tgt);
+                ui.hit(pick_r, tgt);
 
                 // Inline Login / Logout button
                 let is_signed_in = ac.auth_state == AuthState::Ready;
-                let auth_btn = Rect::new(rr.right() - 84.0 * s, rr.y + 18.0 * s, 54.0 * s, 24.0 * s);
+                let auth_btn = Rect::new(
+                    rr.right() - ui.px(84.0),
+                    rr.y + ui.px(18.0),
+                    ui.px(54.0),
+                    ui.px(24.0),
+                );
                 let auth_tgt = if is_signed_in {
                     HitTarget::LogoutAccount(ac.host_id.clone(), ac.account_id.clone())
                 } else {
                     HitTarget::LoginAccount(ac.host_id.clone(), ac.account_id.clone())
                 };
-                let auth_fill = if self.is_hovered(&auth_tgt) { pal.hov } else { pal.bg };
+                let auth_fill = if ui.is_hovered(&auth_tgt) {
+                    pal.hov
+                } else {
+                    pal.bg
+                };
                 let auth_bdr = if is_signed_in { pal.bdr } else { pal.acc };
-                dl.rect_sides(auth_btn, R_SM * s, auth_fill, bdr, auth_bdr, Sides::ALL);
-                text.draw_line(
-                    dl,
+                ui.card(auth_btn, ui.px(R_SM), auth_fill, auth_bdr);
+                ui.text_line(
                     FontFace::UiRegular,
-                    FONT_MICRO * s,
-                    auth_btn.x + 8.0 * s,
-                    baseline_center(auth_btn.y, auth_btn.h, FONT_MICRO * s),
-                    42.0 * s,
+                    FONT_MICRO,
+                    auth_btn.x + ui.px(8.0),
+                    baseline_center(auth_btn.y, auth_btn.h, ui.px(FONT_MICRO)),
+                    ui.px(42.0),
                     pal.fg,
                     if is_signed_in { "Logout" } else { "Login" },
                 );
-                self.hits.push_clipped(auth_btn, body, auth_tgt);
+                ui.hit(auth_btn, auth_tgt);
 
                 // Inline Remove account button
-                let rm_btn = Rect::new(rr.right() - 26.0 * s, rr.y + 18.0 * s, 22.0 * s, 24.0 * s);
+                let rm_btn = Rect::new(
+                    rr.right() - ui.px(26.0),
+                    rr.y + ui.px(18.0),
+                    ui.px(22.0),
+                    ui.px(24.0),
+                );
                 let rm_tgt = HitTarget::RemoveAccount(ac.host_id.clone(), ac.account_id.clone());
-                let rm_fill = if self.is_hovered(&rm_tgt) { pal.hov } else { pal.bg };
-                dl.rect_sides(rm_btn, R_SM * s, rm_fill, bdr, pal.bdr, Sides::ALL);
+                let rm_fill = if ui.is_hovered(&rm_tgt) {
+                    pal.hov
+                } else {
+                    pal.bg
+                };
+                ui.card(rm_btn, ui.px(R_SM), rm_fill, pal.bdr);
                 let (rm_cx, rm_cy) = rm_btn.center();
-                draw_close_icon(text, dl, rm_cx, rm_cy, 10.0, s, pal.mut_fg);
-                self.hits.push_clipped(rm_btn, body, rm_tgt);
+                draw_close_icon(ui.text, ui.dl, rm_cx, rm_cy, 10.0, ui.scale, pal.mut_fg);
+                ui.hit(rm_btn, rm_tgt);
 
                 ry += row_h;
             }
@@ -265,6 +314,7 @@ impl App {
         let acct = self.account_by_id(&self.active_thread().account_id);
         let tokens: Vec<String> = self
             .model_search
+            .as_str()
             .split_whitespace()
             .map(|t| t.to_ascii_lowercase())
             .collect();
@@ -309,16 +359,10 @@ impl App {
         }
     }
 
-    pub(super) fn draw_model_popover(
-        &mut self,
-        dl: &mut DrawList,
-        text: &mut TextEngine,
-        pal: &Palette,
-        x: f32,
-        bottom_y: f32,
-        s: f32,
-        bdr: f32,
-    ) {
+    pub(super) fn draw_model_popover(&mut self, ui: &mut Ui<'_, HitTarget>, anchor: Rect) {
+        let pal = ui.pal;
+        let bdr = ui.bdr();
+        let r_sm = ui.px(R_SM);
         let acct = self.account_by_id(&self.active_thread().account_id).cloned();
         let active_model = self
             .active_thread()
@@ -330,17 +374,24 @@ impl App {
             self.model_sel_idx = entries.len() - 1;
         }
 
-        let pw = 396.0 * s;
-        let hdr_h = 30.0 * s;
-        let search_h = 34.0 * s;
-        let row_h = 38.0 * s;
-        let max_list_h = (300.0 * s).min(self.height * 0.5);
-        let content_h = (entries.len().max(1) as f32) * row_h + 8.0 * s;
+        let pw = ui.px(396.0);
+        let hdr_h = ui.px(30.0);
+        let search_h = ui.px(34.0);
+        let row_h = ui.px(38.0);
+        let max_list_h = ui.px(300.0).min(ui.viewport.h * 0.5);
+        let content_h = (entries.len().max(1) as f32) * row_h + ui.px(8.0);
         let ph = hdr_h + search_h + content_h.min(max_list_h);
-        let anchor = Rect::new(x, bottom_y, 0.0, 0.0);
-        let pop = anchor_popover(anchor, pw, ph, self.popover_viewport(s), 0.0, 8.0 * s, true);
+        let pop = anchor_popover(
+            anchor,
+            pw,
+            ph,
+            Self::popover_viewport(ui),
+            0.0,
+            ui.px(8.0),
+            true,
+        );
 
-        draw_modal_card(dl, pop.x, pop.y, pop.w, pop.h, s, pal, 1.0);
+        draw_modal_card(ui.dl, pop.x, pop.y, pop.w, pop.h, ui.scale, pal, 1.0);
         let mut body = pop;
         let hdr = body.cut_top(hdr_h);
         let search_band = body.cut_top(search_h);
@@ -357,157 +408,139 @@ impl App {
             Some(a) => format!("Models · {} ({shown}/{total_models})", a.display_name),
             None => "Models".to_owned(),
         };
-        text.draw_elided(
-            dl,
+        ui.text_elided(
             FontFace::UiSemiBold,
-            FONT_META * s,
-            hdr.x + 12.0 * s,
-            baseline_center(hdr.y, hdr.h, FONT_META * s),
-            (hdr.w - 24.0 * s).max(0.0),
+            FONT_META,
+            hdr.x + ui.px(12.0),
+            baseline_center(hdr.y, hdr.h, ui.px(FONT_META)),
+            (hdr.w - ui.px(24.0)).max(0.0),
             pal.fg,
             &title,
         );
 
-        // Live search input bar inside popover
-        let sb_r = Rect::new(
-            search_band.x + 10.0 * s,
-            search_band.y + 3.0 * s,
-            (search_band.w - 20.0 * s).max(0.0),
-            (search_band.h - 8.0 * s).max(0.0),
+        // Live search input bar inside popover (caret, selection, horizontal scroll)
+        let search_r = Rect::new(
+            search_band.x + ui.px(10.0),
+            search_band.y + ui.px(3.0),
+            (search_band.w - ui.px(20.0)).max(0.0),
+            (search_band.h - ui.px(8.0)).max(0.0),
         );
-        dl.rect_sides(sb_r, R_SM * s, pal.bg, bdr, pal.acc, Sides::ALL);
-        if self.model_search.is_empty() {
-            text.draw_elided(
-                dl,
-                FontFace::UiRegular,
-                FONT_META * s,
-                sb_r.x + 9.0 * s,
-                baseline_center(sb_r.y, sb_r.h, FONT_META * s),
-                (sb_r.w - 18.0 * s).max(0.0),
-                pal.ph,
-                "Search models (e.g. opus, neon, flash, openrouter)...",
-            );
-            dl.rect(sb_r.x + 9.0 * s, sb_r.y + 5.0 * s, 1.6 * s, (sb_r.h - 10.0 * s).max(0.0), R_NONE, pal.acc);
-        } else {
-            let adv = text.draw_elided(
-                dl,
-                FontFace::Mono,
-                FONT_META * s,
-                sb_r.x + 9.0 * s,
-                baseline_center(sb_r.y, sb_r.h, FONT_META * s),
-                (sb_r.w - 22.0 * s).max(0.0),
-                pal.fg,
-                &self.model_search,
-            );
-            dl.rect(sb_r.x + 9.0 * s + adv + 1.0 * s, sb_r.y + 5.0 * s, 1.6 * s, (sb_r.h - 10.0 * s).max(0.0), R_NONE, pal.acc);
-        }
-
-        dl.rect_sides(search_band, R_NONE, Color::TRANSPARENT, bdr, pal.bdr, Sides::BOTTOM);
+        draw_modal_input(
+            ui.dl,
+            ui.text,
+            ui.pal,
+            search_r,
+            ui.scale,
+            "",
+            &self.model_search,
+            "Search models or type custom id...",
+            true,
+            1.0,
+        );
+        ui.panel(search_band, Color::TRANSPARENT, Sides::BOTTOM, pal.bdr);
 
         let clip = Rect::new(
-            list_rect.x + 2.0 * s,
+            list_rect.x + ui.px(2.0),
             list_rect.y + bdr,
-            (list_rect.w - 4.0 * s).max(0.0),
+            (list_rect.w - ui.px(4.0)).max(0.0),
             (list_rect.h - bdr).max(0.0),
         );
-        dl.with_clip(clip, |dl| {
-            let mut ry = list_rect.y + 4.0 * s - self.model_scroll_y;
+        ui.clipped(clip, |ui| {
+            let mut ry = list_rect.y + ui.px(4.0) - self.model_scroll_y;
             if entries.is_empty() {
-                let custom = self.model_search.trim();
-                let rr = Rect::new(list_rect.x + 6.0 * s, ry, (list_rect.w - 16.0 * s).max(0.0), row_h - 3.0 * s);
-                dl.fill_rect(rr, R_SM * s, pal.sel);
-                text.draw_elided(
-                    dl,
+                let custom = self.model_search.as_str().trim();
+                let rr = Rect::new(
+                    list_rect.x + ui.px(6.0),
+                    ry,
+                    (list_rect.w - ui.px(16.0)).max(0.0),
+                    row_h - ui.px(3.0),
+                );
+                ui.dl.fill_rect(rr, r_sm, pal.sel);
+                ui.text_elided(
                     FontFace::UiSemiBold,
-                    FONT_BODY * s,
-                    rr.x + 10.0 * s,
-                    rr.y + 15.0 * s,
-                    (rr.w - 20.0 * s).max(0.0),
+                    FONT_BODY,
+                    rr.x + ui.px(10.0),
+                    rr.y + ui.px(15.0),
+                    (rr.w - ui.px(20.0)).max(0.0),
                     pal.fg,
                     &format!("Use custom model ID: {custom}"),
                 );
-                text.draw_line(
-                    dl,
+                ui.text_line(
                     FontFace::Mono,
-                    FONT_MICRO * s,
-                    rr.x + 10.0 * s,
-                    rr.y + 29.0 * s,
-                    (rr.w - 20.0 * s).max(0.0),
+                    FONT_MICRO,
+                    rr.x + ui.px(10.0),
+                    rr.y + ui.px(29.0),
+                    (rr.w - ui.px(20.0)).max(0.0),
                     pal.mut_fg,
                     "Press Enter to apply",
                 );
-                self.hits
-                    .push_clipped(rr, clip, HitTarget::PickModel(Some(custom.to_owned())));
+                ui.hit(rr, HitTarget::PickModel(Some(custom.to_owned())));
             } else {
                 for (idx, (id_opt, label)) in entries.iter().enumerate() {
-                    let rr = Rect::new(list_rect.x + 6.0 * s, ry, (list_rect.w - 16.0 * s).max(0.0), row_h - 3.0 * s);
+                    let rr = Rect::new(
+                        list_rect.x + ui.px(6.0),
+                        ry,
+                        (list_rect.w - ui.px(16.0)).max(0.0),
+                        row_h - ui.px(3.0),
+                    );
                     let tgt = HitTarget::PickModel(id_opt.clone());
                     let is_active = active_model == *id_opt;
                     let is_kbd_sel = idx == self.model_sel_idx;
                     if rr.bottom() >= clip.y && rr.y <= clip.bottom() {
                         if is_kbd_sel {
-                            dl.fill_rect(rr, R_SM * s, pal.sel);
-                        } else if self.is_hovered(&tgt) {
-                            dl.fill_rect(rr, R_SM * s, pal.hov);
+                            ui.dl.fill_rect(rr, r_sm, pal.sel);
+                        } else if ui.is_hovered(&tgt) {
+                            ui.dl.fill_rect(rr, r_sm, pal.hov);
                         }
                         if is_active {
-                            dl.rect(rr.right() - 14.0 * s, rr.center().1 - 3.0 * s, 6.0 * s, 6.0 * s, 3.0 * s, pal.ok);
+                            let dot_x = rr.right() - ui.px(14.0);
+                            let dot_y = rr.center().1 - ui.px(3.0);
+                            let dot_sz = ui.px(6.0);
+                            ui.dl.rect(dot_x, dot_y, dot_sz, dot_sz, dot_sz * 0.5, pal.ok);
                         }
-                        text.draw_elided(
-                            dl,
+                        ui.text_elided(
                             FontFace::UiSemiBold,
-                            FONT_BODY * s,
-                            rr.x + 10.0 * s,
-                            rr.y + 15.0 * s,
-                            (rr.w - 30.0 * s).max(0.0),
+                            FONT_BODY,
+                            rr.x + ui.px(10.0),
+                            rr.y + ui.px(15.0),
+                            (rr.w - ui.px(30.0)).max(0.0),
                             pal.fg,
                             label,
                         );
                         let sub = id_opt
                             .as_deref()
                             .unwrap_or("Uses harness account's configured default model");
-                        text.draw_elided(
-                            dl,
+                        ui.text_elided(
                             FontFace::Mono,
-                            FONT_MICRO * s,
-                            rr.x + 10.0 * s,
-                            rr.y + 29.0 * s,
-                            (rr.w - 30.0 * s).max(0.0),
+                            FONT_MICRO,
+                            rr.x + ui.px(10.0),
+                            rr.y + ui.px(29.0),
+                            (rr.w - ui.px(30.0)).max(0.0),
                             if is_active { pal.ok } else { pal.mut_fg },
                             sub,
                         );
-                        self.hits.push_clipped(rr, clip, tgt);
+                        ui.hit(rr, tgt);
                     }
                     ry += row_h;
                 }
             }
 
+            let sb_r = ui.px(2.0);
             if let Some(sb) = ScrollbarGeom::compute(
-                list_rect.right() - 7.0 * s,
-                list_rect.y + 4.0 * s,
-                3.5 * s,
-                (list_rect.h - 8.0 * s).max(0.0),
+                list_rect.right() - ui.px(7.0),
+                list_rect.y + ui.px(4.0),
+                ui.px(3.5),
+                (list_rect.h - ui.px(8.0)).max(0.0),
                 content_h,
                 self.model_scroll_y,
-                20.0 * s,
+                ui.px(20.0),
             ) {
-                dl.fill_rect(sb.thumb, 2.0 * s, pal.bdr);
+                ui.dl.fill_rect(sb.thumb, sb_r, pal.bdr);
             }
         });
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn draw_slash_popover(
-        &mut self,
-        dl: &mut DrawList,
-        text: &mut TextEngine,
-        pal: &Palette,
-        x: f32,
-        bottom_y: f32,
-        max_w: f32,
-        s: f32,
-        bdr: f32,
-    ) {
+    pub(super) fn draw_slash_popover(&mut self, ui: &mut Ui<'_, HitTarget>, anchor: Rect) {
         let items = self.slash_matches();
         if items.is_empty() {
             return;
@@ -516,48 +549,61 @@ impl App {
             self.slash_sel_idx = items.len() - 1;
         }
 
-        let pw = max_w.min(480.0 * s);
-        let hdr_h = 26.0 * s;
-        let row_h = 30.0 * s;
-        let ph = hdr_h + (items.len() as f32) * row_h + 8.0 * s;
-        let anchor = Rect::new(x, bottom_y, 0.0, 0.0);
-        let pop = anchor_popover(anchor, pw, ph, self.popover_viewport(s), 0.0, 8.0 * s, true);
+        let pal = ui.pal;
+        let r_sm = ui.px(R_SM);
+        let micro_px = ui.px(FONT_MICRO);
+        let pw = anchor.w.min(ui.px(480.0));
+        let hdr_h = ui.px(26.0);
+        let row_h = ui.px(30.0);
+        let ph = hdr_h + (items.len() as f32) * row_h + ui.px(8.0);
+        let pop = anchor_popover(
+            anchor,
+            pw,
+            ph,
+            Self::popover_viewport(ui),
+            0.0,
+            ui.px(8.0),
+            true,
+        );
 
-        draw_modal_card(dl, pop.x, pop.y, pop.w, pop.h, s, pal, 1.0);
+        draw_modal_card(ui.dl, pop.x, pop.y, pop.w, pop.h, ui.scale, pal, 1.0);
         let mut body = pop;
         let hdr = body.cut_top(hdr_h);
-        dl.rect_sides(hdr, R_NONE, Color::TRANSPARENT, bdr, pal.bdr, Sides::BOTTOM);
+        ui.panel(hdr, Color::TRANSPARENT, Sides::BOTTOM, pal.bdr);
 
-        text.draw_line(
-            dl,
+        ui.text_line(
             FontFace::UiSemiBold,
-            FONT_MICRO * s,
-            hdr.x + 12.0 * s,
-            baseline_center(hdr.y, hdr.h, FONT_MICRO * s),
-            (hdr.w - 130.0 * s).max(0.0),
+            FONT_MICRO,
+            hdr.x + ui.px(12.0),
+            baseline_center(hdr.y, hdr.h, ui.px(FONT_MICRO)),
+            (hdr.w - ui.px(130.0)).max(0.0),
             pal.mut_fg,
             "Slash commands & skills",
         );
-        text.draw_line(
-            dl,
+        ui.text_line(
             FontFace::Mono,
-            FONT_MICRO * s,
-            hdr.right() - 116.0 * s,
-            baseline_center(hdr.y, hdr.h, FONT_MICRO * s),
-            106.0 * s,
+            FONT_MICRO,
+            hdr.right() - ui.px(116.0),
+            baseline_center(hdr.y, hdr.h, ui.px(FONT_MICRO)),
+            ui.px(106.0),
             pal.ph,
             "Tab / Enter",
         );
 
-        dl.with_clip(body, |dl| {
-            let mut ry = body.y + 4.0 * s;
+        ui.clipped(body, |ui| {
+            let mut ry = body.y + ui.px(4.0);
             for (idx, item) in items.iter().enumerate() {
-                let rr = Rect::new(body.x + 5.0 * s, ry, (body.w - 10.0 * s).max(0.0), row_h - 2.0 * s);
+                let rr = Rect::new(
+                    body.x + ui.px(5.0),
+                    ry,
+                    (body.w - ui.px(10.0)).max(0.0),
+                    row_h - ui.px(2.0),
+                );
                 let tgt = HitTarget::PickSlash(idx);
                 if idx == self.slash_sel_idx {
-                    dl.fill_rect(rr, R_SM * s, pal.sel);
-                } else if self.is_hovered(&tgt) {
-                    dl.fill_rect(rr, R_SM * s, pal.hov);
+                    ui.dl.fill_rect(rr, r_sm, pal.sel);
+                } else if ui.is_hovered(&tgt) {
+                    ui.dl.fill_rect(rr, r_sm, pal.hov);
                 }
 
                 let badge = item.kind.badge();
@@ -566,61 +612,47 @@ impl App {
                     SlashKind::Skill => pal.info,
                     SlashKind::Agent => pal.ok,
                 };
-                let bw = text.measure(FontFace::MonoBold, FONT_MICRO * s, badge) + 10.0 * s;
-                let br = Rect::new(rr.x + 8.0 * s, rr.y + 5.0 * s, bw, 18.0 * s);
-                dl.rect_sides(br, 3.0 * s, pal.bg, bdr, badge_col, Sides::ALL);
-                text.draw_line(
-                    dl,
+                let bw = ui.text.measure(FontFace::MonoBold, micro_px, badge) + ui.px(10.0);
+                let br = Rect::new(rr.x + ui.px(8.0), rr.y + ui.px(5.0), bw, ui.px(18.0));
+                ui.card(br, ui.px(3.0), pal.bg, badge_col);
+                ui.text_line(
                     FontFace::MonoBold,
-                    FONT_MICRO * s,
-                    br.x + 5.0 * s,
-                    baseline_center(br.y, br.h, FONT_MICRO * s),
-                    bw - 6.0 * s,
+                    FONT_MICRO,
+                    br.x + ui.px(5.0),
+                    baseline_center(br.y, br.h, ui.px(FONT_MICRO)),
+                    bw - ui.px(6.0),
                     badge_col,
                     badge,
                 );
 
-                let name_x = br.right() + 8.0 * s;
-                let name_w = text.draw_line(
-                    dl,
+                let name_x = br.right() + ui.px(8.0);
+                let name_w = ui.text_line(
                     FontFace::MonoBold,
-                    FONT_META * s,
+                    FONT_META,
                     name_x,
-                    baseline_center(rr.y, rr.h, FONT_META * s),
-                    140.0 * s,
+                    baseline_center(rr.y, rr.h, ui.px(FONT_META)),
+                    ui.px(140.0),
                     pal.fg,
                     &item.name,
                 );
-                let desc_x = name_x + name_w + 10.0 * s;
-                let desc_w = (rr.right() - desc_x - 8.0 * s).max(0.0);
-                text.draw_elided(
-                    dl,
+                let desc_x = name_x + name_w + ui.px(10.0);
+                let desc_w = (rr.right() - desc_x - ui.px(8.0)).max(0.0);
+                ui.text_elided(
                     FontFace::UiRegular,
-                    FONT_MICRO * s,
+                    FONT_MICRO,
                     desc_x,
-                    baseline_center(rr.y, rr.h, FONT_MICRO * s),
+                    baseline_center(rr.y, rr.h, ui.px(FONT_MICRO)),
                     desc_w,
                     pal.mut_fg,
                     &item.description,
                 );
-                self.hits.push_clipped(rr, body, tgt);
+                ui.hit(rr, tgt);
                 ry += row_h;
             }
         });
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn draw_file_popover(
-        &mut self,
-        dl: &mut DrawList,
-        text: &mut TextEngine,
-        pal: &Palette,
-        x: f32,
-        bottom_y: f32,
-        max_w: f32,
-        s: f32,
-        bdr: f32,
-    ) {
+    pub(super) fn draw_file_popover(&mut self, ui: &mut Ui<'_, HitTarget>, anchor: Rect) {
         let items = self.file_matches();
         if items.is_empty() {
             return;
@@ -629,155 +661,178 @@ impl App {
             self.file_sel_idx = items.len() - 1;
         }
 
-        let pw = max_w.min(480.0 * s);
-        let hdr_h = 26.0 * s;
-        let row_h = 28.0 * s;
-        let ph = hdr_h + (items.len() as f32) * row_h + 8.0 * s;
-        let anchor = Rect::new(x, bottom_y, 0.0, 0.0);
-        let pop = anchor_popover(anchor, pw, ph, self.popover_viewport(s), 0.0, 8.0 * s, true);
+        let pal = ui.pal;
+        let r_sm = ui.px(R_SM);
+        let pw = anchor.w.min(ui.px(480.0));
+        let hdr_h = ui.px(26.0);
+        let row_h = ui.px(28.0);
+        let ph = hdr_h + (items.len() as f32) * row_h + ui.px(8.0);
+        let pop = anchor_popover(
+            anchor,
+            pw,
+            ph,
+            Self::popover_viewport(ui),
+            0.0,
+            ui.px(8.0),
+            true,
+        );
 
-        draw_modal_card(dl, pop.x, pop.y, pop.w, pop.h, s, pal, 1.0);
+        draw_modal_card(ui.dl, pop.x, pop.y, pop.w, pop.h, ui.scale, pal, 1.0);
         let mut body = pop;
         let hdr = body.cut_top(hdr_h);
-        dl.rect_sides(hdr, R_NONE, Color::TRANSPARENT, bdr, pal.bdr, Sides::BOTTOM);
+        ui.panel(hdr, Color::TRANSPARENT, Sides::BOTTOM, pal.bdr);
 
-        text.draw_line(
-            dl,
+        ui.text_line(
             FontFace::UiSemiBold,
-            FONT_MICRO * s,
-            hdr.x + 12.0 * s,
-            baseline_center(hdr.y, hdr.h, FONT_MICRO * s),
-            (hdr.w - 130.0 * s).max(0.0),
+            FONT_MICRO,
+            hdr.x + ui.px(12.0),
+            baseline_center(hdr.y, hdr.h, ui.px(FONT_MICRO)),
+            (hdr.w - ui.px(130.0)).max(0.0),
             pal.mut_fg,
             "Mention workspace file (@)",
         );
-        text.draw_line(
-            dl,
+        ui.text_line(
             FontFace::Mono,
-            FONT_MICRO * s,
-            hdr.right() - 116.0 * s,
-            baseline_center(hdr.y, hdr.h, FONT_MICRO * s),
-            106.0 * s,
+            FONT_MICRO,
+            hdr.right() - ui.px(116.0),
+            baseline_center(hdr.y, hdr.h, ui.px(FONT_MICRO)),
+            ui.px(106.0),
             pal.ph,
             "Tab / Enter",
         );
 
-        dl.with_clip(body, |dl| {
-            let mut ry = body.y + 4.0 * s;
+        ui.clipped(body, |ui| {
+            let mut ry = body.y + ui.px(4.0);
             for (idx, rel_path) in items.iter().enumerate() {
-                let rr = Rect::new(body.x + 5.0 * s, ry, (body.w - 10.0 * s).max(0.0), row_h - 2.0 * s);
+                let rr = Rect::new(
+                    body.x + ui.px(5.0),
+                    ry,
+                    (body.w - ui.px(10.0)).max(0.0),
+                    row_h - ui.px(2.0),
+                );
                 let tgt = HitTarget::PickFile(idx);
                 if idx == self.file_sel_idx {
-                    dl.fill_rect(rr, R_SM * s, pal.sel);
-                } else if self.is_hovered(&tgt) {
-                    dl.fill_rect(rr, R_SM * s, pal.hov);
+                    ui.dl.fill_rect(rr, r_sm, pal.sel);
+                } else if ui.is_hovered(&tgt) {
+                    ui.dl.fill_rect(rr, r_sm, pal.hov);
                 }
                 let (dir, base) = match rel_path.rsplit_once('/') {
                     Some((d, b)) => (Some(d), b),
                     None => (None, rel_path.as_str()),
                 };
-                let bw = text.draw_line(
-                    dl,
+                let bw = ui.text_line(
                     FontFace::MonoBold,
-                    FONT_META * s,
-                    rr.x + 10.0 * s,
-                    baseline_center(rr.y, rr.h, FONT_META * s),
-                    (rr.w * 0.55).max(110.0 * s),
+                    FONT_META,
+                    rr.x + ui.px(10.0),
+                    baseline_center(rr.y, rr.h, ui.px(FONT_META)),
+                    (rr.w * 0.55).max(ui.px(110.0)),
                     pal.fg,
                     base,
                 );
                 if let Some(d) = dir {
-                    let dx = rr.x + 18.0 * s + bw;
-                    let dw = (rr.right() - dx - 8.0 * s).max(0.0);
-                    text.draw_elided(
-                        dl,
+                    let dx = rr.x + ui.px(18.0) + bw;
+                    let dw = (rr.right() - dx - ui.px(8.0)).max(0.0);
+                    ui.text_elided(
                         FontFace::Mono,
-                        FONT_MICRO * s,
+                        FONT_MICRO,
                         dx,
-                        baseline_center(rr.y, rr.h, FONT_MICRO * s),
+                        baseline_center(rr.y, rr.h, ui.px(FONT_MICRO)),
                         dw,
                         pal.ph,
                         d,
                     );
                 }
-                self.hits.push_clipped(rr, body, tgt);
+                ui.hit(rr, tgt);
                 ry += row_h;
             }
         });
     }
 
-    pub(super) fn draw_hosts_popover(
-        &mut self,
-        dl: &mut DrawList,
-        text: &mut TextEngine,
-        pal: &Palette,
-        x: f32,
-        y: f32,
-        s: f32,
-        bdr: f32,
-    ) {
-        let pw = 468.0 * s;
-        let hdr_h = 34.0 * s;
-        let id_h = 34.0 * s;
-        let row_h = 52.0 * s;
-        let ph = hdr_h + id_h + (self.hosts.len().max(1) as f32) * row_h + 10.0 * s;
-        let anchor = Rect::new(x, y, 0.0, 0.0);
-        let pop = anchor_popover(anchor, pw, ph, self.popover_viewport(s), 0.0, 6.0 * s, false);
+    pub(super) fn draw_hosts_popover(&mut self, ui: &mut Ui<'_, HitTarget>, anchor: Rect) {
+        let pal = ui.pal;
+        let bdr = ui.bdr();
+        let pw = ui.px(468.0);
+        let hdr_h = ui.px(34.0);
+        let id_h = ui.px(34.0);
+        let row_h = ui.px(52.0);
+        let ph = hdr_h + id_h + (self.hosts.len().max(1) as f32) * row_h + ui.px(10.0);
+        let pop = anchor_popover(
+            anchor,
+            pw,
+            ph,
+            Self::popover_viewport(ui),
+            0.0,
+            ui.px(6.0),
+            false,
+        );
 
-        draw_modal_card(dl, pop.x, pop.y, pop.w, pop.h, s, pal, 1.0);
+        draw_modal_card(ui.dl, pop.x, pop.y, pop.w, pop.h, ui.scale, pal, 1.0);
         let mut body = pop;
         let hdr = body.cut_top(hdr_h);
 
-        text.draw_line(
-            dl,
+        ui.text_line(
             FontFace::UiSemiBold,
-            FONT_META * s,
-            hdr.x + 12.0 * s,
-            baseline_center(hdr.y, hdr.h, FONT_META * s),
-            (hdr.w - 180.0 * s).max(0.0),
+            FONT_META,
+            hdr.x + ui.px(12.0),
+            baseline_center(hdr.y, hdr.h, ui.px(FONT_META)),
+            (hdr.w - ui.px(180.0)).max(0.0),
             pal.fg,
             "1:N P2P Network & Hosts",
         );
 
-        let vault_r = Rect::new(hdr.right() - 148.0 * s, hdr.y + 5.0 * s, 72.0 * s, 24.0 * s);
-        let pair_r = Rect::new(hdr.right() - 70.0 * s, hdr.y + 5.0 * s, 60.0 * s, 24.0 * s);
-        let vault_fill = if self.is_hovered(&HitTarget::SyncVaultNow) { pal.hov } else { pal.bg };
-        dl.rect_sides(vault_r, R_SM * s, vault_fill, bdr, pal.bdr, Sides::ALL);
-        text.draw_line(
-            dl,
+        let vault_r = Rect::new(
+            hdr.right() - ui.px(148.0),
+            hdr.y + ui.px(5.0),
+            ui.px(72.0),
+            ui.px(24.0),
+        );
+        let pair_r = Rect::new(
+            hdr.right() - ui.px(70.0),
+            hdr.y + ui.px(5.0),
+            ui.px(60.0),
+            ui.px(24.0),
+        );
+        let vault_fill = if ui.is_hovered(&HitTarget::SyncVaultNow) {
+            pal.hov
+        } else {
+            pal.bg
+        };
+        ui.card(vault_r, ui.px(R_SM), vault_fill, pal.bdr);
+        ui.text_line(
             FontFace::UiRegular,
-            FONT_MICRO * s,
-            vault_r.x + 8.0 * s,
-            baseline_center(vault_r.y, vault_r.h, FONT_MICRO * s),
-            60.0 * s,
+            FONT_MICRO,
+            vault_r.x + ui.px(8.0),
+            baseline_center(vault_r.y, vault_r.h, ui.px(FONT_MICRO)),
+            ui.px(60.0),
             pal.mut_fg,
             "Vault Sync",
         );
-        self.hits.push(vault_r, HitTarget::SyncVaultNow);
+        ui.hit(vault_r, HitTarget::SyncVaultNow);
 
-        let pair_fill = if self.is_hovered(&HitTarget::OpenPairCmd) { pal.hov } else { pal.bg };
-        dl.rect_sides(pair_r, R_SM * s, pair_fill, bdr, pal.acc, Sides::ALL);
-        text.draw_line(
-            dl,
+        let pair_fill = if ui.is_hovered(&HitTarget::OpenPairCmd) {
+            pal.hov
+        } else {
+            pal.bg
+        };
+        ui.card(pair_r, ui.px(R_SM), pair_fill, pal.acc);
+        ui.text_line(
             FontFace::UiSemiBold,
-            FONT_MICRO * s,
-            pair_r.x + 10.0 * s,
-            baseline_center(pair_r.y, pair_r.h, FONT_MICRO * s),
-            44.0 * s,
+            FONT_MICRO,
+            pair_r.x + ui.px(10.0),
+            baseline_center(pair_r.y, pair_r.h, ui.px(FONT_MICRO)),
+            ui.px(44.0),
             pal.fg,
             "+ Pair",
         );
-        self.hits.push(pair_r, HitTarget::OpenPairCmd);
+        ui.hit(pair_r, HitTarget::OpenPairCmd);
 
         // Local P-256 identity & LAN beacon strip
         let id_strip = body.cut_top(id_h);
-        dl.rect_sides(
+        ui.panel(
             id_strip.inset_xy(bdr, 0.0),
-            R_NONE,
             pal.bg,
-            bdr,
-            pal.bdr,
             Sides::TOP | Sides::BOTTOM,
+            pal.bdr,
         );
         let short_nid: String = if self.local_node_id.len() > 22 {
             format!("{}…", &self.local_node_id[..22])
@@ -786,36 +841,48 @@ impl App {
         };
         let short_room: String = self.local_cluster_room.chars().take(10).collect();
         let id_lbl = format!("This Mac: {short_nid} · room {short_room} · LAN beacon on");
-        text.draw_elided(
-            dl,
+        ui.text_elided(
             FontFace::Mono,
-            FONT_MICRO * s,
-            id_strip.x + 12.0 * s,
-            baseline_center(id_strip.y, id_strip.h, FONT_MICRO * s),
-            (id_strip.w - 86.0 * s).max(0.0),
+            FONT_MICRO,
+            id_strip.x + ui.px(12.0),
+            baseline_center(id_strip.y, id_strip.h, ui.px(FONT_MICRO)),
+            (id_strip.w - ui.px(86.0)).max(0.0),
             pal.mut_fg,
             &id_lbl,
         );
-        let cp_r = Rect::new(id_strip.right() - 68.0 * s, id_strip.y + 6.0 * s, 58.0 * s, 22.0 * s);
-        let cp_fill = if self.is_hovered(&HitTarget::CopyLocalNodeId) { pal.hov } else { pal.sec };
-        dl.rect_sides(cp_r, R_SM * s, cp_fill, bdr, pal.bdr, Sides::ALL);
-        text.draw_line(
-            dl,
+        let cp_r = Rect::new(
+            id_strip.right() - ui.px(68.0),
+            id_strip.y + ui.px(6.0),
+            ui.px(58.0),
+            ui.px(22.0),
+        );
+        let cp_fill = if ui.is_hovered(&HitTarget::CopyLocalNodeId) {
+            pal.hov
+        } else {
+            pal.sec
+        };
+        ui.card(cp_r, ui.px(R_SM), cp_fill, pal.bdr);
+        ui.text_line(
             FontFace::UiRegular,
-            FONT_MICRO * s,
-            cp_r.x + 10.0 * s,
-            baseline_center(cp_r.y, cp_r.h, FONT_MICRO * s),
-            44.0 * s,
+            FONT_MICRO,
+            cp_r.x + ui.px(10.0),
+            baseline_center(cp_r.y, cp_r.h, ui.px(FONT_MICRO)),
+            ui.px(44.0),
             pal.fg,
             "Copy ID",
         );
-        self.hits.push(cp_r, HitTarget::CopyLocalNodeId);
+        ui.hit(cp_r, HitTarget::CopyLocalNodeId);
 
         // Host rows
-        dl.with_clip(body, |dl| {
-            let mut ry = body.y + 4.0 * s;
+        ui.clipped(body, |ui| {
+            let mut ry = body.y + ui.px(4.0);
             for h in &self.hosts {
-                let rr = Rect::new(body.x + 6.0 * s, ry, (body.w - 12.0 * s).max(0.0), row_h - 4.0 * s);
+                let rr = Rect::new(
+                    body.x + ui.px(6.0),
+                    ry,
+                    (body.w - ui.px(12.0)).max(0.0),
+                    row_h - ui.px(4.0),
+                );
                 let dot_col = if h.online {
                     pal.ok
                 } else if h.reconnecting {
@@ -823,14 +890,16 @@ impl App {
                 } else {
                     pal.err
                 };
-                dl.rect(rr.x + 8.0 * s, rr.y + 11.0 * s, 6.0 * s, 6.0 * s, 3.0 * s, dot_col);
-                text.draw_elided(
-                    dl,
+                let dot_x = rr.x + ui.px(8.0);
+                let dot_y = rr.y + ui.px(11.0);
+                let dot_sz = ui.px(6.0);
+                ui.dl.rect(dot_x, dot_y, dot_sz, dot_sz, dot_sz * 0.5, dot_col);
+                ui.text_elided(
                     FontFace::UiSemiBold,
-                    FONT_BODY * s,
-                    rr.x + 20.0 * s,
-                    rr.y + 18.0 * s,
-                    160.0 * s,
+                    FONT_BODY,
+                    rr.x + ui.px(20.0),
+                    rr.y + ui.px(18.0),
+                    ui.px(160.0),
                     pal.fg,
                     &h.label,
                 );
@@ -839,13 +908,12 @@ impl App {
                 } else {
                     h.route_label.clone()
                 };
-                text.draw_elided(
-                    dl,
+                ui.text_elided(
                     FontFace::Mono,
-                    FONT_MICRO * s,
-                    rr.x + 184.0 * s,
-                    rr.y + 18.0 * s,
-                    (rr.w - 270.0 * s).max(0.0),
+                    FONT_MICRO,
+                    rr.x + ui.px(184.0),
+                    rr.y + ui.px(18.0),
+                    (rr.w - ui.px(270.0)).max(0.0),
                     dot_col,
                     &tier,
                 );
@@ -857,33 +925,40 @@ impl App {
                     String::new()
                 };
                 let sub = format!("{ep_txt}{rc_suffix}");
-                text.draw_elided(
-                    dl,
+                ui.text_elided(
                     FontFace::Mono,
-                    FONT_MICRO * s,
-                    rr.x + 20.0 * s,
-                    rr.y + 36.0 * s,
-                    (rr.w - 106.0 * s).max(0.0),
+                    FONT_MICRO,
+                    rr.x + ui.px(20.0),
+                    rr.y + ui.px(36.0),
+                    (rr.w - ui.px(106.0)).max(0.0),
                     pal.mut_fg,
                     &sub,
                 );
 
                 if h.host_id != "local" {
-                    let rec_r = Rect::new(rr.right() - 74.0 * s, rr.y + 12.0 * s, 68.0 * s, 24.0 * s);
+                    let rec_r = Rect::new(
+                        rr.right() - ui.px(74.0),
+                        rr.y + ui.px(12.0),
+                        ui.px(68.0),
+                        ui.px(24.0),
+                    );
                     let rtgt = HitTarget::ReconnectHost(h.host_id.clone());
-                    let rec_fill = if self.is_hovered(&rtgt) { pal.hov } else { pal.bg };
-                    dl.rect_sides(rec_r, R_SM * s, rec_fill, bdr, pal.bdr, Sides::ALL);
-                    text.draw_line(
-                        dl,
+                    let rec_fill = if ui.is_hovered(&rtgt) {
+                        pal.hov
+                    } else {
+                        pal.bg
+                    };
+                    ui.card(rec_r, ui.px(R_SM), rec_fill, pal.bdr);
+                    ui.text_line(
                         FontFace::UiRegular,
-                        FONT_MICRO * s,
-                        rec_r.x + 8.0 * s,
-                        baseline_center(rec_r.y, rec_r.h, FONT_MICRO * s),
-                        56.0 * s,
+                        FONT_MICRO,
+                        rec_r.x + ui.px(8.0),
+                        baseline_center(rec_r.y, rec_r.h, ui.px(FONT_MICRO)),
+                        ui.px(56.0),
                         pal.fg,
                         "Reconnect",
                     );
-                    self.hits.push_clipped(rec_r, body, rtgt);
+                    ui.hit(rec_r, rtgt);
                 }
                 ry += row_h;
             }

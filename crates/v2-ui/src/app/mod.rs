@@ -2,14 +2,16 @@
 //! SDF vector icons, clickable inline diff review comments, multi-host 1:N P2P status,
 //! and single-draw-call Vellum GPU renderer (matching the visually verified `v3` mock).
 
+mod commands;
 mod composer;
 mod diff;
-mod events;
+mod input_handlers;
 mod popovers;
 mod rail;
+mod runtime_bridge;
 mod timeline;
 
-use events::command_suggestions;
+use commands::command_suggestions;
 use timeline::{code_span_color, word_bounds_x};
 
 use crate::icons::{
@@ -30,13 +32,15 @@ use vellum::event::{
     KEY_SEMICOLON, KEY_T, KEY_TAB, KEY_UP, KEY_V, KEY_W, KEY_Y, KEY_Z, Modifiers, WindowEvent,
 };
 use vellum::geom::{Rect, Sides, anchor_popover};
+use vellum::input::TextInputState;
 use vellum::prim::DrawList;
 use vellum::style::{
     ACCENT_BAR_W, BAR_H, FONT_BODY, FONT_META, FONT_MICRO, FONT_TITLE, R_MD, R_NONE, R_SM,
-    baseline_center, draw_modal_card, draw_modal_scrim,
+    baseline_center, draw_modal_card, draw_modal_input, draw_modal_scrim,
 };
 use vellum::text::{FontFace, TextEngine};
 use vellum::theme::{Palette, ThemeKind};
+use vellum::ui::Ui;
 use vellum::waker::WakerSender;
 use vellum::widgets::{HitList, ScrollbarGeom};
 use velterm_core::model::{DiffFile, DiffLineKind};
@@ -136,6 +140,8 @@ struct SelectableLine {
     content_y_bot: f32,
     x_left: f32,
     x_right: f32,
+    face: FontFace,
+    font_px: f32,
     text: String,
 }
 
@@ -162,7 +168,7 @@ pub struct DiffDraft {
     pub file_path: String,
     pub line_idx: usize,
     pub line_text: String,
-    pub input: String,
+    pub input: TextInputState,
 }
 
 #[derive(Debug, Clone)]
@@ -287,7 +293,7 @@ pub struct App {
     pub model_popover_open: bool,
     pub hosts_popover_open: bool,
     pub model_scroll_y: f32,
-    pub model_search: String,
+    pub model_search: TextInputState,
     pub model_sel_idx: usize,
     pub local_node_id: String,
     pub local_cluster_room: String,
@@ -438,7 +444,7 @@ impl App {
             model_popover_open: false,
             hosts_popover_open: false,
             model_scroll_y: 0.0,
-            model_search: String::new(),
+            model_search: TextInputState::default(),
             model_sel_idx: 0,
             local_node_id: String::new(),
             local_cluster_room: String::new(),
@@ -505,10 +511,6 @@ impl App {
         self.hosts.iter().find(|h| h.host_id == id)
     }
 
-    fn is_hovered(&self, tgt: &HitTarget) -> bool {
-        self.hovered.as_ref() == Some(tgt)
-    }
-
     pub fn set_toast(&mut self, msg: impl Into<String>, is_err: bool) {
         self.toast = Some((msg.into(), is_err, Instant::now() + Duration::from_millis(3200)));
         self.dirty = true;
@@ -532,141 +534,131 @@ impl App {
         let t0 = Instant::now();
         let pal = self.theme.palette();
         let s = self.scale;
-        let w = self.width;
-        let h = self.height;
-        let bdr = (1.0 * s).max(1.0);
+        let root = Rect::from_size(self.width, self.height);
 
-        dl.begin(w, h);
-        self.hits.clear();
+        dl.begin(root.w, root.h);
+        let mut hits = std::mem::take(&mut self.hits);
+        hits.clear();
+        let hovered = self.hovered.clone();
 
-        // Full-window base canvas
-        let root = Rect::from_size(w, h);
-        dl.fill_rect(root, R_NONE, pal.bg);
+        {
+            let mut ui = Ui::new(dl, text, &mut hits, &pal, s, root, hovered.as_ref());
+            ui.dl.fill_rect(root, R_NONE, pal.bg);
 
-        let mut body = root;
-        let dock = body.cut_bottom(BAR_H * s);
-        let body_h = body.h;
+            let mut body = root;
+            let dock = body.cut_bottom(ui.px(BAR_H));
+            let body_h = body.h;
 
-        if self.rail_open {
-            let rail = body.cut_left((RAIL_W * s).min(w * 0.34));
-            self.draw_rail(dl, text, &pal, rail.to_array(), s, bdr);
+            if self.rail_open {
+                let rail = body.cut_left(ui.px(RAIL_W).min(root.w * 0.34));
+                self.draw_rail(&mut ui, rail);
+            }
+
+            let hdr = body.cut_top(ui.px(HEADER_H));
+            self.draw_header(&mut ui, hdr);
+
+            let diff_rect = if self.diff_open && !self.diff_modal {
+                let diff_w = (body.w * 0.42).clamp(ui.px(280.0), ui.px(440.0));
+                Some(body.cut_right(diff_w))
+            } else {
+                None
+            };
+
+            let pty_rect = if self.pty_open {
+                let pty_h = ui.px(PTY_DRAWER_H).min(body.h * 0.4);
+                Some(body.cut_bottom(pty_h))
+            } else {
+                None
+            };
+            let comp = body.cut_bottom(ui.px(COMPOSER_H).min(body.h * 0.45));
+            let tl = body;
+
+            self.draw_timeline(&mut ui, tl);
+            self.draw_composer(&mut ui, comp);
+            if let Some(pty) = pty_rect {
+                self.draw_pty_drawer(&mut ui, pty);
+            }
+            if let Some(diff) = diff_rect {
+                self.draw_diff_pane(&mut ui, diff);
+            }
+
+            // Floating overlays (anchored via Vellum v0.2 `anchor_popover`)
+            if self.acct_popover_open {
+                let anchor = Rect::new(tl.x + 16.0 * s, comp.y - 8.0 * s, 0.0, 0.0);
+                self.draw_account_popover(&mut ui, anchor);
+            }
+            if self.model_popover_open {
+                let anchor = Rect::new(tl.x + 16.0 * s, comp.y - 8.0 * s, 0.0, 0.0);
+                self.draw_model_popover(&mut ui, anchor);
+            }
+            if self.hosts_popover_open {
+                let anchor = Rect::new(hdr.x + 16.0 * s, hdr.bottom() + 6.0 * s, 0.0, 0.0);
+                self.draw_hosts_popover(&mut ui, anchor);
+            }
+            if !self.slash_matches().is_empty() {
+                let col_w = (tl.w - 32.0 * s)
+                    .min(MAX_TIMELINE_W * s)
+                    .max(180.0 * s);
+                let col_x = tl.x + (tl.w - col_w) * 0.5;
+                let anchor = Rect::new(col_x, comp.y - 4.0 * s, col_w, 0.0);
+                self.draw_slash_popover(&mut ui, anchor);
+            } else if !self.file_matches().is_empty() {
+                let col_w = (tl.w - 32.0 * s)
+                    .min(MAX_TIMELINE_W * s)
+                    .max(180.0 * s);
+                let col_x = tl.x + (tl.w - col_w) * 0.5;
+                let anchor = Rect::new(col_x, comp.y - 4.0 * s, col_w, 0.0);
+                self.draw_file_popover(&mut ui, anchor);
+            }
+
+            if self.diff_open && self.diff_modal {
+                draw_modal_scrim(ui.dl, root.w, body_h, ui.pal, 1.0);
+                let inset = Rect::from_size(root.w, body_h).inset_xy(ui.px(36.0), ui.px(24.0));
+                let modal = Rect::new(
+                    inset.x,
+                    inset.y,
+                    inset.w.max(ui.px(240.0)),
+                    inset.h.max(ui.px(180.0)),
+                );
+                draw_modal_card(
+                    ui.dl, modal.x, modal.y, modal.w, modal.h, ui.scale, ui.pal, 1.0,
+                );
+                self.draw_diff_pane(&mut ui, modal);
+            }
+
+            // Toast
+            if let Some((msg, is_err, _)) = &self.toast {
+                let tw = (ui.text.measure(FontFace::UiRegular, ui.px(FONT_META), msg)
+                    + ui.px(24.0))
+                .min(root.w * 0.65);
+                let toast = Rect::new(
+                    root.w - tw - ui.px(16.0),
+                    hdr.bottom() + ui.px(10.0),
+                    tw,
+                    ui.px(28.0),
+                );
+                ui.card(
+                    toast,
+                    ui.px(R_SM),
+                    pal.sec,
+                    if *is_err { pal.err } else { pal.acc },
+                );
+                ui.text_elided(
+                    FontFace::UiRegular,
+                    FONT_META,
+                    toast.x + ui.px(10.0),
+                    baseline_center(toast.y, toast.h, ui.px(FONT_META)),
+                    toast.w - ui.px(20.0),
+                    pal.fg,
+                    msg,
+                );
+            }
+
+            // 26px Unified Vim Bottom Dock
+            self.draw_dock(&mut ui, dock);
         }
 
-        let hdr = body.cut_top(HEADER_H * s);
-        self.draw_header(dl, text, &pal, hdr.to_array(), s, bdr);
-
-        let diff_rect = if self.diff_open && !self.diff_modal {
-            let diff_w = (body.w * 0.42).clamp(280.0 * s, 440.0 * s);
-            Some(body.cut_right(diff_w))
-        } else {
-            None
-        };
-
-        let pty_rect = if self.pty_open {
-            let pty_h = (PTY_DRAWER_H * s).min(body.h * 0.4);
-            Some(body.cut_bottom(pty_h))
-        } else {
-            None
-        };
-        let comp = body.cut_bottom((COMPOSER_H * s).min(body.h * 0.45));
-        let tl = body;
-
-        self.draw_timeline(dl, text, &pal, tl.to_array(), s, bdr);
-        self.draw_composer(dl, text, &pal, comp.to_array(), s, bdr);
-        if let Some(pty) = pty_rect {
-            self.draw_pty_drawer(dl, text, &pal, pty.to_array(), s, bdr);
-        }
-        if let Some(diff) = diff_rect {
-            self.draw_diff_pane(dl, text, &pal, diff.to_array(), s, bdr);
-        }
-
-        // Floating overlays
-        if self.acct_popover_open {
-            self.draw_account_popover(
-                dl,
-                text,
-                &pal,
-                tl.x + 16.0 * s,
-                comp.y - 8.0 * s,
-                s,
-                bdr,
-            );
-        }
-        if self.model_popover_open {
-            self.draw_model_popover(
-                dl,
-                text,
-                &pal,
-                tl.x + 16.0 * s,
-                comp.y - 8.0 * s,
-                s,
-                bdr,
-            );
-        }
-        if self.hosts_popover_open {
-            self.draw_hosts_popover(
-                dl,
-                text,
-                &pal,
-                hdr.x + 16.0 * s,
-                hdr.bottom() + 6.0 * s,
-                s,
-                bdr,
-            );
-        }
-        if !self.slash_matches().is_empty() {
-            let col_w = (tl.w - 32.0 * s).min(MAX_TIMELINE_W * s).max(180.0 * s);
-            let col_x = tl.x + (tl.w - col_w) * 0.5;
-            self.draw_slash_popover(dl, text, &pal, col_x, comp.y - 4.0 * s, col_w, s, bdr);
-        } else if !self.file_matches().is_empty() {
-            let col_w = (tl.w - 32.0 * s).min(MAX_TIMELINE_W * s).max(180.0 * s);
-            let col_x = tl.x + (tl.w - col_w) * 0.5;
-            self.draw_file_popover(dl, text, &pal, col_x, comp.y - 4.0 * s, col_w, s, bdr);
-        }
-
-        if self.diff_open && self.diff_modal {
-            draw_modal_scrim(dl, w, body_h, &pal, 1.0);
-            let inset = Rect::from_size(w, body_h).inset_xy(36.0 * s, 24.0 * s);
-            let modal = Rect::new(
-                inset.x,
-                inset.y,
-                inset.w.max(240.0 * s),
-                inset.h.max(180.0 * s),
-            );
-            draw_modal_card(dl, modal.x, modal.y, modal.w, modal.h, s, &pal, 1.0);
-            self.draw_diff_pane(dl, text, &pal, modal.to_array(), s, bdr);
-        }
-
-        // Toast
-        if let Some((msg, is_err, _)) = &self.toast {
-            let tw =
-                (text.measure(FontFace::UiRegular, FONT_META * s, msg) + 24.0 * s).min(w * 0.65);
-            let toast = Rect::new(w - tw - 16.0 * s, hdr.bottom() + 10.0 * s, tw, 28.0 * s);
-            dl.rect_bordered(
-                toast.x,
-                toast.y,
-                toast.w,
-                toast.h,
-                R_SM * s,
-                pal.sec,
-                bdr,
-                if *is_err { pal.err } else { pal.acc },
-            );
-            text.draw_elided(
-                dl,
-                FontFace::UiRegular,
-                FONT_META * s,
-                toast.x + 10.0 * s,
-                baseline_center(toast.y, toast.h, FONT_META * s),
-                toast.w - 20.0 * s,
-                pal.fg,
-                msg,
-            );
-        }
-
-        // 26px Unified Vim Bottom Dock
-        self.draw_dock(dl, text, &pal, dock.to_array(), s, bdr);
-
+        self.hits = hits;
         self.last_prim_count = dl.prims.len();
         self.last_frame_ms = t0.elapsed().as_secs_f32() * 1000.0;
     }

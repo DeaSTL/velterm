@@ -1,0 +1,2420 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Velterm Plugin Microkernel — Architecture Explorer</title>
+<style>
+  :root {
+    --bg: #0c0d10;
+    --bg-elev: #13151b;
+    --bg-card: #171a22;
+    --bg-subtle: #1d212c;
+    --border: #262b38;
+    --border-strong: #373f52;
+    --fg: #eceef4;
+    --fg-muted: #98a1b5;
+    --fg-dim: #687289;
+    --accent: #6ea8fe;
+    --accent-soft: rgba(110, 168, 254, 0.14);
+    --green: #4ade80;
+    --green-soft: rgba(74, 222, 128, 0.13);
+    --amber: #fbbf24;
+    --amber-soft: rgba(251, 191, 36, 0.13);
+    --purple: #c084fc;
+    --purple-soft: rgba(192, 132, 252, 0.13);
+    --rose: #fb7185;
+    --rose-soft: rgba(251, 113, 133, 0.13);
+    --cyan: #22d3ee;
+    --cyan-soft: rgba(34, 211, 238, 0.13);
+    --radius: 10px;
+    --radius-sm: 6px;
+    --mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Inter", "Plus Jakarta Sans", system-ui, sans-serif;
+    --shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
+  }
+
+  @media (prefers-color-scheme: light) {
+    :root {
+      --bg: #f6f7f9;
+      --bg-elev: #ffffff;
+      --bg-card: #ffffff;
+      --bg-subtle: #eef1f6;
+      --border: #dde2ec;
+      --border-strong: #c2cad9;
+      --fg: #111521;
+      --fg-muted: #4b5568;
+      --fg-dim: #737e94;
+      --accent: #2563eb;
+      --accent-soft: rgba(37, 99, 235, 0.10);
+      --green: #16a34a;
+      --green-soft: rgba(22, 163, 74, 0.10);
+      --amber: #d97706;
+      --amber-soft: rgba(217, 119, 6, 0.11);
+      --purple: #9333ea;
+      --purple-soft: rgba(147, 51, 234, 0.10);
+      --rose: #e11d48;
+      --rose-soft: rgba(225, 29, 72, 0.10);
+      --cyan: #0891b2;
+      --cyan-soft: rgba(8, 145, 178, 0.10);
+      --shadow: 0 8px 24px rgba(15, 23, 42, 0.08);
+    }
+  }
+
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: var(--bg);
+    color: var(--fg);
+    font-family: var(--sans);
+    font-size: 14px;
+    line-height: 1.55;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  .shell {
+    max-width: 1380px;
+    margin: 0 auto;
+    padding: 24px 24px 56px;
+  }
+
+  /* Header */
+  .topbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: 16px;
+    padding-bottom: 18px;
+    border-bottom: 1px solid var(--border);
+    margin-bottom: 20px;
+  }
+  .eyebrow {
+    font-family: var(--mono);
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.1em;
+    color: var(--accent);
+    margin-bottom: 6px;
+  }
+  h1 {
+    margin: 0;
+    font-size: 24px;
+    font-weight: 650;
+    letter-spacing: -0.02em;
+  }
+  .subtitle {
+    margin: 6px 0 0;
+    color: var(--fg-muted);
+    max-width: 760px;
+    font-size: 13.5px;
+  }
+  .kpi-strip {
+    display: flex;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .kpi-pill {
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    padding: 7px 11px;
+    font-family: var(--mono);
+    font-size: 11.5px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .kpi-pill span:first-child { color: var(--fg-dim); font-size: 10px; text-transform: uppercase; letter-spacing: 0.06em; }
+  .kpi-pill strong { color: var(--fg); font-weight: 600; }
+
+  /* Tabs */
+  .tabs {
+    display: flex;
+    gap: 6px;
+    flex-wrap: wrap;
+    margin-bottom: 20px;
+    border-bottom: 1px solid var(--border);
+    padding-bottom: 10px;
+  }
+  .tab-btn {
+    appearance: none;
+    background: transparent;
+    border: 1px solid transparent;
+    color: var(--fg-muted);
+    padding: 8px 14px;
+    border-radius: var(--radius-sm);
+    font-family: var(--sans);
+    font-size: 13px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: all 0.14s ease;
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+  }
+  .tab-btn:hover { color: var(--fg); background: var(--bg-subtle); }
+  .tab-btn.active {
+    background: var(--accent-soft);
+    color: var(--accent);
+    border-color: rgba(110, 168, 254, 0.35);
+    font-weight: 600;
+  }
+  .tab-num {
+    font-family: var(--mono);
+    font-size: 11px;
+    opacity: 0.75;
+  }
+
+  .panel { display: none; }
+  .panel.active { display: block; animation: fadeIn 0.18s ease; }
+  @keyframes fadeIn { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
+
+  /* Layouts */
+  .split-main {
+    display: grid;
+    grid-template-columns: minmax(0, 1.7fr) minmax(320px, 0.95fr);
+    gap: 18px;
+    align-items: start;
+  }
+  @media (max-width: 1020px) {
+    .split-main { grid-template-columns: 1fr; }
+  }
+
+  .card {
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 16px 18px;
+  }
+  .card-title {
+    margin: 0 0 6px;
+    font-size: 14.5px;
+    font-weight: 600;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .card-desc {
+    margin: 0 0 14px;
+    color: var(--fg-muted);
+    font-size: 12.5px;
+  }
+
+  /* Flow filter pills */
+  .pill-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 7px;
+    margin-bottom: 12px;
+  }
+  .flow-pill {
+    appearance: none;
+    background: var(--bg-subtle);
+    border: 1px solid var(--border);
+    color: var(--fg-muted);
+    border-radius: 999px;
+    padding: 5px 11px;
+    font-size: 12px;
+    font-family: var(--mono);
+    cursor: pointer;
+    transition: all 0.14s ease;
+  }
+  .flow-pill:hover { color: var(--fg); border-color: var(--border-strong); }
+  .flow-pill.active {
+    background: var(--accent-soft);
+    color: var(--accent);
+    border-color: var(--accent);
+  }
+
+  /* SVG Diagram styles */
+  .diagram-wrap {
+    width: 100%;
+    overflow-x: auto;
+    border-radius: var(--radius-sm);
+    background: var(--bg);
+    border: 1px solid var(--border);
+    padding: 10px;
+  }
+  svg.arch {
+    width: 100%;
+    height: auto;
+    display: block;
+    min-width: 720px;
+  }
+  .node-box {
+    cursor: pointer;
+    transition: opacity 0.18s ease, filter 0.18s ease;
+  }
+  .node-box:hover rect.box-bg {
+    stroke-width: 2;
+    filter: brightness(1.08);
+  }
+  .node-box.selected rect.box-bg {
+    stroke-width: 2.4;
+    stroke: var(--accent) !important;
+  }
+  .node-box.dimmed { opacity: 0.28; }
+  .edge-line {
+    transition: opacity 0.2s ease, stroke-width 0.2s ease;
+  }
+  .edge-line.dimmed { opacity: 0.12; }
+  .edge-line.lit {
+    opacity: 1;
+    stroke-width: 2.4;
+    stroke-dasharray: 6 4;
+    animation: dashFlow 0.9s linear infinite;
+  }
+  @keyframes dashFlow {
+    to { stroke-dashoffset: -20; }
+  }
+
+  /* Badges */
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-family: var(--mono);
+    font-size: 11px;
+    font-weight: 500;
+    border: 1px solid transparent;
+  }
+  .badge.native { background: var(--accent-soft); color: var(--accent); border-color: rgba(110,168,254,0.3); }
+  .badge.wasm { background: var(--purple-soft); color: var(--purple); border-color: rgba(192,132,252,0.3); }
+  .badge.abi { background: var(--cyan-soft); color: var(--cyan); border-color: rgba(34,211,238,0.3); }
+  .badge.user { background: var(--green-soft); color: var(--green); border-color: rgba(74,222,128,0.3); }
+  .badge.warn { background: var(--amber-soft); color: var(--amber); border-color: rgba(251,191,36,0.3); }
+  .badge.rose { background: var(--rose-soft); color: var(--rose); border-color: rgba(251,113,133,0.3); }
+
+  /* Inspector */
+  .inspector-sticky {
+    position: sticky;
+    top: 16px;
+  }
+  .insp-section {
+    margin-top: 14px;
+    padding-top: 12px;
+    border-top: 1px solid var(--border);
+  }
+  .insp-label {
+    font-family: var(--mono);
+    font-size: 10.5px;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: var(--fg-dim);
+    margin-bottom: 6px;
+  }
+  .cap-list {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+  }
+  .cap-tag {
+    font-family: var(--mono);
+    font-size: 11px;
+    padding: 2px 7px;
+    background: var(--bg-subtle);
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    color: var(--fg);
+  }
+  pre.code {
+    margin: 6px 0 0;
+    padding: 11px 12px;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    font-family: var(--mono);
+    font-size: 11.5px;
+    line-height: 1.5;
+    overflow-x: auto;
+    color: var(--fg);
+  }
+
+  /* State machine simulator */
+  .sim-grid {
+    display: grid;
+    grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr);
+    gap: 18px;
+  }
+  @media (max-width: 980px) {
+    .sim-grid { grid-template-columns: 1fr; }
+  }
+  .trigger-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
+    gap: 8px;
+    margin-bottom: 14px;
+  }
+  .trigger-btn {
+    appearance: none;
+    text-align: left;
+    background: var(--bg-subtle);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    padding: 9px 11px;
+    color: var(--fg);
+    cursor: pointer;
+    transition: all 0.14s ease;
+  }
+  .trigger-btn:hover { border-color: var(--accent); background: var(--accent-soft); }
+  .trigger-btn.active { border-color: var(--accent); background: var(--accent-soft); }
+  .trigger-btn .t-name { font-weight: 600; font-size: 12.5px; display: block; }
+  .trigger-btn .t-sub { font-family: var(--mono); font-size: 11px; color: var(--fg-muted); }
+
+  .trace-step {
+    position: relative;
+    padding: 10px 12px 10px 34px;
+    border: 1px solid var(--border);
+    background: var(--bg);
+    border-radius: var(--radius-sm);
+    margin-bottom: 8px;
+  }
+  .trace-step .step-num {
+    position: absolute;
+    left: 10px;
+    top: 11px;
+    width: 18px;
+    height: 18px;
+    border-radius: 999px;
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-family: var(--mono);
+    font-size: 10.5px;
+    font-weight: 700;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .trace-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 3px;
+  }
+  .trace-title { font-weight: 600; font-size: 12.5px; }
+  .trace-body { font-size: 12px; color: var(--fg-muted); margin: 0; }
+  .trace-code {
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--cyan);
+    margin-top: 4px;
+    display: block;
+  }
+
+  /* Slot layout interactive wireframe */
+  .wireframe-layout {
+    display: grid;
+    grid-template-columns: minmax(0, 1.4fr) minmax(300px, 0.9fr);
+    gap: 18px;
+  }
+  @media (max-width: 1000px) {
+    .wireframe-layout { grid-template-columns: 1fr; }
+  }
+  .mock-window {
+    background: var(--bg);
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius);
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+    min-height: 470px;
+  }
+  .mock-titlebar {
+    height: 32px;
+    background: var(--bg-elev);
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 12px;
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--fg-muted);
+  }
+  .mock-dots { display: flex; gap: 6px; }
+  .mock-dots i { width: 9px; height: 9px; border-radius: 50%; background: var(--border-strong); display: block; }
+  .mock-body {
+    flex: 1;
+    display: grid;
+    grid-template-columns: 170px 1fr 195px;
+    min-height: 380px;
+  }
+  .mock-body.no-rail { grid-template-columns: 0px 1fr 195px; }
+  .mock-body.no-diff { grid-template-columns: 170px 1fr 0px; }
+  .mock-body.no-rail.no-diff { grid-template-columns: 0px 1fr 0px; }
+
+  .slot-box {
+    border: 1px dashed var(--border-strong);
+    margin: 6px;
+    border-radius: 6px;
+    padding: 9px;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    transition: all 0.16s ease;
+    cursor: pointer;
+    overflow: hidden;
+    background: var(--bg-card);
+  }
+  .slot-box:hover { border-color: var(--accent); }
+  .slot-box.empty-shell {
+    background: repeating-linear-gradient(-45deg, transparent, transparent 6px, rgba(148,163,184,0.06) 6px, rgba(148,163,184,0.06) 12px);
+    opacity: 0.65;
+  }
+  .slot-box.swapped {
+    border-color: var(--green);
+    background: var(--green-soft);
+  }
+  .slot-tag {
+    font-family: var(--mono);
+    font-size: 10px;
+    color: var(--fg-dim);
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+  }
+  .slot-plugin {
+    font-family: var(--mono);
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--fg);
+  }
+  .slot-note {
+    font-size: 11px;
+    color: var(--fg-muted);
+    line-height: 1.4;
+  }
+  .mock-center {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+  }
+  .mock-status {
+    height: 30px;
+    background: var(--bg-elev);
+    border-top: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 12px;
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--fg-muted);
+  }
+
+  .plugin-toggle-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 8px 10px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    margin-bottom: 7px;
+    background: var(--bg);
+  }
+  .plugin-toggle-row .p-id { font-family: var(--mono); font-size: 12px; font-weight: 600; }
+  .plugin-toggle-row .p-slot { font-family: var(--mono); font-size: 10.5px; color: var(--fg-dim); }
+  .seg-ctrl {
+    display: inline-flex;
+    border: 1px solid var(--border);
+    border-radius: 5px;
+    overflow: hidden;
+  }
+  .seg-ctrl button {
+    appearance: none;
+    background: transparent;
+    border: none;
+    color: var(--fg-muted);
+    font-family: var(--mono);
+    font-size: 10.5px;
+    padding: 4px 8px;
+    cursor: pointer;
+  }
+  .seg-ctrl button.on { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+  .seg-ctrl button.swp { background: var(--green-soft); color: var(--green); font-weight: 600; }
+  .seg-ctrl button.off { background: var(--rose-soft); color: var(--rose); font-weight: 600; }
+
+  /* Tables */
+  .tbl-wrap {
+    overflow-x: auto;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+  }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12.5px;
+  }
+  th, td {
+    text-align: left;
+    padding: 9px 11px;
+    border-bottom: 1px solid var(--border);
+  }
+  th {
+    background: var(--bg-subtle);
+    font-family: var(--mono);
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--fg-muted);
+    font-weight: 600;
+  }
+  tr:last-child td { border-bottom: none; }
+  td code {
+    font-family: var(--mono);
+    font-size: 11.5px;
+    background: var(--bg-subtle);
+    padding: 1px 5px;
+    border-radius: 4px;
+  }
+
+  /* Grid of cards */
+  .grid-2 {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 16px;
+  }
+  .grid-3 {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 14px;
+  }
+  @media (max-width: 900px) {
+    .grid-2, .grid-3 { grid-template-columns: 1fr; }
+  }
+
+  .phase-card {
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    padding: 13px 14px;
+  }
+  .phase-card h4 { margin: 6px 0 6px; font-size: 13.5px; }
+  .phase-card ul { margin: 0; padding-left: 17px; color: var(--fg-muted); font-size: 12.5px; }
+  .phase-card li { margin-bottom: 4px; }
+
+  /* Uni-Bar Interactive Prototype */
+  .unibar-stage {
+    background: radial-gradient(circle at 50% 0%, rgba(110,168,254,0.12), transparent 62%), var(--bg);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 26px 20px 24px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+  }
+  .unibar-shell {
+    width: 100%;
+    max-width: 720px;
+    background: var(--bg-elev);
+    border: 1px solid var(--border-strong);
+    border-radius: 13px;
+    box-shadow: var(--shadow);
+    overflow: hidden;
+  }
+  .unibar-input-row {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+    padding: 11px 14px;
+    border-bottom: 1px solid var(--border);
+    min-height: 52px;
+    cursor: text;
+  }
+  .ub-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 8px;
+    border-radius: 6px;
+    font-family: var(--mono);
+    font-size: 12px;
+    font-weight: 550;
+    border: 1px solid transparent;
+    user-select: none;
+  }
+  .ub-chip .x {
+    opacity: 0.55;
+    cursor: pointer;
+    margin-left: 2px;
+    font-size: 11px;
+  }
+  .ub-chip .x:hover { opacity: 1; }
+  .ub-chip.sig-pct { background: var(--accent-soft); color: var(--accent); border-color: rgba(110,168,254,0.35); }
+  .ub-chip.sig-at  { background: var(--cyan-soft); color: var(--cyan); border-color: rgba(34,211,238,0.35); }
+  .ub-chip.sig-sl  { background: var(--purple-soft); color: var(--purple); border-color: rgba(192,132,252,0.35); }
+  .ub-chip.sig-amp { background: var(--green-soft); color: var(--green); border-color: rgba(74,222,128,0.35); }
+  .ub-chip.sig-dlr { background: var(--amber-soft); color: var(--amber); border-color: rgba(251,191,36,0.35); }
+  .ub-chip.sig-hsh { background: var(--rose-soft); color: var(--rose); border-color: rgba(251,113,133,0.35); }
+
+  .unibar-input {
+    flex: 1;
+    min-width: 150px;
+    border: none;
+    outline: none;
+    background: transparent;
+    color: var(--fg);
+    font-family: var(--sans);
+    font-size: 14.5px;
+    padding: 3px 2px;
+  }
+  .unibar-input::placeholder { color: var(--fg-dim); }
+  .ub-kbd {
+    font-family: var(--mono);
+    font-size: 10.5px;
+    padding: 2px 6px;
+    border-radius: 4px;
+    border: 1px solid var(--border);
+    background: var(--bg-subtle);
+    color: var(--fg-muted);
+  }
+  .unibar-widget-slot {
+    padding: 10px 14px;
+    border-bottom: 1px solid var(--border);
+    background: rgba(110,168,254,0.04);
+    display: none;
+  }
+  .unibar-widget-slot.visible { display: block; }
+  .unibar-results {
+    max-height: 280px;
+    overflow-y: auto;
+    padding: 6px;
+  }
+  .ub-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 8px 10px;
+    border-radius: 7px;
+    cursor: pointer;
+    transition: background 0.1s ease;
+  }
+  .ub-item:hover, .ub-item.active { background: var(--bg-subtle); }
+  .ub-item.active { outline: 1px solid rgba(110,168,254,0.35); }
+  .ub-item-left { display: flex; align-items: center; gap: 9px; min-width: 0; }
+  .ub-sig-dot {
+    width: 22px;
+    height: 22px;
+    border-radius: 6px;
+    font-family: var(--mono);
+    font-size: 12px;
+    font-weight: 700;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+  .ub-item-title { font-weight: 600; font-size: 13px; color: var(--fg); }
+  .ub-item-sub { font-size: 11.5px; color: var(--fg-muted); font-family: var(--mono); }
+  .ub-item-right { display: flex; align-items: center; gap: 7px; flex-shrink: 0; font-family: var(--mono); font-size: 11px; color: var(--fg-muted); }
+
+  .unibar-footer {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    padding: 7px 14px;
+    border-top: 1px solid var(--border);
+    background: var(--bg);
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--fg-dim);
+  }
+  .spark-bars {
+    display: inline-flex;
+    align-items: flex-end;
+    gap: 3px;
+    height: 24px;
+  }
+  .spark-bars i {
+    width: 6px;
+    border-radius: 2px 2px 0 0;
+    background: var(--accent);
+    display: block;
+    opacity: 0.85;
+  }
+  .mini-ring {
+    width: 18px;
+    height: 18px;
+    border-radius: 50%;
+    display: inline-block;
+    vertical-align: middle;
+  }
+</style>
+</head>
+<body>
+<div class="shell">
+  <header class="topbar">
+    <div>
+      <div class="eyebrow">Velterm Microkernel · Architecture Blueprint</div>
+      <h1>The Neovim of Agent Managers</h1>
+      <p class="subtitle">
+        A minimal ~7.5 MB native Rust + Vellum GPU shell with a programmable State Machine, unified Harness ABI, and sandboxed WASM plugins that own every panel, workflow, and keymap — and hot-morph in &lt;1 ms.
+      </p>
+    </div>
+    <div class="kpi-strip">
+      <div class="kpi-pill"><span>Core Shell</span><strong>~7.5 MB (wasmi)</strong></div>
+      <div class="kpi-pill"><span>Frame Pipeline</span><strong>120 Hz Native GPU</strong></div>
+      <div class="kpi-pill"><span>Plugin Morph</span><strong>&lt; 1 ms Hot-Swap</strong></div>
+      <div class="kpi-pill"><span>Privileged UI</span><strong>Zero (All Plugins)</strong></div>
+    </div>
+  </header>
+
+  <nav class="tabs" role="tablist">
+    <button class="tab-btn" data-tab="topology"><span class="tab-num">01</span>Microkernel Topology</button>
+    <button class="tab-btn" data-tab="fsm"><span class="tab-num">02</span>State Machine &amp; Plugin Hooks</button>
+    <button class="tab-btn" data-tab="slots"><span class="tab-num">03</span>Empty Shell &amp; Base Plugins</button>
+    <button class="tab-btn" data-tab="harness"><span class="tab-num">04</span>Unified Harness ABI</button>
+    <button class="tab-btn" data-tab="morph"><span class="tab-num">05</span>Live Morphing &amp; Migration</button>
+    <button class="tab-btn" data-tab="p2p"><span class="tab-num">06</span>P2P &amp; Portable Plugins</button>
+    <button class="tab-btn active" data-tab="unibar"><span class="tab-num">07</span>Uni-Bar (Interactive)</button>
+  </nav>
+
+  <!-- TAB 1: TOPOLOGY -->
+  <section class="panel" id="tab-topology">
+    <div class="split-main">
+      <div class="card">
+        <div class="card-title">
+          <span>System Layers &amp; Sandboxed Boundaries</span>
+          <span class="badge abi">Click any node to inspect</span>
+        </div>
+        <p class="card-desc">
+          Filter live data paths below to see how native 120 FPS rendering stays completely isolated from sandboxed WASM plugin logic.
+        </p>
+
+        <div class="pill-row" id="flow-pills">
+          <button class="flow-pill active" data-flow="all">All Paths</button>
+          <button class="flow-pill" data-flow="render">120 Hz Native Render</button>
+          <button class="flow-pill" data-flow="input">Input → FSM → Hooks</button>
+          <button class="flow-pill" data-flow="harness">Harness Stream → UI Patch</button>
+          <button class="flow-pill" data-flow="reload">Live Hot-Reload (&lt;1 ms)</button>
+        </div>
+
+        <div class="diagram-wrap">
+          <svg class="arch" viewBox="0 0 880 610" xmlns="http://www.w3.org/2000/svg">
+            <defs>
+              <marker id="arr-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="#6ea8fe" />
+              </marker>
+              <marker id="arr-purple" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="#c084fc" />
+              </marker>
+              <marker id="arr-green" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="#4ade80" />
+              </marker>
+              <marker id="arr-cyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="#22d3ee" />
+              </marker>
+            </defs>
+
+            <!-- Layer bands -->
+            <rect x="14" y="14" width="852" height="122" rx="10" fill="rgba(74,222,128,0.04)" stroke="#262b38" stroke-dasharray="4 4"/>
+            <text x="28" y="33" fill="#4ade80" font-family="ui-monospace, monospace" font-size="10.5" font-weight="600">LAYER 4 · USER OWNERSHIP (~/.config/velterm/plugins · HOT-SWAPPABLE WASM + TOML)</text>
+
+            <rect x="14" y="150" width="852" height="136" rx="10" fill="rgba(192,132,252,0.045)" stroke="#262b38" stroke-dasharray="4 4"/>
+            <text x="28" y="169" fill="#c084fc" font-family="ui-monospace, monospace" font-size="10.5" font-weight="600">LAYER 3 · FIRST-PARTY BASE PLUGINS (SANDBOXED WASM · ZERO SPECIAL PRIVILEGES)</text>
+
+            <rect x="14" y="300" width="852" height="106" rx="10" fill="rgba(34,211,238,0.045)" stroke="#262b38" stroke-dasharray="4 4"/>
+            <text x="28" y="319" fill="#22d3ee" font-family="ui-monospace, monospace" font-size="10.5" font-weight="600">LAYER 2 · UNIFIED HARNESS ABI (velterm:harness@v1 · SINGLE CONTRACT FOR ALL AGENTS)</text>
+
+            <rect x="14" y="420" width="852" height="176" rx="10" fill="rgba(110,168,254,0.055)" stroke="#373f52"/>
+            <text x="28" y="439" fill="#6ea8fe" font-family="ui-monospace, monospace" font-size="10.5" font-weight="600">LAYER 1 · NATIVE EMPTY SHELL MICROKERNEL (PURE RUST · ~7.5 MB · 120 FPS METAL / VULKAN)</text>
+
+            <!-- Connectors -->
+            <g id="edges">
+              <!-- User plugins -> WASM host -->
+              <path class="edge-line" data-flows="reload,input" d="M 155 120 L 155 144 L 735 144 L 735 452" fill="none" stroke="#4ade80" stroke-width="1.5" opacity="0.55" marker-end="url(#arr-green)"/>
+              <!-- UI Base plugins -> Vellum Retained Tree -->
+              <path class="edge-line" data-flows="render,harness" d="M 225 270 L 225 452" fill="none" stroke="#c084fc" stroke-width="1.6" opacity="0.6" marker-end="url(#arr-purple)"/>
+              <!-- Workflow Base plugins -> Kernel FSM -->
+              <path class="edge-line" data-flows="input,harness" d="M 600 270 L 600 412 L 420 412 L 420 452" fill="none" stroke="#c084fc" stroke-width="1.6" opacity="0.6" marker-end="url(#arr-purple)"/>
+              <!-- Harness ABI -> Kernel FSM -->
+              <path class="edge-line" data-flows="harness" d="M 440 392 L 440 452" fill="none" stroke="#22d3ee" stroke-width="1.8" opacity="0.7" marker-end="url(#arr-cyan)"/>
+              <!-- Vellum Input -> Kernel FSM -->
+              <path class="edge-line" data-flows="input,render" d="M 272 512 L 318 512" fill="none" stroke="#6ea8fe" stroke-width="1.8" opacity="0.75" marker-end="url(#arr-blue)"/>
+              <!-- Kernel FSM -> WASM Host -->
+              <path class="edge-line" data-flows="input,harness,reload" d="M 556 512 L 602 512" fill="none" stroke="#6ea8fe" stroke-width="1.8" opacity="0.75" marker-end="url(#arr-blue)"/>
+              <!-- WASM Host -> Vellum Retained Tree (UiNode patch) -->
+              <path class="edge-line" data-flows="render,reload" d="M 730 568 L 730 584 L 148 584 L 148 568" fill="none" stroke="#4ade80" stroke-width="1.6" opacity="0.6" marker-end="url(#arr-green)"/>
+              <!-- Kernel FSM <-> Systems -->
+              <path class="edge-line" data-flows="harness,input" d="M 436 568 L 436 584 L 580 584" fill="none" stroke="#6ea8fe" stroke-width="1.4" opacity="0.45"/>
+            </g>
+
+            <!-- LAYER 4 NODES -->
+            <g class="node-box" data-id="user-config" data-flows="reload,input">
+              <rect class="box-bg" x="30" y="48" width="250" height="72" rx="8" fill="#13151b" stroke="#4ade80" stroke-opacity="0.55"/>
+              <text x="44" y="70" fill="#eceef4" font-size="12.5" font-weight="600">User Config &amp; Keymap Layer</text>
+              <text x="44" y="88" fill="#98a1b5" font-family="ui-monospace, monospace" font-size="10.5">init.toml · keymaps · slot overrides</text>
+              <text x="44" y="106" fill="#4ade80" font-family="ui-monospace, monospace" font-size="10">Live file-watched · instant rebind</text>
+            </g>
+
+            <g class="node-box" data-id="user-plugins" data-flows="reload,render,input">
+              <rect class="box-bg" x="300" y="48" width="268" height="72" rx="8" fill="#13151b" stroke="#4ade80" stroke-opacity="0.55"/>
+              <text x="314" y="70" fill="#eceef4" font-size="12.5" font-weight="600">Custom User Plugins (.wasm)</text>
+              <text x="314" y="88" fill="#98a1b5" font-family="ui-monospace, monospace" font-size="10.5">my.linear · my.theme · my.reviewer</text>
+              <text x="314" y="106" fill="#4ade80" font-family="ui-monospace, monospace" font-size="10">Drop-in · state-preserving morph</text>
+            </g>
+
+            <g class="node-box" data-id="agent-self-morph" data-flows="reload,harness">
+              <rect class="box-bg" x="588" y="48" width="262" height="72" rx="8" fill="#13151b" stroke="#4ade80" stroke-opacity="0.55"/>
+              <text x="602" y="70" fill="#eceef4" font-size="12.5" font-weight="600">Agent-Generated UI Plugins</text>
+              <text x="602" y="88" fill="#98a1b5" font-family="ui-monospace, monospace" font-size="10.5">compile .wasm → hot-mount slot</text>
+              <text x="602" y="106" fill="#4ade80" font-family="ui-monospace, monospace" font-size="10">Build bespoke views on the fly</text>
+            </g>
+
+            <!-- LAYER 3 NODES -->
+            <g class="node-box" data-id="base-ui" data-flows="render,input,reload">
+              <rect class="box-bg" x="30" y="184" width="405" height="86" rx="8" fill="#13151b" stroke="#c084fc" stroke-opacity="0.55"/>
+              <text x="44" y="206" fill="#eceef4" font-size="12.5" font-weight="600">Base UI Surface Plugins (Slot Providers)</text>
+              <text x="44" y="225" fill="#98a1b5" font-family="ui-monospace, monospace" font-size="10.5">core.rail · core.timeline · core.composer · core.diff</text>
+              <text x="44" y="242" fill="#98a1b5" font-family="ui-monospace, monospace" font-size="10.5">core.usage · core.statusline · core.pty_drawer</text>
+              <text x="44" y="259" fill="#c084fc" font-family="ui-monospace, monospace" font-size="10">Emit declarative UiNode trees only on state delta</text>
+            </g>
+
+            <g class="node-box" data-id="base-workflow" data-flows="input,harness,reload">
+              <rect class="box-bg" x="455" y="184" width="395" height="86" rx="8" fill="#13151b" stroke="#c084fc" stroke-opacity="0.55"/>
+              <text x="469" y="206" fill="#eceef4" font-size="12.5" font-weight="600">Base Headless / Workflow Plugins</text>
+              <text x="469" y="225" fill="#98a1b5" font-family="ui-monospace, monospace" font-size="10.5">core.accounts (failover) · core.checkpoints (pre/post)</text>
+              <text x="469" y="242" fill="#98a1b5" font-family="ui-monospace, monospace" font-size="10.5">core.worktrees · core.queue · core.autocomplete</text>
+              <text x="469" y="259" fill="#c084fc" font-family="ui-monospace, monospace" font-size="10">Subscribe to FSM Pre/Post hooks &amp; register :commands</text>
+            </g>
+
+            <!-- LAYER 2 NODES -->
+            <g class="node-box" data-id="harness-drivers" data-flows="harness">
+              <rect class="box-bg" x="30" y="332" width="540" height="60" rx="8" fill="#13151b" stroke="#22d3ee" stroke-opacity="0.55"/>
+              <text x="44" y="354" fill="#eceef4" font-size="12.5" font-weight="600">External Harness Plugins (NormalizedEvent Stream)</text>
+              <text x="44" y="374" fill="#22d3ee" font-family="ui-monospace, monospace" font-size="10.5">harness.claude · harness.codex · harness.opencode · harness.acp</text>
+            </g>
+
+            <g class="node-box" data-id="harness-velterm" data-flows="harness,reload">
+              <rect class="box-bg" x="588" y="332" width="262" height="60" rx="8" fill="#13151b" stroke="#fbbf24" stroke-opacity="0.7"/>
+              <text x="602" y="354" fill="#eceef4" font-size="12.5" font-weight="600">Future: harness.velterm</text>
+              <text x="602" y="374" fill="#fbbf24" font-family="ui-monospace, monospace" font-size="10.5">Own LLM loop · native kernel tools</text>
+            </g>
+
+            <!-- LAYER 1 NATIVE MICROKERNEL NODES -->
+            <g class="node-box selected" data-id="vellum-gpu" data-flows="render,input">
+              <rect class="box-bg" x="30" y="454" width="242" height="114" rx="8" fill="#171a22" stroke="#6ea8fe" stroke-opacity="0.75"/>
+              <text x="44" y="476" fill="#eceef4" font-size="12.5" font-weight="600">Vellum GPU + Retained UI</text>
+              <text x="44" y="495" fill="#98a1b5" font-family="ui-monospace, monospace" font-size="10.5">Metal / Vulkan 1.3 · 1 draw call</text>
+              <text x="44" y="512" fill="#98a1b5" font-family="ui-monospace, monospace" font-size="10.5">Retained UiNode tree &amp; hit-test</text>
+              <text x="44" y="529" fill="#98a1b5" font-family="ui-monospace, monospace" font-size="10.5">TextEngine · scrolling · PTY grid</text>
+              <text x="44" y="553" fill="#6ea8fe" font-family="ui-monospace, monospace" font-size="10">0 WASM calls during scroll/hover</text>
+            </g>
+
+            <g class="node-box" data-id="kernel-fsm" data-flows="input,harness,render,reload">
+              <rect class="box-bg" x="318" y="454" width="238" height="114" rx="8" fill="#171a22" stroke="#6ea8fe" stroke-opacity="0.85"/>
+              <text x="332" y="476" fill="#eceef4" font-size="12.5" font-weight="600">Kernel State Machine (FSM)</text>
+              <text x="332" y="495" fill="#98a1b5" font-family="ui-monospace, monospace" font-size="10.5">Modal Trie · :Command Registry</text>
+              <text x="332" y="512" fill="#98a1b5" font-family="ui-monospace, monospace" font-size="10.5">PreHook → Reducer → PostHook</text>
+              <text x="332" y="529" fill="#98a1b5" font-family="ui-monospace, monospace" font-size="10.5">SQLite WAL · P2P mTLS · Git Ops</text>
+              <text x="332" y="553" fill="#6ea8fe" font-family="ui-monospace, monospace" font-size="10">Single observable source of truth</text>
+            </g>
+
+            <g class="node-box" data-id="wasm-host" data-flows="reload,input,harness,render">
+              <rect class="box-bg" x="602" y="454" width="248" height="114" rx="8" fill="#171a22" stroke="#6ea8fe" stroke-opacity="0.75"/>
+              <text x="616" y="476" fill="#eceef4" font-size="12.5" font-weight="600">WASM Host &amp; Cap Broker</text>
+              <text x="616" y="495" fill="#98a1b5" font-family="ui-monospace, monospace" font-size="10.5">wasmi / wasmtime · Fuel limits</text>
+              <text x="616" y="512" fill="#98a1b5" font-family="ui-monospace, monospace" font-size="10.5">Scoped Capability Tokens</text>
+              <text x="616" y="529" fill="#98a1b5" font-family="ui-monospace, monospace" font-size="10.5">notify watcher · snapshot swap</text>
+              <text x="616" y="553" fill="#4ade80" font-family="ui-monospace, monospace" font-size="10">Crash-isolated · rollback safe</text>
+            </g>
+          </svg>
+        </div>
+      </div>
+
+      <!-- Inspector Panel -->
+      <aside class="card inspector-sticky" id="node-inspector">
+        <!-- Populated by JS -->
+      </aside>
+    </div>
+  </section>
+
+  <!-- TAB 2: STATE MACHINE & PLUGIN HOOKS -->
+  <section class="panel" id="tab-fsm">
+    <div class="sim-grid">
+      <div class="card">
+        <div class="card-title">
+          <span>Programmable Kernel State Machine</span>
+          <span class="badge native">Action → PreHook → Reduce → PostHook</span>
+        </div>
+        <p class="card-desc">
+          Just like Neovim's modal engine + autocmds, every interaction flows through one typed state machine. Plugins can bind keys, intercept actions before commit (even cancel/rewrite them), or react after commit.
+        </p>
+
+        <div class="diagram-wrap" style="margin-bottom:14px;">
+          <svg class="arch" style="min-width:520px;" viewBox="0 0 640 270" xmlns="http://www.w3.org/2000/svg">
+            <!-- Modal FSM -->
+            <rect x="10" y="10" width="620" height="114" rx="8" fill="rgba(110,168,254,0.05)" stroke="#262b38"/>
+            <text x="22" y="28" fill="#6ea8fe" font-family="ui-monospace, monospace" font-size="10" font-weight="600">APP UI MODES (EXTENSIBLE BY PLUGINS VIA kernel.register_mode)</text>
+
+            <g id="fsm-modes">
+              <rect id="m-normal" x="22" y="42" width="106" height="44" rx="7" fill="#171a22" stroke="#6ea8fe" stroke-width="1.6"/>
+              <text x="75" y="61" text-anchor="middle" fill="#eceef4" font-size="12" font-weight="600">Normal</text>
+              <text x="75" y="76" text-anchor="middle" fill="#98a1b5" font-family="ui-monospace, monospace" font-size="9.5">Nav · Key Trie</text>
+
+              <rect id="m-compose" x="148" y="42" width="112" height="44" rx="7" fill="#171a22" stroke="#373f52"/>
+              <text x="204" y="61" text-anchor="middle" fill="#eceef4" font-size="12" font-weight="600">Compose</text>
+              <text x="204" y="76" text-anchor="middle" fill="#98a1b5" font-family="ui-monospace, monospace" font-size="9.5">Prompt · Tab</text>
+
+              <rect id="m-command" x="280" y="42" width="110" height="44" rx="7" fill="#171a22" stroke="#373f52"/>
+              <text x="335" y="61" text-anchor="middle" fill="#eceef4" font-size="12" font-weight="600">Command</text>
+              <text x="335" y="76" text-anchor="middle" fill="#98a1b5" font-family="ui-monospace, monospace" font-size="9.5">:cmd palette</text>
+
+              <rect id="m-overlay" x="410" y="42" width="102" height="44" rx="7" fill="#171a22" stroke="#373f52"/>
+              <text x="461" y="61" text-anchor="middle" fill="#eceef4" font-size="12" font-weight="600">Overlay</text>
+              <text x="461" y="76" text-anchor="middle" fill="#98a1b5" font-family="ui-monospace, monospace" font-size="9.5">Usage · Picker</text>
+
+              <rect id="m-custom" x="528" y="42" width="90" height="44" rx="7" fill="#171a22" stroke="#4ade80" stroke-dasharray="3 2"/>
+              <text x="573" y="61" text-anchor="middle" fill="#4ade80" font-size="11.5" font-weight="600">Plugin(*)</text>
+              <text x="573" y="76" text-anchor="middle" fill="#98a1b5" font-family="ui-monospace, monospace" font-size="9">Custom Mode</text>
+            </g>
+            <text x="22" y="108" fill="#687289" font-family="ui-monospace, monospace" font-size="10">Transitions: Normal ↔ Compose (i/Esc) · Normal → Command (:) · Any → Overlay (action) · Any → PluginMode</text>
+
+            <!-- Turn Lifecycle FSM -->
+            <rect x="10" y="138" width="620" height="122" rx="8" fill="rgba(192,132,252,0.05)" stroke="#262b38"/>
+            <text x="22" y="156" fill="#c084fc" font-family="ui-monospace, monospace" font-size="10" font-weight="600">THREAD TURN LIFECYCLE FSM (HOOKABLE AT EVERY TRANSITION)</text>
+
+            <rect id="t-idle" x="22" y="172" width="76" height="42" rx="7" fill="#171a22" stroke="#373f52"/>
+            <text x="60" y="197" text-anchor="middle" fill="#eceef4" font-size="11.5" font-weight="600">Idle</text>
+
+            <rect id="t-pre" x="116" y="172" width="98" height="42" rx="7" fill="#171a22" stroke="#373f52"/>
+            <text x="165" y="191" text-anchor="middle" fill="#eceef4" font-size="11" font-weight="600">PreSnapshot</text>
+            <text x="165" y="205" text-anchor="middle" fill="#98a1b5" font-family="ui-monospace, monospace" font-size="9">git baseline</text>
+
+            <rect id="t-stream" x="232" y="172" width="98" height="42" rx="7" fill="#171a22" stroke="#373f52"/>
+            <text x="281" y="191" text-anchor="middle" fill="#eceef4" font-size="11" font-weight="600">Streaming</text>
+            <text x="281" y="205" text-anchor="middle" fill="#98a1b5" font-family="ui-monospace, monospace" font-size="9">tokens/tools</text>
+
+            <rect id="t-approve" x="348" y="172" width="96" height="42" rx="7" fill="#171a22" stroke="#fbbf24" stroke-opacity="0.6"/>
+            <text x="396" y="191" text-anchor="middle" fill="#fbbf24" font-size="11" font-weight="600">Approval</text>
+            <text x="396" y="205" text-anchor="middle" fill="#98a1b5" font-family="ui-monospace, monospace" font-size="9">gated / auto</text>
+
+            <rect id="t-post" x="462" y="172" width="84" height="42" rx="7" fill="#171a22" stroke="#373f52"/>
+            <text x="504" y="191" text-anchor="middle" fill="#eceef4" font-size="11" font-weight="600">Checkpoint</text>
+            <text x="504" y="205" text-anchor="middle" fill="#98a1b5" font-family="ui-monospace, monospace" font-size="9">pre..post</text>
+
+            <rect id="t-done" x="562" y="172" width="56" height="42" rx="7" fill="#171a22" stroke="#4ade80" stroke-opacity="0.6"/>
+            <text x="590" y="197" text-anchor="middle" fill="#4ade80" font-size="11" font-weight="600">Done</text>
+
+            <text x="22" y="242" fill="#687289" font-family="ui-monospace, monospace" font-size="10">Hooks: on_turn_pre · on_event · on_approval_pre · on_quota_threshold · on_turn_post · on_slot_dirty</text>
+          </svg>
+        </div>
+
+        <div class="insp-label">Plugin-Facing Kernel API (Rust / WASM Guest SDK)</div>
+        <pre class="code">// Every base &amp; user plugin talks to the exact same State Machine API:
+kernel::register_command("ship", |ctx, args| { ... });
+kernel::register_keymap(Mode::Normal, "&lt;Space&gt;u", "usage.toggle");
+
+// Pre-hook: inspect, rewrite, or Veto an action before state mutates
+kernel::on_pre_action(ActionKind::SendPrompt, |ctx, action| {
+    if ctx.state().active_account_quota_pct() &gt;= 90.0 {
+        ctx.dispatch(Action::FailoverAccount { auto: true });
+    }
+    HookDecision::Continue(action) // or Rewrite(new) / Veto("reason")
+});
+
+// Post-hook (Autocmd): react after deterministic state commit
+kernel::on_post_event(EventKind::TurnCompleted, |ctx, ev| {
+    ctx.request_render("slot.usage"); // only dirty slots re-emit UiNode
+});</pre>
+      </div>
+
+      <!-- Interactive Trace Simulator -->
+      <div class="card">
+        <div class="card-title">
+          <span>Interactive Hook Pipeline Simulator</span>
+          <span class="badge user">Click a scenario</span>
+        </div>
+        <p class="card-desc">
+          Pick an event to trace exactly how the Kernel State Machine coordinates multiple plugins without tight coupling.
+        </p>
+
+        <div class="trigger-grid" id="sim-triggers"></div>
+        <div id="sim-trace"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 3: EMPTY SHELL & BASE PLUGINS -->
+  <section class="panel" id="tab-slots">
+    <div class="wireframe-layout">
+      <div class="card">
+        <div class="card-title">
+          <span>Empty Shell Slot Map — Live Morph Preview</span>
+          <div style="display:flex;gap:6px;">
+            <button class="flow-pill" id="btn-preset-base">Base Distro</button>
+            <button class="flow-pill" id="btn-preset-empty">Empty Shell</button>
+            <button class="flow-pill" id="btn-preset-custom">User Morphed</button>
+          </div>
+        </div>
+        <p class="card-desc">
+          The native shell only knows about named <strong>Layout Slots</strong>. Toggle plugins on the right between <code>Base</code>, <code>User Swap</code>, and <code>Off</code> to see how the workspace morphs cleanly with zero native code changes.
+        </p>
+
+        <div class="mock-window">
+          <div class="mock-titlebar">
+            <div class="mock-dots"><i></i><i></i><i></i></div>
+            <span id="mock-header-label">velterm-shell · Native Vellum GPU · 0 privileged UI</span>
+            <span id="mock-plugin-count">7 UI plugins active</span>
+          </div>
+          <div class="mock-body" id="mock-body">
+            <div class="slot-box" id="slot-rail"></div>
+            <div class="mock-center">
+              <div class="slot-box" id="slot-timeline" style="flex:1;"></div>
+              <div class="slot-box" id="slot-composer" style="min-height:84px;"></div>
+            </div>
+            <div class="slot-box" id="slot-diff"></div>
+          </div>
+          <div class="mock-status" id="slot-statusline"></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title"><span>UI Slot &amp; Plugin Controls</span></div>
+        <p class="card-desc">Swap any base plugin for a user replacement or unload it entirely.</p>
+        <div id="plugin-toggles"></div>
+      </div>
+    </div>
+
+    <div class="card" style="margin-top:18px;">
+      <div class="card-title">
+        <span>Complete First-Party Base Plugin Catalog (12 Plugins)</span>
+        <span class="badge wasm">All shipped as standard .wasm bundles</span>
+      </div>
+      <div class="tbl-wrap" style="margin-top:10px;">
+        <table>
+          <thead>
+            <tr>
+              <th>Plugin ID</th>
+              <th>Kind / Slot</th>
+              <th>Est. .wasm</th>
+              <th>Capabilities Requested</th>
+              <th>Hooks &amp; Commands</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr><td><code>core.rail</code></td><td>UI · <code>slot.rail</code></td><td>~65 KB</td><td><code>state.read</code>, <code>action.dispatch</code></td><td>Thread/Host/Account tree, <code>:new</code>, <code>:switch</code></td></tr>
+            <tr><td><code>core.timeline</code></td><td>UI · <code>slot.stage</code></td><td>~120 KB</td><td><code>state.read</code>, <code>clipboard.write</code></td><td>Markdown + tool disclosures + approval cards</td></tr>
+            <tr><td><code>core.composer</code></td><td>UI · <code>slot.composer</code></td><td>~80 KB</td><td><code>state.read</code>, <code>clipboard.read</code>, <code>action.dispatch</code></td><td>Prompt input, model/account pills, paste image</td></tr>
+            <tr><td><code>core.diff</code></td><td>UI · <code>slot.inspector</code></td><td>~95 KB</td><td><code>git.diff</code>, <code>action.dispatch</code></td><td>Unified diff viewer, line review comments</td></tr>
+            <tr><td><code>core.usage</code></td><td>UI · <code>slot.overlay</code></td><td>~75 KB</td><td><code>usage.query</code>, <code>action.dispatch</code></td><td>Cost/token KPIs, bar/donut charts, <code>:usage</code></td></tr>
+            <tr><td><code>core.statusline</code></td><td>UI · <code>slot.statusline</code></td><td>~35 KB</td><td><code>state.read</code></td><td>Mode badge, branch, quota ring, host RTT</td></tr>
+            <tr><td><code>core.pty_drawer</code></td><td>UI · <code>slot.bottom_drawer</code></td><td>~45 KB</td><td><code>pty.attach</code></td><td>Native GPU terminal pane mount, <code>:term</code></td></tr>
+            <tr><td><code>core.accounts</code></td><td>Headless FSM</td><td>~70 KB</td><td><code>secrets.account</code>, <code>state.write</code></td><td>Multi-account isolation, quota ring, <code>:handoff</code></td></tr>
+            <tr><td><code>core.checkpoints</code></td><td>Headless FSM</td><td>~55 KB</td><td><code>git.checkpoint</code></td><td>Pre/post-turn baseline diffing, safe rewind, <code>:fork</code></td></tr>
+            <tr><td><code>core.worktrees</code></td><td>Headless FSM</td><td>~50 KB</td><td><code>git.worktree</code></td><td>Isolated per-thread worktrees, <code>:worktree</code>, <code>:ship</code></td></tr>
+            <tr><td><code>core.queue</code></td><td>Headless FSM</td><td>~40 KB</td><td><code>store.kv</code>, <code>action.dispatch</code></td><td>Persistent prompt queue &amp; steer, <code>:queue</code></td></tr>
+            <tr><td><code>core.autocomplete</code></td><td>Headless + Popover</td><td>~60 KB</td><td><code>fs.list_workspace</code>, <code>state.read</code></td><td>Slash commands, <code>@file</code> fuzzy match, Tab ghost text</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 4: UNIFIED HARNESS ABI -->
+  <section class="panel" id="tab-harness">
+    <div class="grid-2" style="margin-bottom:16px;">
+      <div class="card">
+        <div class="card-title">
+          <span>Single Contract: <code>velterm:harness@v1</code></span>
+          <span class="badge abi">Provider Agnostic</span>
+        </div>
+        <p class="card-desc">
+          The Kernel, UI plugins, P2P relay, usage ledger, and checkpoint engine never import a vendor SDK. Every harness — external or first-party — implements one normalized interface.
+        </p>
+        <pre class="code">interface HarnessPlugin {
+  fn capabilities() -&gt; DriverCapabilities;
+  fn discover_accounts(host: HostCtx) -&gt; Vec&lt;AccountSpec&gt;;
+  fn list_models(account_id: &amp;str) -&gt; Vec&lt;ModelSpec&gt;;
+
+  // Session &amp; Turn Lifecycle
+  fn open_session(acct: &amp;str, cwd: Path, resume_id: Option&lt;String&gt;) -&gt; SessionId;
+  fn start_turn(sid: SessionId, req: TurnRequest) -&gt; TurnId;
+  fn steer_turn(sid: SessionId, turn: TurnId, text: String);
+  fn interrupt_turn(sid: SessionId, turn: TurnId);
+  fn respond_approval(sid: SessionId, req_id: &amp;str, reply: ApprovalReply);
+  fn fork_session(sid: SessionId, checkpoint: &amp;str) -&gt; SessionId;
+}
+
+// Emitted asynchronously back into Kernel FSM:
+enum NormalizedEvent {
+  SessionReady { native_id },
+  TurnStarted { turn_id, model, account_id },
+  ThinkingDelta { chunk }, TextDelta { chunk },
+  ToolCall { item_id, name, target, input, status },
+  CmdOutputDelta { item_id, chunk },
+  ApprovalRequested { req_id, kind, summary, detail },
+  UsageUpdated { input, output, cached, cost_usd },
+  TurnCompleted { outcome, error },
+}</pre>
+      </div>
+
+      <div class="card">
+        <div class="card-title">
+          <span>Future First-Party: <code>harness.velterm</code></span>
+          <span class="badge warn">Native Superpowers</span>
+        </div>
+        <p class="card-desc">
+          Because your own harness implements the exact same ABI, it drops in alongside Claude/Codex/OpenCode — while unlocking capabilities external CLIs can't offer:
+        </p>
+        <div class="trace-step">
+          <span class="step-num">1</span>
+          <div class="trace-head"><span class="trace-title">Provider-Agnostic Direct HTTP Streaming</span><span class="badge abi">Anthropic / OpenAI / Gemini / Local</span></div>
+          <p class="trace-body">Zero CLI subprocess overhead; exact token &amp; cache accounting, mid-turn model hot-swap, and sub-100ms time-to-first-token.</p>
+        </div>
+        <div class="trace-step">
+          <span class="step-num">2</span>
+          <div class="trace-head"><span class="trace-title">Plugin-Extensible Agent Tools</span><span class="badge wasm">WASM Tool Registry</span></div>
+          <p class="trace-body">Any Velterm plugin can register tools directly into <code>harness.velterm</code> (git, SQLite, browser, custom DBs) without spinning up separate MCP servers.</p>
+        </div>
+        <div class="trace-step">
+          <span class="step-num">3</span>
+          <div class="trace-head"><span class="trace-title">Kernel-Aware Self-Morphing</span><span class="badge user">Neovim + Agent Fusion</span></div>
+          <p class="trace-body">With explicit user permission, <code>harness.velterm</code> can inspect active slots, compile a new <code>.wasm</code> panel plugin, and hot-mount it straight into your live workspace.</p>
+        </div>
+        <div class="trace-step" style="margin-bottom:0;">
+          <span class="step-num">4</span>
+          <div class="trace-head"><span class="trace-title">First-Class Context Tree &amp; Branching</span><span class="badge native">True Fork &amp; Compaction</span></div>
+          <p class="trace-body">Tree-structured conversation memory synced directly with Velterm's git checkpoints and P2P remote hosts.</p>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-title"><span>Harness Capability Matrix (All Behind One Interface)</span></div>
+      <div class="tbl-wrap" style="margin-top:10px;">
+        <table>
+          <thead>
+            <tr>
+              <th>Harness Plugin</th>
+              <th>Transport</th>
+              <th>Live Steer</th>
+              <th>Native Approvals</th>
+              <th>Exact USD Cost</th>
+              <th>True Fork</th>
+              <th>P2P Remote Host</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr><td><code>harness.claude</code></td><td>CLI NDJSON stream</td><td>Interrupt+Resume</td><td>Yes (incl. AskUser)</td><td>Yes (<code>total_cost_usd</code>)</td><td>Via Handoff</td><td>Yes (<code>velterm-hostd</code>)</td></tr>
+            <tr><td><code>harness.codex</code></td><td>JSON-RPC stdio</td><td>Yes (native)</td><td>Yes</td><td>Estimated</td><td>Yes</td><td>Yes</td></tr>
+            <tr><td><code>harness.opencode</code></td><td><code>opencode run --format json</code></td><td>Interrupt+Resume</td><td>No (auto)</td><td>Yes (<code>part.cost</code>)</td><td>Via Session</td><td>Yes</td></tr>
+            <tr><td><code>harness.acp</code></td><td>ACP JSON-RPC</td><td>Driver-dependent</td><td>Yes</td><td>Driver-dependent</td><td>Via Handoff</td><td>Yes</td></tr>
+            <tr><td><strong><code>harness.velterm</code></strong> <span class="badge warn">Future</span></td><td>Direct Rust/WASM HTTP</td><td><strong>Native Mid-Turn</strong></td><td><strong>Granular Policy</strong></td><td><strong>Exact + Live Meter</strong></td><td><strong>DAG Native</strong></td><td><strong>Native P2P</strong></td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 5: LIVE MORPHING & MIGRATION -->
+  <section class="panel" id="tab-morph">
+    <div class="card" style="margin-bottom:16px;">
+      <div class="card-title">
+        <span>Zero-Downtime Real-Time Plugin Morphing (&lt; 1 ms with <code>wasmi</code>)</span>
+        <span class="badge user">State-Preserving Atomic Swap</span>
+      </div>
+      <p class="card-desc">
+        Edit a plugin's Rust/Zig/TS source, save, and watch the live Velterm panel morph without losing scroll position, active agent streams, or open threads.
+      </p>
+      <div class="diagram-wrap">
+        <svg class="arch" viewBox="0 0 860 155" xmlns="http://www.w3.org/2000/svg">
+          <defs>
+            <marker id="arr-m" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#6ea8fe" />
+            </marker>
+          </defs>
+          <g>
+            <rect x="12" y="26" width="128" height="82" rx="8" fill="#171a22" stroke="#4ade80"/>
+            <text x="76" y="50" text-anchor="middle" fill="#eceef4" font-size="11.5" font-weight="600">1. File Change</text>
+            <text x="76" y="68" text-anchor="middle" fill="#98a1b5" font-family="ui-monospace, monospace" font-size="9.5">notify watches</text>
+            <text x="76" y="83" text-anchor="middle" fill="#4ade80" font-family="ui-monospace, monospace" font-size="9.5">plugins/*.wasm</text>
+            <path d="M 140 67 L 164 67" stroke="#6ea8fe" stroke-width="1.6" marker-end="url(#arr-m)"/>
+
+            <rect x="168" y="26" width="136" height="82" rx="8" fill="#171a22" stroke="#6ea8fe"/>
+            <text x="236" y="50" text-anchor="middle" fill="#eceef4" font-size="11.5" font-weight="600">2. Validate ABI</text>
+            <text x="236" y="68" text-anchor="middle" fill="#98a1b5" font-family="ui-monospace, monospace" font-size="9.5">Parse &amp; check caps</text>
+            <text x="236" y="83" text-anchor="middle" fill="#6ea8fe" font-family="ui-monospace, monospace" font-size="9.5">&lt; 0.6 ms (wasmi)</text>
+            <path d="M 304 67 L 328 67" stroke="#6ea8fe" stroke-width="1.6" marker-end="url(#arr-m)"/>
+
+            <rect x="332" y="26" width="144" height="82" rx="8" fill="#171a22" stroke="#c084fc"/>
+            <text x="404" y="50" text-anchor="middle" fill="#eceef4" font-size="11.5" font-weight="600">3. Snapshot State</text>
+            <text x="404" y="68" text-anchor="middle" fill="#98a1b5" font-family="ui-monospace, monospace" font-size="9.5">old.snapshot() -&gt;</text>
+            <text x="404" y="83" text-anchor="middle" fill="#c084fc" font-family="ui-monospace, monospace" font-size="9.5">postcard bytes</text>
+            <path d="M 476 67 L 500 67" stroke="#6ea8fe" stroke-width="1.6" marker-end="url(#arr-m)"/>
+
+            <rect x="504" y="26" width="154" height="82" rx="8" fill="#171a22" stroke="#22d3ee"/>
+            <text x="581" y="50" text-anchor="middle" fill="#eceef4" font-size="11.5" font-weight="600">4. Hydrate &amp; Render</text>
+            <text x="581" y="68" text-anchor="middle" fill="#98a1b5" font-family="ui-monospace, monospace" font-size="9.5">new.hydrate(bytes)</text>
+            <text x="581" y="83" text-anchor="middle" fill="#22d3ee" font-family="ui-monospace, monospace" font-size="9.5">new.render() -&gt; UiNode</text>
+            <path d="M 658 67 L 682 67" stroke="#6ea8fe" stroke-width="1.6" marker-end="url(#arr-m)"/>
+
+            <rect x="686" y="26" width="160" height="82" rx="8" fill="#171a22" stroke="#4ade80"/>
+            <text x="766" y="50" text-anchor="middle" fill="#eceef4" font-size="11.5" font-weight="600">5. Atomic Swap</text>
+            <text x="766" y="68" text-anchor="middle" fill="#98a1b5" font-family="ui-monospace, monospace" font-size="9.5">Commit slot + hooks</text>
+            <text x="766" y="83" text-anchor="middle" fill="#fb7185" font-family="ui-monospace, monospace" font-size="9.5">Trap? Auto-rollback!</text>
+          </g>
+          <text x="12" y="136" fill="#687289" font-family="ui-monospace, monospace" font-size="10">Fuel watchdog (e.g. 5M ops / dispatch) guarantees a buggy user plugin can never freeze the 120 Hz Vellum main thread.</text>
+        </svg>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-title">
+        <span>Incremental Migration Plan from Current <code>velterm-v2</code></span>
+        <span class="badge native">Zero Big-Bang Rewrite</span>
+      </div>
+      <p class="card-desc">
+        Everything we already built in <code>vellum</code> v0.2, <code>velterm-harness</code>, <code>velterm-p2p</code>, and SQLite stays intact — we extract the kernel seam step by step:
+      </p>
+      <div class="grid-2" style="margin-top:12px;">
+        <div class="phase-card">
+          <span class="badge native">Phase 1 · Kernel Seam</span>
+          <h4>Extract State Machine &amp; Action Bus</h4>
+          <ul>
+            <li>Create <code>crates/kernel</code>: formalize <code>KernelState</code>, <code>Action</code> enum, <code>Mode</code>, keymap trie, and <code>PreHook / PostHook</code> bus.</li>
+            <li>Route existing <code>input_handlers.rs</code> and <code>commands.rs</code> through <code>kernel.dispatch(Action)</code>.</li>
+            <li>Add declarative <code>UiNode</code> tree renderer on top of Vellum's <code>Ui&lt;'_, H&gt;</code> so Vellum can render both native &amp; plugin-emitted trees seamlessly.</li>
+          </ul>
+        </div>
+        <div class="phase-card">
+          <span class="badge wasm">Phase 2 · WASM Host Proof</span>
+          <h4>Embed <code>wasmi</code> + Extract First Live Plugin</h4>
+          <ul>
+            <li>Create <code>crates/plugin-host</code> (<code>wasmi</code> + fuel metering + <code>postcard</code> ABI + capability manifest + file watcher).</li>
+            <li>Extract <strong>Usage Dashboard</strong> (<code>core.usage</code>) and <strong>Statusline</strong> (<code>core.statusline</code>) into standalone <code>.wasm</code> plugins first.</li>
+            <li>Prove sub-millisecond live morphing + crash rollback in the real desktop window.</li>
+          </ul>
+        </div>
+        <div class="phase-card">
+          <span class="badge abi">Phase 3 · Empty Shell Extraction</span>
+          <h4>Peel Out Remaining Base Plugins &amp; Harnesses</h4>
+          <ul>
+            <li>Move <code>core.rail</code>, <code>core.timeline</code>, <code>core.composer</code>, <code>core.diff</code>, <code>core.checkpoints</code>, and <code>core.accounts</code> behind the plugin boundary.</li>
+            <li>Expose <code>velterm:harness@v1</code> for Claude, Codex, OpenCode, ACP (with native host-side process/HTTP capability proxy).</li>
+            <li>Ship <code>~/.config/velterm/init.toml</code> + plugin manager (<code>:plugin install / reload / disable</code>).</li>
+          </ul>
+        </div>
+        <div class="phase-card">
+          <span class="badge warn">Phase 4 · Own Harness &amp; Self-Morph</span>
+          <h4>Build <code>harness.velterm</code></h4>
+          <ul>
+            <li>Implement a clean, provider-agnostic Rust/WASM agent loop using the exact same <code>velterm:harness@v1</code> ABI.</li>
+            <li>Allow plugins to register agent tools directly into <code>harness.velterm</code>.</li>
+            <li>Add a guarded <code>velterm.compile_and_mount_plugin</code> tool so your agent can build custom UI panels and hot-load them live.</li>
+          </ul>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 6: P2P & PORTABLE PLUGINS -->
+  <section class="panel" id="tab-p2p">
+    <div class="card" style="margin-bottom:16px;">
+      <div class="card-title">
+        <span>Seamless Multi-Machine P2P + Split Plugin Execution</span>
+        <span class="badge user">One Setup Across Every Computer</span>
+      </div>
+      <p class="card-desc">
+        UI plugins always execute <strong>locally at 120 FPS</strong> on your laptop/desktop/iOS device; harness &amp; git plugins execute on the owning <code>velterm-hostd</code> peer next to the repo. Content-addressed <code>.wasm</code> bundles + <code>init.toml</code> sync over E2EE P2P so every machine morphs together with zero recompilation.
+      </p>
+      <div class="diagram-wrap">
+        <svg class="arch" viewBox="0 0 880 320" xmlns="http://www.w3.org/2000/svg">
+          <defs>
+            <marker id="arr-p2p-b" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#6ea8fe" />
+            </marker>
+            <marker id="arr-p2p-g" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#4ade80" />
+            </marker>
+          </defs>
+
+          <!-- Machine A: MacBook -->
+          <rect x="16" y="18" width="270" height="284" rx="10" fill="#13151b" stroke="#6ea8fe" stroke-opacity="0.7"/>
+          <text x="30" y="40" fill="#6ea8fe" font-family="ui-monospace, monospace" font-size="11" font-weight="600">CLIENT · MACBOOK PRO (ARM64)</text>
+          <rect x="30" y="54" width="242" height="68" rx="7" fill="#171a22" stroke="#c084fc" stroke-opacity="0.6"/>
+          <text x="42" y="75" fill="#eceef4" font-size="12" font-weight="600">Client UI Plugins (120 FPS Local)</text>
+          <text x="42" y="93" fill="#98a1b5" font-family="ui-monospace, monospace" font-size="10">core.unibar · core.timeline · core.diff</text>
+          <text x="42" y="109" fill="#c084fc" font-family="ui-monospace, monospace" font-size="10">Vellum Metal · 0ms key/scroll latency</text>
+
+          <rect x="30" y="134" width="242" height="72" rx="7" fill="#171a22" stroke="#6ea8fe" stroke-opacity="0.6"/>
+          <text x="42" y="155" fill="#eceef4" font-size="12" font-weight="600">Location-Transparent Kernel FSM</text>
+          <text x="42" y="173" fill="#98a1b5" font-family="ui-monospace, monospace" font-size="10">dispatch(Action) → route by owner_host</text>
+          <text x="42" y="191" fill="#6ea8fe" font-family="ui-monospace, monospace" font-size="10">Local threads local · Remote via mTLS</text>
+
+          <rect x="30" y="218" width="242" height="70" rx="7" fill="#171a22" stroke="#4ade80" stroke-opacity="0.6"/>
+          <text x="42" y="239" fill="#eceef4" font-size="12" font-weight="600">Cluster Profile Cache</text>
+          <text x="42" y="257" fill="#98a1b5" font-family="ui-monospace, monospace" font-size="10">init.toml + sha256/*.wasm (~400 KB)</text>
+          <text x="42" y="274" fill="#4ade80" font-family="ui-monospace, monospace" font-size="10">Ed25519 signed · E2EE Vault</text>
+
+          <!-- Middle: Pure 1:N P2P + Blind Relay -->
+          <rect x="322" y="54" width="236" height="92" rx="9" fill="rgba(74,222,128,0.06)" stroke="#4ade80" stroke-dasharray="4 3"/>
+          <text x="440" y="78" text-anchor="middle" fill="#4ade80" font-family="ui-monospace, monospace" font-size="11" font-weight="600">DIRECT P2P mTLS (LAN / TAILSCALE)</text>
+          <text x="440" y="98" text-anchor="middle" fill="#eceef4" font-size="11.5">Typed Actions &amp; NormalizedEvents</text>
+          <text x="440" y="116" text-anchor="middle" fill="#98a1b5" font-family="ui-monospace, monospace" font-size="10">seq-based WAL catch-up · PTY stream</text>
+          <text x="440" y="133" text-anchor="middle" fill="#4ade80" font-family="ui-monospace, monospace" font-size="10">1–3 ms RTT · E2EE wasm/toml sync</text>
+
+          <rect x="322" y="176" width="236" height="84" rx="9" fill="rgba(251,191,36,0.06)" stroke="#fbbf24" stroke-opacity="0.65"/>
+          <text x="440" y="199" text-anchor="middle" fill="#fbbf24" font-family="ui-monospace, monospace" font-size="11" font-weight="600">BLIND FALLBACK: velterm-peer</text>
+          <text x="440" y="218" text-anchor="middle" fill="#eceef4" font-size="11.5">Zero-Knowledge Encrypted Relay</text>
+          <text x="440" y="236" text-anchor="middle" fill="#98a1b5" font-family="ui-monospace, monospace" font-size="10">NAT traversal + E2EE Vault mailbox</text>
+          <text x="440" y="250" text-anchor="middle" fill="#fbbf24" font-family="ui-monospace, monospace" font-size="9.5">Never sees keys, code, or .wasm</text>
+
+          <!-- Arrows -->
+          <path d="M 286 100 L 320 100" stroke="#4ade80" stroke-width="1.8" marker-end="url(#arr-p2p-g)" marker-start="url(#arr-p2p-g)"/>
+          <path d="M 558 100 L 592 100" stroke="#4ade80" stroke-width="1.8" marker-end="url(#arr-p2p-g)" marker-start="url(#arr-p2p-g)"/>
+          <path d="M 286 218 L 320 218" stroke="#6ea8fe" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#arr-p2p-b)" marker-start="url(#arr-p2p-b)"/>
+          <path d="M 558 218 L 592 218" stroke="#6ea8fe" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#arr-p2p-b)" marker-start="url(#arr-p2p-b)"/>
+
+          <!-- Machine B: Remote Host -->
+          <rect x="594" y="18" width="270" height="284" rx="10" fill="#13151b" stroke="#22d3ee" stroke-opacity="0.7"/>
+          <text x="608" y="40" fill="#22d3ee" font-family="ui-monospace, monospace" font-size="11" font-weight="600">HOST · LINUX WORKSTATION (x86_64)</text>
+          <rect x="608" y="54" width="242" height="68" rx="7" fill="#171a22" stroke="#22d3ee" stroke-opacity="0.6"/>
+          <text x="620" y="75" fill="#eceef4" font-size="12" font-weight="600">Host Harness &amp; Execution Plugins</text>
+          <text x="620" y="93" fill="#98a1b5" font-family="ui-monospace, monospace" font-size="10">harness.* · checkpoints · worktrees</text>
+          <text x="620" y="109" fill="#22d3ee" font-family="ui-monospace, monospace" font-size="10">Survives laptop sleep / disconnect</text>
+
+          <rect x="608" y="134" width="242" height="72" rx="7" fill="#171a22" stroke="#6ea8fe" stroke-opacity="0.6"/>
+          <text x="620" y="155" fill="#eceef4" font-size="12" font-weight="600">Authoritative Thread SQLite WAL</text>
+          <text x="620" y="173" fill="#98a1b5" font-family="ui-monospace, monospace" font-size="10">Single writer per owned thread (seq++)</text>
+          <text x="620" y="191" fill="#6ea8fe" font-family="ui-monospace, monospace" font-size="10">Replays missed seq on client reconnect</text>
+
+          <rect x="608" y="218" width="242" height="70" rx="7" fill="#171a22" stroke="#fbbf24" stroke-opacity="0.6"/>
+          <text x="620" y="239" fill="#eceef4" font-size="12" font-weight="600">Local Host Capability Ceiling</text>
+          <text x="620" y="257" fill="#98a1b5" font-family="ui-monospace, monospace" font-size="10">host-policy.toml enforces per-box caps</text>
+          <text x="620" y="274" fill="#fbbf24" font-family="ui-monospace, monospace" font-size="10">Same .wasm runs on ARM64 / x86 / iOS</text>
+        </svg>
+      </div>
+    </div>
+
+    <div class="grid-3">
+      <div class="card">
+        <div class="card-title"><span>Zero-Drift Dotfile Sync</span><span class="badge user">~400 KB</span></div>
+        <p class="card-desc" style="margin-bottom:0;">Edit a plugin or keymap on your MacBook; P2P pushes the content-addressed <code>sha256.wasm</code> + <code>init.toml</code> to every paired device. Every peer hot-morphs in &lt;1 ms without recompiling per CPU architecture.</p>
+      </div>
+      <div class="card">
+        <div class="card-title"><span>Lid-Close Continuity</span><span class="badge abi">Single-Writer WAL</span></div>
+        <p class="card-desc" style="margin-bottom:0;">Host-side plugins (<code>core.checkpoints</code>, <code>core.queue</code>, <code>user.auto-approve</code>) keep executing on <code>velterm-hostd</code> while your laptop sleeps. Reopen anywhere → instant <code>seq &gt; last</code> catch-up.</p>
+      </div>
+      <div class="card">
+        <div class="card-title"><span>Cluster-Wide Plugins</span><span class="badge warn">Multi-Host FSM</span></div>
+        <p class="card-desc" style="margin-bottom:0;">Plugins inspect all online hosts &amp; accounts at once: auto-route heavy builds to <code>&amp;linux-64c</code>, failover exhausted quotas across machines, and aggregate cross-host spend in <code>core.usage</code>.</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 7: UNI-BAR (INTERACTIVE PROTOTYPE) -->
+  <section class="panel active" id="tab-unibar">
+    <div class="split-main">
+      <div class="card">
+        <div class="card-title">
+          <span>The Uni-Bar — Composable Command Palette on Crack</span>
+          <span class="badge user">Try typing below!</span>
+        </div>
+        <p class="card-desc">
+          Replaces the old bottom command bar + 5 separate popovers with one centered GPU overlay (<code>Cmd+K</code> / <code>:</code> / <code>&lt;Space&gt;&lt;Space&gt;</code>). Compose inline sigil chips with <code>Tab</code>, peel with <code>Backspace</code>, or click a preset:
+        </p>
+
+        <div class="pill-row" id="ub-presets">
+          <button class="flow-pill" data-p="clear">Blank Canvas (try ↑ arrow)</button>
+          <button class="flow-pill" data-p="rust-fp">Fingerprint: %velterm-v2 (Rust + dirty)</button>
+          <button class="flow-pill" data-p="ios-fp">Fingerprint: %veltermapp (Swift iOS)</button>
+          <button class="flow-pill" data-p="web-fp">Fingerprint: %web-dashboard (Next + Docker)</button>
+          <button class="flow-pill" data-p="spawn">Compose: % + @ + &amp; + $ + prompt</button>
+          <button class="flow-pill" data-p="usage">Inline Widget: /usage</button>
+        </div>
+
+        <div class="unibar-stage">
+          <div class="unibar-shell">
+            <div class="unibar-input-row" id="ub-input-row">
+              <div id="ub-chips" style="display:contents;"></div>
+              <input id="ub-input" class="unibar-input" type="text" autocomplete="off" spellcheck="false" placeholder="Press ↑ for previous prompt, or type %project @dir /cmd &amp;host $acct..." />
+              <span class="ub-kbd">⌘K</span>
+            </div>
+            <div class="unibar-widget-slot" id="ub-widget-slot"></div>
+            <div class="unibar-results" id="ub-results"></div>
+            <div class="unibar-footer">
+              <span><code>%</code> project · <code>@</code> dir · <code>/</code> cmd · <code>&amp;</code> host · <code>$</code> acct · <code>#</code> thread</span>
+              <span><code>↑</code> prev prompt · <code>Tab</code> chip · <code>↵</code> run</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="card" style="margin-top:14px;background:var(--bg);" id="ub-fp-card"></div>
+      </div>
+
+      <aside class="card inspector-sticky">
+        <div class="card-title">
+          <span>Compiled Kernel Action (Live)</span>
+          <span class="badge native">&lt; 0.1 ms parse</span>
+        </div>
+        <p class="card-desc">Every keystroke parses into a typed <code>UniBarIntent</code> ranked by <code>0.45·fuzzy + 0.35·fingerprint + 0.20·frecency</code>.</p>
+        <pre class="code" id="ub-action-preview"></pre>
+
+        <div class="insp-section">
+          <div class="insp-label">Execution Log (Press Enter in Uni-Bar)</div>
+          <div id="ub-exec-log" style="font-family:var(--mono);font-size:11.5px;color:var(--fg-muted);">Press Enter to test dispatching the current Uni-Bar intent...</div>
+        </div>
+
+        <div class="insp-section">
+          <div class="insp-label">Project Fingerprint &amp; Lazy Plugin Activation</div>
+          <pre class="code">// Cached &lt;5ms per repo (invalidated by mtime + git HEAD)
+struct ProjectFingerprint {
+  repo_hash: String,        // matches across P2P paths!
+  stack_tags: Vec&lt;String&gt;,  // ["rust:workspace", "metal"]
+  vcs: VcsSignals,          // dirty, ahead, hot_dirs[]
+  tasks: Vec&lt;TaskDef&gt;,      // Cargo/package.json/Justfile
+}
+// Plugins lazy-load when fingerprint matches:
+// activate_on = ["rust:*"] -&gt; injects /clippy, /test</pre>
+        </div>
+
+        <div class="insp-section">
+          <div class="insp-label">Why It Feels Instant (120 FPS Budget)</div>
+          <div class="cap-list">
+            <span class="cap-tag">Native Nucleo fuzzy index</span>
+            <span class="cap-tag">0 WASM calls per keystroke</span>
+            <span class="cap-tag">Fingerprint-boosted ranking</span>
+            <span class="cap-tag">Cross-host repo_hash match</span>
+          </div>
+        </div>
+      </aside>
+    </div>
+  </section>
+</div>
+
+<script>
+// Tabs
+document.querySelectorAll('.tab-btn').forEach(btn => {
+  btn.addEventListener('click', () => {
+    document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+    document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
+    btn.classList.add('active');
+    document.getElementById('tab-' + btn.dataset.tab).classList.add('active');
+  });
+});
+
+// Tab 1: Topology Node Inspector
+const NODE_DATA = {
+  'vellum-gpu': {
+    title: 'Vellum GPU + Retained UiNode Engine',
+    badge: ['Native Rust · Layer 1', 'native'],
+    summary: 'Bare Metal / Vulkan 1.3 renderer that owns the 120 Hz frame loop, glyph atlas, native scrolling, hit-testing, and PTY terminal grid. Plugins NEVER issue raw draw calls across WASM.',
+    caps: ['Metal / Vulkan 1.3', 'Single Draw Call', 'Retained UiNode Diff', 'HitList & Cursors', 'Zero-WASM Scroll'],
+    budget: 'Frame render: 0.4–1.2 ms native · 0 µs WASM during idle/scroll',
+    code: `// Plugins emit declarative nodes only when dirty:
+enum UiNode {
+  Row { gap: f32, children: Vec<UiNode> },
+  Col { gap: f32, children: Vec<UiNode> },
+  Card { radius: f32, tone: Tone, child: Box<UiNode> },
+  Text { text: String, face: Face, tone: Tone },
+  Button { label: String, action: ActionId },
+  Ring { segments: Vec<(f32, Color)> },
+  BarChart { series: Vec<BarPoint> },
+  NativeMount { kind: NativeView }, // PTY, Diff, Markdown
+}`
+  },
+  'kernel-fsm': {
+    title: 'Kernel State Machine & Event Bus',
+    badge: ['Native Rust · Layer 1', 'native'],
+    summary: 'The Neovim heart of Velterm. Owns canonical app state, modal keymap trie, command registry, deterministic reducer, and Pre/Post plugin hook dispatch—plus SQLite WAL, P2P mTLS, and Git ops.',
+    caps: ['Modal Keymap Trie', 'Command Registry', 'PreHook (Veto/Rewrite)', 'PostHook (Autocmds)', 'SQLite WAL + P2P'],
+    budget: 'Action dispatch + native reduce: < 50 µs',
+    code: `struct Kernel {
+  mode: Mode,                // Normal, Compose, Command, Plugin(id)
+  state: CanonicalState,     // threads, hosts, accounts, slots
+  keymaps: KeymapTrie,       // user & plugin keybindings
+  pre_hooks: HookTable,      // can Rewrite or Veto actions
+  post_hooks: HookTable,     // async side-effects / UI invalidation
+  slots: HashMap<SlotId, PluginId>,
+}`
+  },
+  'wasm-host': {
+    title: 'WASM Plugin Host & Capability Broker',
+    badge: ['Native Rust · Layer 1', 'native'],
+    summary: 'Hosts all base and user plugins inside isolated linear memories (wasmi ~1.2 MB overhead, or wasmtime). Enforces per-call CPU fuel limits and explicit capability grants so no plugin can freeze the UI or read unauthorized secrets.',
+    caps: ['wasmi / wasmtime', 'Fuel Watchdog', 'Capability Tokens', 'notify Hot-Reload', 'Auto-Rollback'],
+    budget: 'Hot-reload: < 1 ms (wasmi) · 0.5–2 MB RSS / plugin',
+    code: `// plugin.toml capability manifest
+[plugin]
+id = "core.usage"
+slots = ["slot.overlay"]
+capabilities = ["usage.query", "action.dispatch"]
+fuel_per_call = 5_000_000 // ~2ms hard cap`
+  },
+  'base-ui': {
+    title: 'Base UI Surface Plugins (Zero Privilege)',
+    badge: ['Sandboxed WASM · Layer 3', 'wasm'],
+    summary: 'Every visible region of Velterm—Rail, Timeline, Composer, Diff Inspector, Usage Dashboard, Statusline—is a standard WASM plugin bound to a named layout slot. Any one of them can be forked, disabled, or replaced live.',
+    caps: ['state.read', 'action.dispatch', 'clipboard (opt-in)'],
+    budget: 'Tree emit on state change: 0.08–0.35 ms',
+    code: `// Example: core.statusline exports 4 functions
+export fn init(ctx) { ctx.claim_slot("slot.statusline"); }
+export fn on_event(ctx, ev) { ctx.mark_dirty(); }
+export fn render(ctx) -> UiNode { ... }
+export fn snapshot() -> Vec<u8> { ... }`
+  },
+  'base-workflow': {
+    title: 'Base Headless / Workflow Plugins',
+    badge: ['Sandboxed WASM · Layer 3', 'wasm'],
+    summary: 'Non-visual automation plugins that subscribe to State Machine transitions: pre/post-turn git checkpoints, multi-account quota failover, isolated worktrees, prompt queue steering, and slash/@file autocomplete.',
+    caps: ['git.checkpoint', 'git.worktree', 'secrets.account', 'store.kv'],
+    budget: 'Hook execution: 0.02–0.15 ms per transition',
+    code: `// core.checkpoints reacts to Turn lifecycle automatically:
+on_pre(Action::SendPrompt) -> git::capture_baseline(thread);
+on_post(Event::TurnCompleted) -> git::diff_since_baseline(thread);`
+  },
+  'harness-drivers': {
+    title: 'External Harness Plugins (Unified ABI)',
+    badge: ['velterm:harness@v1 · Layer 2', 'abi'],
+    summary: 'Adapters for Claude Code, Codex, OpenCode, and ACP that translate vendor protocols into NormalizedEvent streams. Host capability broker handles scoped subprocess/HTTP execution.',
+    caps: ['proc.spawn (scoped)', 'net.host (scoped)', 'secrets.account'],
+    budget: 'Event normalize: < 0.05 ms (LLM latency is 50–500 ms)',
+    code: `// Every harness maps onto one stream:
+Claude NDJSON   ──┐
+Codex JSON-RPC  ──┼──▶ NormalizedEvent ──▶ Kernel FSM
+OpenCode JSON   ──┤
+ACP JSON-RPC    ──┘`
+  },
+  'harness-velterm': {
+    title: 'Future: First-Party Velterm Harness',
+    badge: ['velterm:harness@v1 · Future', 'warn'],
+    summary: 'Your own provider-agnostic agent loop implementing the exact same harness interface—with direct HTTP streaming, plugin-registered tools, DAG conversation forking, and kernel-aware self-morphing.',
+    caps: ['net.llm_providers', 'tools.invoke', 'kernel.inspect (gated)'],
+    budget: 'Sub-100ms TTFT · zero CLI wrapper overhead',
+    code: `// Plugins register tools directly into harness.velterm:
+velterm_harness::register_tool("deploy_preview", schema, handler);`
+  },
+  'user-config': {
+    title: 'User Config & Keymap Layer',
+    badge: ['User Owned · Layer 4', 'user'],
+    summary: 'Neovim-style declarative config (~/.config/velterm/init.toml) defining active plugins, slot assignments, leader key chords, theme tokens, and harness defaults. Live-reloaded on save.',
+    caps: ['Zero compile needed', 'Live keymap rebind', 'Slot remapping'],
+    budget: 'Reload: < 0.5 ms',
+    code: `[slots]
+rail = "core.rail"
+stage = "user.compact-timeline" # swapped!
+statusline = "user.minimal-bar"
+
+[keymaps.normal]
+"<Space>u" = "usage.toggle"
+"<Space>f" = "picker.threads"`
+  },
+  'user-plugins': {
+    title: 'Custom User Plugins (.wasm)',
+    badge: ['User Owned · Layer 4', 'user'],
+    summary: 'Drop any .wasm module into ~/.config/velterm/plugins/ (written in Rust, Zig, Go, or TS) to add Linear/GitHub sync, custom approval policies, Vim motions, or brand-new dashboard views.',
+    caps: ['Explicitly granted per plugin', 'Hot-reloaded on save'],
+    budget: '40–200 KB per Rust .wasm plugin',
+    code: `# Live-morph loop while building your own plugin:
+cargo watch -x "build --target wasm32-unknown-unknown --release"
+# Velterm detects updated .wasm & swaps slot in < 1 ms`
+  },
+  'agent-self-morph': {
+    title: 'Agent-Generated Live UI Plugins',
+    badge: ['User Owned · Layer 4', 'user'],
+    summary: 'Because UI panels are small sandboxed WASM modules emitting UiNode trees, an agent inside Velterm can author a bespoke widget (e.g., a PR checklist or benchmark plotter), compile it, and hot-mount it into a slot in real time.',
+    caps: ['Sandboxed by default', 'User approval before mount'],
+    budget: 'Zero risk to core shell stability',
+    code: `User: "Make me a live test-coverage sidebar for this repo"
+Agent: writes plugin.rs -> builds .wasm (85 KB) ->
+       kernel.mount_slot("slot.inspector", "tmp.cov.wasm")`
+  }
+};
+
+function renderInspector(id) {
+  const d = NODE_DATA[id];
+  if (!d) return;
+  document.querySelectorAll('.node-box').forEach(n => n.classList.toggle('selected', n.dataset.id === id));
+  const el = document.getElementById('node-inspector');
+  el.innerHTML = `
+    <div class="card-title"><span>${d.title}</span></div>
+    <div style="margin-bottom:10px;"><span class="badge ${d.badge[1]}">${d.badge[0]}</span></div>
+    <p style="margin:0;color:var(--fg-muted);font-size:13px;">${d.summary}</p>
+    <div class="insp-section">
+      <div class="insp-label">Capabilities / Responsibilities</div>
+      <div class="cap-list">${d.caps.map(c => `<span class="cap-tag">${c}</span>`).join('')}</div>
+    </div>
+    <div class="insp-section">
+      <div class="insp-label">Performance &amp; Isolation Budget</div>
+      <div style="font-family:var(--mono);font-size:12px;color:var(--green);">${d.budget}</div>
+    </div>
+    <div class="insp-section">
+      <div class="insp-label">Interface / Contract Sketch</div>
+      <pre class="code">${d.code.replace(/</g, '&lt;').replace(/>/g, '&gt;')}</pre>
+    </div>
+  `;
+}
+
+document.querySelectorAll('.node-box').forEach(node => {
+  node.addEventListener('click', () => renderInspector(node.dataset.id));
+});
+renderInspector('vellum-gpu');
+
+// Flow filters
+document.querySelectorAll('#flow-pills .flow-pill').forEach(btn => {
+  btn.addEventListener('click', () => {
+    document.querySelectorAll('#flow-pills .flow-pill').forEach(b => b.classList.remove('active'));
+    btn.classList.add('active');
+    const flow = btn.dataset.flow;
+    document.querySelectorAll('.node-box').forEach(n => {
+      if (flow === 'all') { n.classList.remove('dimmed'); return; }
+      const list = (n.dataset.flows || '').split(',');
+      n.classList.toggle('dimmed', !list.includes(flow));
+    });
+    document.querySelectorAll('.edge-line').forEach(e => {
+      if (flow === 'all') { e.classList.remove('dimmed', 'lit'); return; }
+      const list = (e.dataset.flows || '').split(',');
+      const match = list.includes(flow);
+      e.classList.toggle('dimmed', !match);
+      e.classList.toggle('lit', match);
+    });
+  });
+});
+
+// Tab 2: Interactive FSM Simulator
+const SCENARIOS = [
+  {
+    id: 'send-prompt',
+    name: 'Send Prompt (Turn Start)',
+    sub: 'Compose → PreSnapshot → Stream',
+    modeHi: 'm-compose',
+    turnHi: 't-pre',
+    steps: [
+      { stage: 'Input & Action', badge: ['Native Kernel', 'native'], body: 'User presses Enter in Compose mode. Vellum emits KeyEvent → Kernel dispatches Action::SendPrompt.', code: 'dispatch(Action::SendPrompt { thread, text })' },
+      { stage: 'Pre-Hook Intercept', badge: ['core.checkpoints', 'wasm'], body: 'core.checkpoints captures a hidden git pre-turn baseline ref before the agent touches any file.', code: 'git::snapshot("refs/velterm/pre/t4") // 2.1 ms' },
+      { stage: 'Pre-Hook Guard', badge: ['core.accounts', 'wasm'], body: 'core.accounts checks quota (62% < 85% threshold) and approves the prompt unchanged.', code: 'HookDecision::Continue(action)' },
+      { stage: 'Kernel Reducer', badge: ['Native FSM', 'native'], body: 'State atomically transitions Idle → Streaming, persists UserPrompt to SQLite WAL, and calls active harness.start_turn().', code: 'thread.status = Working; harness.start_turn(req)' },
+      { stage: 'Targeted Render', badge: ['core.timeline + Vellum', 'user'], body: 'Only slot.stage & slot.composer re-emit UiNode patches (~0.18 ms). Vellum paints at 120 FPS.', code: 'dirty_slots = ["slot.stage", "slot.composer"]' }
+    ]
+  },
+  {
+    id: 'quota-failover',
+    name: 'Quota Hits 90% Mid-Session',
+    sub: 'Auto-Failover via PreHook',
+    modeHi: 'm-normal',
+    turnHi: 't-done',
+    steps: [
+      { stage: 'Harness Event', badge: ['harness.opencode', 'abi'], body: 'step_finish emits UsageUpdated with exact provider cost & token counts.', code: 'NormalizedEvent::UsageUpdated { cost_usd: Some(0.014) }' },
+      { stage: 'Kernel Reducer', badge: ['Native FSM', 'native'], body: 'Updates SQLite usage_ledger and recomputes active account 5h window utilization → 91%.', code: 'account.quota_pct = 91.0' },
+      { stage: 'Post-Hook Reaction', badge: ['core.accounts', 'wasm'], body: 'core.accounts detects quota >= 85% policy and dispatches a failover banner + optional auto-handoff.', code: 'dispatch(Action::ProposeFailover { to: "claude-work" })' },
+      { stage: 'Post-Hook Reaction', badge: ['core.usage + core.statusline', 'wasm'], body: 'Statusline quota ring shifts to amber; Usage Dashboard invalidates its cached chart series.', code: 'mark_dirty(["slot.statusline", "slot.overlay"])' }
+    ]
+  },
+  {
+    id: 'approval-policy',
+    name: 'Shell Approval Gate (User Policy)',
+    sub: 'Streaming → Approval / Auto-Allow',
+    modeHi: 'm-normal',
+    turnHi: 't-approve',
+    steps: [
+      { stage: 'Harness Event', badge: ['harness.claude', 'abi'], body: 'Agent requests permission to run `cargo test` inside the thread worktree.', code: 'ApprovalRequested { kind: Shell, cmd: "cargo test" }' },
+      { stage: 'Pre-Hook Policy', badge: ['user.safe-autoapprove', 'user'], body: 'A user plugin matches `cargo test` against an allowlist and short-circuits with AutoApprove (or lets destructive commands prompt!).', code: 'HookDecision::VetoWithEffect(Reply::ApproveOnce)' },
+      { stage: 'Fallback Path', badge: ['core.timeline', 'wasm'], body: 'If not auto-approved, FSM enters Approval state and core.timeline renders the inline Approve [y] / Deny [n] card.', code: 'thread.status = AwaitingApproval' }
+    ]
+  },
+  {
+    id: 'command-usage',
+    name: 'User Chords <Space>u / :usage',
+    sub: 'Normal → Overlay(core.usage)',
+    modeHi: 'm-overlay',
+    turnHi: 't-idle',
+    steps: [
+      { stage: 'Keymap Trie', badge: ['Native Kernel', 'native'], body: 'User presses <Space> then u in Normal mode. Keymap trie resolves chord to registered plugin command.', code: 'keymap["<Space>u"] -> Command("usage.toggle")' },
+      { stage: 'Command Handler', badge: ['core.usage', 'wasm'], body: 'core.usage queries scoped capability usage.query(14_days) and dispatches OpenOverlay("core.usage").', code: 'let rows = cap::usage_query(14); dispatch(OpenOverlay)' },
+      { stage: 'Mode Transition', badge: ['Native FSM', 'native'], body: 'Kernel shifts Mode::Normal → Mode::Overlay("core.usage") and mounts the returned UiNode tree (KPI cards, bar chart, SDF ring).', code: 'vellum.render_overlay(ui_tree) // 120 FPS hover' }
+    ]
+  },
+  {
+    id: 'hot-morph',
+    name: 'Live Hot-Reload core.timeline',
+    sub: 'Save .wasm → Atomic Slot Morph',
+    modeHi: 'm-normal',
+    turnHi: 't-stream',
+    steps: [
+      { stage: 'Watcher Event', badge: ['WASM Host', 'native'], body: 'notify detects updated ~/.config/velterm/plugins/timeline.wasm while an agent is actively streaming!', code: 'fs_event: Modified("timeline.wasm")' },
+      { stage: 'Snapshot & Load', badge: ['wasmi (< 1 ms)', 'wasm'], body: 'Host compiles module in 0.5 ms, calls old.snapshot() (scroll offset, collapsed disclosures), and hydrates new instance.', code: 'let snap = old.snapshot(); new.hydrate(snap);' },
+      { stage: 'Atomic Slot Swap', badge: ['Native Vellum', 'user'], body: 'New plugin renders fresh UiNode tree; Kernel swaps slot.stage between frames. Active harness stream never skips a token.', code: 'slots["slot.stage"] = new_instance; // 0 dropped tokens' }
+    ]
+  }
+];
+
+function renderScenario(sc) {
+  document.querySelectorAll('.trigger-btn').forEach(b => b.classList.toggle('active', b.dataset.id === sc.id));
+  ['m-normal','m-compose','m-command','m-overlay','m-custom'].forEach(id => {
+    const r = document.getElementById(id);
+    r.setAttribute('stroke', id === sc.modeHi ? '#6ea8fe' : (id === 'm-custom' ? '#4ade80' : '#373f52'));
+    r.setAttribute('stroke-width', id === sc.modeHi ? '2.4' : '1.2');
+  });
+  ['t-idle','t-pre','t-stream','t-approve','t-post','t-done'].forEach(id => {
+    const r = document.getElementById(id);
+    r.setAttribute('stroke', id === sc.turnHi ? '#c084fc' : '#373f52');
+    r.setAttribute('stroke-width', id === sc.turnHi ? '2.4' : '1.2');
+  });
+  document.getElementById('sim-trace').innerHTML = sc.steps.map((s, idx) => `
+    <div class="trace-step">
+      <span class="step-num">${idx + 1}</span>
+      <div class="trace-head">
+        <span class="trace-title">${s.stage}</span>
+        <span class="badge ${s.badge[1]}">${s.badge[0]}</span>
+      </div>
+      <p class="trace-body">${s.body}</p>
+      <code class="trace-code">${s.code.replace(/</g, '&lt;')}</code>
+    </div>
+  `).join('');
+}
+
+const trigWrap = document.getElementById('sim-triggers');
+SCENARIOS.forEach(sc => {
+  const b = document.createElement('button');
+  b.className = 'trigger-btn';
+  b.dataset.id = sc.id;
+  b.innerHTML = `<span class="t-name">${sc.name}</span><span class="t-sub">${sc.sub}</span>`;
+  b.addEventListener('click', () => renderScenario(sc));
+  trigWrap.appendChild(b);
+});
+renderScenario(SCENARIOS[0]);
+
+// Tab 3: Interactive Empty Shell Slot Map
+const SLOTS = [
+  { key: 'rail', slotName: 'slot.rail', base: 'core.rail', baseDesc: 'Hosts, threads, accounts & worktree badges', swap: 'user.telescope-picker', swapDesc: 'Floating fuzzy finder — zero permanent sidebar!', state: 'base' },
+  { key: 'timeline', slotName: 'slot.stage', base: 'core.timeline', baseDesc: 'Markdown stream, tool steps, inline approvals & checkpoints', swap: 'user.dense-log', swapDesc: 'Ultra-dense IRC-style single-column agent transcript', state: 'base' },
+  { key: 'composer', slotName: 'slot.composer', base: 'core.composer', baseDesc: 'Prompt box, model/account pills, @file & Tab suggestions', swap: 'user.vim-composer', swapDesc: 'Full modal Vim motions + macro registers in prompt box', state: 'base' },
+  { key: 'diff', slotName: 'slot.inspector', base: 'core.diff', baseDesc: 'Turn diff tree, syntax hunks & inline review comments', swap: 'user.pr-review-board', swapDesc: 'Side-by-side GitHub PR checks + test runner panel', state: 'base' },
+  { key: 'statusline', slotName: 'slot.statusline', base: 'core.statusline', baseDesc: 'Mode · Branch · Quota Ring · P2P RTT', swap: 'user.powerline-status', swapDesc: 'Custom segments: active cost ($), fuel ms, git ahead/behind', state: 'base' },
+];
+
+function renderSlots() {
+  const body = document.getElementById('mock-body');
+  const railS = SLOTS.find(s => s.key === 'rail');
+  const diffS = SLOTS.find(s => s.key === 'diff');
+  body.classList.toggle('no-rail', railS.state === 'off');
+  body.classList.toggle('no-diff', diffS.state === 'off');
+
+  let activeCount = 0;
+  SLOTS.forEach(s => {
+    if (s.state !== 'off') activeCount++;
+    const el = document.getElementById('slot-' + s.key);
+    if (s.key === 'statusline') {
+      if (s.state === 'off') {
+        el.innerHTML = `<span style="opacity:.5;">slot.statusline (unmounted — empty shell)</span><span></span>`;
+      } else if (s.state === 'swap') {
+        el.innerHTML = `<span style="color:var(--green);">● ${s.swap}</span><span>${s.swapDesc}</span>`;
+      } else {
+        el.innerHTML = `<span>● ${s.base}</span><span>${s.baseDesc}</span>`;
+      }
+      return;
+    }
+    el.style.display = ((s.key === 'rail' || s.key === 'diff') && s.state === 'off') ? 'none' : 'flex';
+    el.className = 'slot-box' + (s.state === 'off' ? ' empty-shell' : s.state === 'swap' ? ' swapped' : '');
+    if (s.state === 'off') {
+      el.innerHTML = `<span class="slot-tag">${s.slotName}</span><span class="slot-plugin">Empty Shell Slot</span><span class="slot-note">No plugin mounted. Mount any .wasm plugin via init.toml or :plugin mount.</span>`;
+    } else if (s.state === 'swap') {
+      el.innerHTML = `<span class="slot-tag">${s.slotName} · USER SWAP</span><span class="slot-plugin" style="color:var(--green);">${s.swap}</span><span class="slot-note">${s.swapDesc}</span>`;
+    } else {
+      el.innerHTML = `<span class="slot-tag">${s.slotName} · BASE</span><span class="slot-plugin">${s.base}</span><span class="slot-note">${s.baseDesc}</span>`;
+    }
+  });
+
+  document.getElementById('mock-plugin-count').textContent = `${activeCount} / ${SLOTS.length} UI slots mounted`;
+
+  const ctrlWrap = document.getElementById('plugin-toggles');
+  ctrlWrap.innerHTML = '';
+  SLOTS.forEach(s => {
+    const row = document.createElement('div');
+    row.className = 'plugin-toggle-row';
+    row.innerHTML = `
+      <div>
+        <div class="p-id">${s.state === 'swap' ? s.swap : s.base}</div>
+        <div class="p-slot">${s.slotName}</div>
+      </div>
+      <div class="seg-ctrl">
+        <button class="${s.state === 'base' ? 'on' : ''}" data-k="${s.key}" data-v="base">Base</button>
+        <button class="${s.state === 'swap' ? 'swp' : ''}" data-k="${s.key}" data-v="swap">Swap</button>
+        <button class="${s.state === 'off' ? 'off' : ''}" data-k="${s.key}" data-v="off">Off</button>
+      </div>
+    `;
+    ctrlWrap.appendChild(row);
+  });
+  ctrlWrap.querySelectorAll('button').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const target = SLOTS.find(x => x.key === btn.dataset.k);
+      target.state = btn.dataset.v;
+      renderSlots();
+    });
+  });
+}
+
+document.getElementById('btn-preset-base').addEventListener('click', () => {
+  SLOTS.forEach(s => s.state = 'base'); renderSlots();
+});
+document.getElementById('btn-preset-empty').addEventListener('click', () => {
+  SLOTS.forEach(s => s.state = 'off'); renderSlots();
+});
+document.getElementById('btn-preset-custom').addEventListener('click', () => {
+  SLOTS.forEach(s => s.state = (s.key === 'rail' ? 'off' : 'swap')); renderSlots();
+});
+renderSlots();
+
+// Tab 7: Interactive Uni-Bar Prototype + Project Directory Fingerprinting
+const FINGERPRINTS = {
+  'velterm-v2': {
+    repoHash: 'git:9af8bf5·velterm-v2',
+    stack: ['rust:workspace', 'metal', 'sqlite-wal', 'mtls-p2p'],
+    vcs: 'v2/sdk-p2p · 4 dirty · +2 ahead',
+    dirty: true,
+    hotDirs: ['crates/harness/', 'crates/v2-ui/src/app/', 'crates/p2p/'],
+    syncedPeers: ['local', 'linux-box', 'mac-studio'],
+    plugins: ['lang.rust', 'core.worktrees', 'core.checkpoints'],
+    boostTags: ['rust', 'dirty', 'p2p']
+  },
+  'vellum': {
+    repoHash: 'git:9f3a137·vellum',
+    stack: ['rust:lib', 'metal', 'vulkan-1.3', 'swash'],
+    vcs: 'main · clean · 68/68 tests',
+    dirty: false,
+    hotDirs: ['src/ui.rs', 'shaders/uber.metal', 'src/text.rs'],
+    syncedPeers: ['local', 'mac-studio'],
+    plugins: ['lang.rust', 'gpu.metal-shader'],
+    boostTags: ['rust', 'gpu']
+  },
+  'veltermapp': {
+    repoHash: 'git:41c2a09·veltermapp',
+    stack: ['swift:ios', 'swiftui', 'xcode-16'],
+    vcs: 'ios/v2-parity · 3 dirty',
+    dirty: true,
+    hotDirs: ['Sources/Timeline/', 'Sources/P2PClient/'],
+    syncedPeers: ['local', 'mac-studio'],
+    plugins: ['lang.swift', 'ios.simulator'],
+    boostTags: ['swift', 'ios', 'dirty']
+  },
+  'web-dashboard': {
+    repoHash: 'git:c71e80b·web-dash',
+    stack: ['ts:next-15', 'pnpm', 'docker-compose', 'postgres'],
+    vcs: 'feat/metrics · 2 dirty · PR #84',
+    dirty: true,
+    hotDirs: ['apps/web/src/charts/', 'docker/'],
+    syncedPeers: ['local', 'linux-box', 'gpu-cloud-01'],
+    plugins: ['lang.ts', 'ops.docker'],
+    boostTags: ['ts', 'docker', 'dirty']
+  }
+};
+
+const UB_DB = {
+  '%': [
+    { val: 'velterm-v2', sub: 'rust:workspace · v2/sdk-p2p · 4 dirty', meta: '3 peers', color: 'sig-pct' },
+    { val: 'vellum', sub: 'rust:gpu · Metal/Vulkan 1.3 · clean', meta: 'v0.2.0', color: 'sig-pct' },
+    { val: 'veltermapp', sub: 'swift:ios · Xcode 16 · 3 dirty', meta: 'iOS', color: 'sig-pct' },
+    { val: 'web-dashboard', sub: 'ts:next · pnpm · Docker · PR #84', meta: 'Web', color: 'sig-pct' },
+  ],
+  '@': [
+    { val: 'crates/harness/', sub: 'HOT · edited 4m ago · drivers & checkpoints', meta: 'hot dir', proj: 'velterm-v2', hot: true, color: 'sig-at' },
+    { val: 'crates/v2-ui/src/app/', sub: 'HOT · timeline, composer, usage', meta: 'hot dir', proj: 'velterm-v2', hot: true, color: 'sig-at' },
+    { val: 'crates/p2p/', sub: 'mTLS, velterm-peer, E2EE vault', meta: 'dir', proj: 'velterm-v2', color: 'sig-at' },
+    { val: 'wt:feat-unibar', sub: 'isolated git worktree', meta: 'worktree', proj: 'velterm-v2', color: 'sig-at' },
+    { val: 'src/ui.rs', sub: 'HOT · composable Ui<H> helpers', meta: 'hot file', proj: 'vellum', hot: true, color: 'sig-at' },
+    { val: 'shaders/uber.metal', sub: 'single-draw SDF + rings', meta: 'file', proj: 'vellum', color: 'sig-at' },
+    { val: 'Sources/Timeline/', sub: 'HOT · SwiftUI transcript view', meta: 'hot dir', proj: 'veltermapp', hot: true, color: 'sig-at' },
+    { val: 'Sources/P2PClient/', sub: 'mTLS iOS transport bridge', meta: 'dir', proj: 'veltermapp', color: 'sig-at' },
+    { val: 'apps/web/src/charts/', sub: 'HOT · Recharts + telemetry', meta: 'hot dir', proj: 'web-dashboard', hot: true, color: 'sig-at' },
+    { val: 'docker/', sub: 'docker-compose.yml · postgres', meta: 'dir', proj: 'web-dashboard', color: 'sig-at' },
+  ],
+  '/': [
+    { val: 'cargo-test', sub: 'Run `cargo test --workspace` (auto-detected Cargo.toml)', meta: 'lang.rust', tags: ['rust'], color: 'sig-sl' },
+    { val: 'clippy', sub: 'Run `cargo clippy --all-targets -- -D warnings`', meta: 'lang.rust', tags: ['rust'], color: 'sig-sl' },
+    { val: 'ship', sub: 'Commit 4 dirty files & push branch / open PR', meta: 'core.worktrees', tags: ['dirty'], color: 'sig-sl' },
+    { val: 'sim-run', sub: 'Build & launch iOS Simulator (Xcode 16 detected)', meta: 'ios.simulator', tags: ['swift', 'ios'], color: 'sig-sl' },
+    { val: 'swift-test', sub: 'Run `swift test` in package root', meta: 'lang.swift', tags: ['swift'], color: 'sig-sl' },
+    { val: 'pnpm-dev', sub: 'Start Next.js dev server (`package.json` script)', meta: 'lang.ts', tags: ['ts'], color: 'sig-sl' },
+    { val: 'docker-up', sub: 'Start `docker-compose.yml` stack (postgres)', meta: 'ops.docker', tags: ['docker'], color: 'sig-sl' },
+    { val: 'usage', sub: 'Open Cost & Usage Breakdown Dashboard', meta: 'core.usage', widget: 'usage', tags: [], color: 'sig-sl' },
+    { val: 'worktree', sub: 'Spawn isolated git worktree thread', meta: 'core.worktrees', tags: [], color: 'sig-sl' },
+    { val: 'handoff', sub: 'Switch account + carry context summary', meta: 'core.accounts', tags: [], color: 'sig-sl' },
+    { val: 'plugin reload', sub: 'Hot-morph all modified .wasm plugins (<1ms)', meta: 'kernel', tags: [], color: 'sig-sl' },
+  ],
+  '&': [
+    { val: 'local', sub: 'MacBook Pro M4 · Direct in-proc', meta: '0.0 ms', online: true, color: 'sig-amp' },
+    { val: 'linux-box', sub: '64-core EPYC · Direct LAN mTLS', meta: '1.8 ms', online: true, color: 'sig-amp' },
+    { val: 'mac-studio', sub: 'M2 Ultra · Tailscale P2P mTLS', meta: '9.4 ms', online: true, color: 'sig-amp' },
+    { val: 'gpu-cloud-01', sub: 'H100 · velterm-peer blind relay', meta: '28 ms', online: true, color: 'sig-amp' },
+  ],
+  '$': [
+    { val: 'claude-work', sub: 'Claude Opus 4.5 · 5h window', meta: '38%', pct: 38, color: 'sig-dlr' },
+    { val: 'opencode', sub: 'OpenRouter · exact cost tracking', meta: '$0.42/d', pct: 18, color: 'sig-dlr' },
+    { val: 'codex-pro', sub: 'GPT-5 Codex · JSON-RPC native steer', meta: '64%', pct: 64, color: 'sig-dlr' },
+    { val: 'claude-personal', sub: 'Claude Sonnet · nearing limit!', meta: '91% !', pct: 91, color: 'sig-dlr' },
+    { val: 'velterm-native', sub: 'Future first-party harness ABI', meta: 'preview', pct: 5, color: 'sig-dlr' },
+  ],
+  '#': [
+    { val: 'p2p-relay-tls', sub: 'velterm-v2 · Active on linux-box', meta: 'Working', color: 'sig-hsh' },
+    { val: 'vellum-v02-rings', sub: 'vellum · Finished · +412 -38', meta: 'Done', color: 'sig-hsh' },
+    { val: 'usage-charts', sub: 'velterm-v2 · Finished · $0.19', meta: 'Done', color: 'sig-hsh' },
+  ]
+};
+
+const SIG_CLASS = { '%': 'sig-pct', '@': 'sig-at', '/': 'sig-sl', '&': 'sig-amp', '$': 'sig-dlr', '#': 'sig-hsh', '↺': 'sig-pct' };
+const PROMPT_HISTORY = [
+  {
+    chips: [{ sigil: '%', val: 'velterm-v2' }, { sigil: '@', val: 'crates/harness/' }, { sigil: '$', val: 'claude-work' }],
+    text: 'capture pre-turn checkpoint baseline so read-only turns show 0 files',
+    meta: '2m ago · local'
+  },
+  {
+    chips: [{ sigil: '%', val: 'velterm-v2' }, { sigil: '&', val: 'linux-box' }, { sigil: '$', val: 'opencode' }],
+    text: 'run cargo clippy and benchmark wasmi module load latency',
+    meta: '18m ago · linux-box'
+  },
+  {
+    chips: [{ sigil: '%', val: 'vellum' }, { sigil: '@', val: 'shaders/uber.metal' }],
+    text: 'add RGBA color emoji atlas pass without breaking single-draw batching',
+    meta: '1h ago · local'
+  },
+  {
+    chips: [{ sigil: '%', val: 'veltermapp' }, { sigil: '/', val: 'sim-run' }],
+    text: 'test mTLS reconnect after iOS background wake',
+    meta: 'yesterday · mac-studio'
+  }
+];
+const ubState = { chips: [], text: '', selIdx: -1, items: [], histIdx: -1, draft: null };
+
+const ubInput = document.getElementById('ub-input');
+const ubChipsEl = document.getElementById('ub-chips');
+const ubResultsEl = document.getElementById('ub-results');
+const ubWidgetEl = document.getElementById('ub-widget-slot');
+const ubPreviewEl = document.getElementById('ub-action-preview');
+const ubLogEl = document.getElementById('ub-exec-log');
+const ubFpCard = document.getElementById('ub-fp-card');
+ubInput.value = ubState.text;
+
+document.getElementById('ub-input-row').addEventListener('click', () => ubInput.focus());
+
+function activeSigilToken(str) {
+  const m = str.match(/(?:^|\s)([%@\/&$#])([^\s]*)$/);
+  if (!m) return null;
+  return { sigil: m[1], query: m[2], rawLen: m[1].length + m[2].length };
+}
+
+function scoreWithFingerprint(item, sigil, fp) {
+  if (!fp) return { score: 0, reason: null };
+  if (sigil === '/' && item.tags && item.tags.length) {
+    const hits = item.tags.filter(t => fp.boostTags.includes(t));
+    if (hits.length) return { score: 100 + hits.length * 25, reason: `fp:${hits.join('+')}` };
+    return { score: -50, reason: null }; // demote unrelated stack commands
+  }
+  if (sigil === '@' && item.hot) {
+    return { score: 80, reason: 'fp:hot-git' };
+  }
+  if (sigil === '&' && fp.syncedPeers.includes(item.val)) {
+    return { score: 70, reason: 'repo synced ✓' };
+  }
+  return { score: 0, reason: null };
+}
+
+function computeUniBarItems() {
+  const tok = activeSigilToken(ubState.text);
+  const activeProj = ubState.chips.find(c => c.sigil === '%')?.val || 'velterm-v2';
+  const fp = FINGERPRINTS[activeProj] || null;
+
+  if (tok) {
+    let list = UB_DB[tok.sigil] || [];
+    if (tok.sigil === '@' && activeProj) {
+      const scoped = list.filter(x => !x.proj || x.proj === activeProj);
+      if (scoped.length) list = scoped;
+    }
+    const q = tok.query.toLowerCase();
+    return list
+      .filter(it => !q || it.val.toLowerCase().includes(q) || it.sub.toLowerCase().includes(q))
+      .map(it => {
+        const boost = scoreWithFingerprint(it, tok.sigil, fp);
+        return { ...it, sigil: tok.sigil, _score: boost.score, _fpReason: boost.reason };
+      })
+      .filter(it => tok.sigil !== '/' || q || it._score >= 0)
+      .sort((a, b) => b._score - a._score);
+  }
+  const q = ubState.text.trim().toLowerCase();
+  if (!q) {
+    const scopedProj = ubState.chips.find(c => c.sigil === '%')?.val || null;
+    const histItems = PROMPT_HISTORY
+      .filter(h => !scopedProj || h.chips.some(c => c.sigil === '%' && c.val === scopedProj))
+      .slice(0, 3)
+      .map((h, i) => ({
+        sigil: '↺',
+        isHistory: true,
+        histEntry: h,
+        val: h.text,
+        sub: h.chips.map(c => c.sigil + c.val).join('  '),
+        meta: h.meta,
+        _fpReason: i === 0 ? '↑ prev' : 'history',
+        color: 'sig-pct'
+      }));
+    const topCmd = (UB_DB['/'] || [])
+      .map(it => ({ ...it, sigil: '/', ...scoreWithFingerprint(it, '/', fp) }))
+      .sort((a, b) => b.score - a.score)[0];
+    const topDir = (UB_DB['@'] || []).find(d => d.proj === activeProj) || UB_DB['@'][0];
+    return [
+      ...histItems,
+      { ...topCmd, sigil: '/', _fpReason: topCmd.reason || 'fp:top' },
+      { ...topDir, sigil: '@', _fpReason: 'fp:hot-dir' },
+      { sigil: '/', val: 'usage', sub: 'Inline Cost & Usage sparkline (/cmd)', meta: 'core.usage', widget: 'usage', color: 'sig-sl' },
+    ];
+  }
+  const all = [];
+  Object.entries(UB_DB).forEach(([sigil, arr]) => {
+    arr.forEach(it => {
+      if (it.val.toLowerCase().includes(q) || it.sub.toLowerCase().includes(q)) {
+        const boost = scoreWithFingerprint(it, sigil, fp);
+        all.push({ ...it, sigil, _score: boost.score, _fpReason: boost.reason });
+      }
+    });
+  });
+  return all.sort((a, b) => b._score - a._score).slice(0, 8);
+}
+
+function renderFingerprintCard() {
+  const activeProj = ubState.chips.find(c => c.sigil === '%')?.val || 'velterm-v2';
+  const fp = FINGERPRINTS[activeProj];
+  if (!fp) { ubFpCard.innerHTML = ''; return; }
+  ubFpCard.innerHTML = `
+    <div class="card-title" style="margin-bottom:8px;">
+      <span>Active Project Fingerprint · <code>%${activeProj}</code></span>
+      <span class="badge abi">${fp.repoHash}</span>
+    </div>
+    <div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px;">
+      ${fp.stack.map(t => `<span class="badge native">${t}</span>`).join('')}
+      <span class="badge ${fp.dirty ? 'warn' : 'user'}">${fp.vcs}</span>
+    </div>
+    <div style="font-family:var(--mono);font-size:11px;color:var(--fg-muted);display:flex;flex-wrap:wrap;gap:14px;">
+      <span><strong>Auto-activated plugins:</strong> ${fp.plugins.join(', ')}</span>
+      <span><strong>P2P peers with repo_hash:</strong> ${fp.syncedPeers.join(', ')}</span>
+    </div>
+  `;
+}
+
+function buildIntent() {
+  const get = s => ubState.chips.find(c => c.sigil === s)?.val || null;
+  const cmd = get('/');
+  const prompt = ubState.text.trim();
+  const host = get('&') || 'local';
+  const project = get('%');
+  const dir = get('@');
+  const account = get('$');
+  const thread = get('#');
+
+  if (cmd) {
+    return {
+      dispatch: 'Action::RunCommand',
+      command: '/' + cmd,
+      args: prompt || null,
+      route_host: host,
+      scope: { project, dir, account, thread },
+      transport: host === 'local' ? 'in-process (<0.05ms)' : `p2p-mtls -> ${host}`
+    };
+  }
+  if (thread && prompt) {
+    return {
+      dispatch: 'Action::SteerOrSendToThread',
+      thread_id: thread,
+      prompt,
+      override_account: account,
+      route_host: host
+    };
+  }
+  if (prompt) {
+    return {
+      dispatch: 'Action::SpawnThreadAndPrompt',
+      route_host: host,
+      project: project || '(active)',
+      dir: dir || '.',
+      account: account || '(default)',
+      prompt,
+      transport: host === 'local' ? 'in-process' : `p2p-mtls -> ${host}`
+    };
+  }
+  return {
+    dispatch: 'Action::SwitchScope',
+    route_host: host,
+    project,
+    dir,
+    account,
+    thread
+  };
+}
+
+function renderUniBar() {
+  ubChipsEl.innerHTML = ubState.chips.map((c, i) => `
+    <span class="ub-chip ${SIG_CLASS[c.sigil]}">
+      <span>${c.sigil}${c.val}</span>
+      <span class="x" data-rm="${i}">×</span>
+    </span>
+  `).join('');
+  ubChipsEl.querySelectorAll('.x').forEach(x => {
+    x.addEventListener('click', e => {
+      e.stopPropagation();
+      ubState.chips.splice(Number(x.dataset.rm), 1);
+      renderUniBar();
+      ubInput.focus();
+    });
+  });
+
+  ubState.items = computeUniBarItems();
+  if (ubState.selIdx >= ubState.items.length) ubState.selIdx = ubState.items.length - 1;
+
+  // Inline micro-widget preview
+  const selItem = ubState.selIdx >= 0 ? ubState.items[ubState.selIdx] : null;
+  const hasUsageChip = ubState.chips.some(c => c.sigil === '/' && c.val === 'usage');
+  if (hasUsageChip || (selItem && selItem.widget === 'usage')) {
+    ubWidgetEl.classList.add('visible');
+    ubWidgetEl.innerHTML = `
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
+        <div>
+          <div style="font-family:var(--mono);font-size:10.5px;color:var(--accent);text-transform:uppercase;">Inline Widget · core.usage</div>
+          <div style="font-size:13px;font-weight:600;margin-top:2px;">Today: $1.84 · 412k tok · 14d: $21.60</div>
+        </div>
+        <div class="spark-bars" title="7-day spend sparkline">
+          <i style="height:35%"></i><i style="height:55%"></i><i style="height:42%"></i>
+          <i style="height:78%"></i><i style="height:64%"></i><i style="height:92%"></i><i style="height:58%;background:var(--green)"></i>
+        </div>
+        <span class="badge user">↵ Open Full Dashboard</span>
+      </div>`;
+  } else {
+    ubWidgetEl.classList.remove('visible');
+    ubWidgetEl.innerHTML = '';
+  }
+
+  ubResultsEl.innerHTML = ubState.items.length ? ubState.items.map((it, idx) => {
+    let rightHtml = `<span>${it.meta || ''}</span>`;
+    if (typeof it.pct === 'number') {
+      const col = it.pct >= 85 ? 'var(--amber)' : 'var(--green)';
+      rightHtml = `<span class="mini-ring" style="background:conic-gradient(${col} ${it.pct}%, var(--border) 0);"></span><span>${it.meta}</span>`;
+    } else if (it.online) {
+      rightHtml = `<span style="color:var(--green);">●</span><span>${it.meta}</span>`;
+    }
+    if (it._fpReason) {
+      rightHtml = `<span class="badge user" style="font-size:10px;padding:1px 6px;">${it._fpReason}</span>` + rightHtml;
+    }
+    return `
+      <div class="ub-item ${idx === ubState.selIdx ? 'active' : ''}" data-idx="${idx}">
+        <div class="ub-item-left">
+          <span class="ub-sig-dot ${SIG_CLASS[it.sigil]}">${it.sigil}</span>
+          <div>
+            <div class="ub-item-title">${it.val}</div>
+            <div class="ub-item-sub">${it.sub}</div>
+          </div>
+        </div>
+        <div class="ub-item-right">${rightHtml}</div>
+      </div>`;
+  }).join('') : `<div style="padding:14px 12px;color:var(--fg-muted);font-size:12.5px;">Press <code>Enter</code> to dispatch prompt directly with active chips.</div>`;
+
+  ubResultsEl.querySelectorAll('.ub-item').forEach(row => {
+    row.addEventListener('click', () => {
+      commitUniBarItem(Number(row.dataset.idx));
+    });
+  });
+
+  renderFingerprintCard();
+  ubPreviewEl.textContent = JSON.stringify(buildIntent(), null, 2);
+}
+
+function commitUniBarItem(idx) {
+  const it = ubState.items[idx];
+  if (!it) return;
+  if (it.isHistory && it.histEntry) {
+    ubState.chips = it.histEntry.chips.map(c => ({ ...c }));
+    ubState.text = it.histEntry.text;
+    ubState.histIdx = -1;
+    ubInput.value = ubState.text;
+    ubState.histIdx = -1;
+    ubState.draft = null;
+    ubState.selIdx = activeSigilToken(ubState.text) ? 0 : -1;
+    renderUniBar();
+    ubInput.focus();
+    return;
+  }
+  const tok = activeSigilToken(ubState.text);
+  if (tok) {
+    ubState.text = ubState.text.slice(0, ubState.text.length - tok.rawLen).trimEnd();
+    if (ubState.text.length) ubState.text += ' ';
+  } else {
+    ubState.text = '';
+  }
+  ubState.chips = ubState.chips.filter(c => c.sigil !== it.sigil);
+  ubState.chips.push({ sigil: it.sigil, val: it.val });
+  ubState.histIdx = -1;
+  ubInput.value = ubState.text;
+  ubState.selIdx = -1;
+  renderUniBar();
+  ubInput.focus();
+}
+
+function getScopedHistory() {
+  if (ubState.histIdx === -1) {
+    const scopedProj = ubState.chips.find(c => c.sigil === '%')?.val || null;
+    if (scopedProj) {
+      const filtered = PROMPT_HISTORY.filter(h => h.chips.some(c => c.sigil === '%' && c.val === scopedProj));
+      if (filtered.length) return filtered;
+    }
+  }
+  return PROMPT_HISTORY;
+}
+
+ubInput.addEventListener('input', () => {
+  ubState.text = ubInput.value;
+  ubState.histIdx = -1;
+  ubState.draft = null;
+  ubState.selIdx = activeSigilToken(ubState.text) ? 0 : -1;
+  renderUniBar();
+});
+
+ubInput.addEventListener('keydown', e => {
+  const tok = activeSigilToken(ubState.text);
+  const cursorInInput = ubState.selIdx === -1;
+
+  if (e.key === 'ArrowUp' && !e.ctrlKey) {
+    e.preventDefault();
+    if (!cursorInInput) {
+      // Move up through list; from row 0, return focus to text box (selIdx = -1)
+      ubState.selIdx = ubState.selIdx > 0 ? ubState.selIdx - 1 : -1;
+      renderUniBar();
+      return;
+    }
+    // Cursor is in text box: cycle backward through prompt history
+    if (!tok) {
+      const list = getScopedHistory();
+      if (!list.length) return;
+      if (ubState.histIdx === -1) {
+        ubState.draft = { chips: ubState.chips.map(c => ({ ...c })), text: ubState.text };
+        ubState.histIdx = 0;
+      } else if (ubState.histIdx + 1 < list.length) {
+        ubState.histIdx += 1;
+      }
+      const h = list[ubState.histIdx];
+      ubState.chips = h.chips.map(c => ({ ...c }));
+      ubState.text = h.text;
+      ubInput.value = ubState.text;
+      renderUniBar();
+    }
+    return;
+  }
+
+  if (e.key === 'ArrowDown' && !e.ctrlKey) {
+    e.preventDefault();
+    if (cursorInInput && ubState.histIdx >= 0) {
+      // Currently cycling history in text box: walk forward toward draft
+      const list = getScopedHistory();
+      if (ubState.histIdx > 0) {
+        ubState.histIdx -= 1;
+        const h = list[ubState.histIdx];
+        ubState.chips = h.chips.map(c => ({ ...c }));
+        ubState.text = h.text;
+      } else {
+        ubState.histIdx = -1;
+        ubState.chips = ubState.draft ? ubState.draft.chips : [];
+        ubState.text = ubState.draft ? ubState.draft.text : '';
+        ubState.draft = null;
+      }
+      ubInput.value = ubState.text;
+      renderUniBar();
+      return;
+    }
+    // Move down into / through the results list
+    if (ubState.items.length) {
+      ubState.selIdx = ubState.selIdx < ubState.items.length - 1 ? ubState.selIdx + 1 : ubState.items.length - 1;
+      renderUniBar();
+    }
+    return;
+  }
+
+  if (e.ctrlKey && e.key === 'n') {
+    e.preventDefault();
+    if (ubState.items.length) ubState.selIdx = (ubState.selIdx + 1) % ubState.items.length;
+    renderUniBar();
+  } else if (e.ctrlKey && e.key === 'p') {
+    e.preventDefault();
+    if (ubState.items.length) ubState.selIdx = ubState.selIdx <= 0 ? ubState.items.length - 1 : ubState.selIdx - 1;
+    renderUniBar();
+  } else if (e.key === 'Tab') {
+    e.preventDefault();
+    if (ubState.items.length) commitUniBarItem(ubState.selIdx >= 0 ? ubState.selIdx : 0);
+  } else if (e.key === 'Backspace' && ubInput.selectionStart === 0 && ubInput.selectionEnd === 0 && ubState.chips.length) {
+    e.preventDefault();
+    const popped = ubState.chips.pop();
+    ubState.histIdx = -1;
+    ubState.selIdx = -1;
+    ubState.text = popped.sigil + popped.val + (ubState.text ? ' ' + ubState.text : '');
+    ubInput.value = ubState.text;
+    renderUniBar();
+  } else if (e.key === 'Enter') {
+    e.preventDefault();
+    if (ubState.selIdx >= 0 && ubState.items[ubState.selIdx]) {
+      commitUniBarItem(ubState.selIdx);
+      return;
+    }
+    if (tok && ubState.items.length) {
+      commitUniBarItem(0);
+      return;
+    }
+    const intent = buildIntent();
+    if (ubState.text.trim()) {
+      PROMPT_HISTORY.unshift({
+        chips: ubState.chips.map(c => ({ ...c })),
+        text: ubState.text.trim(),
+        meta: 'just now · ' + (intent.route_host || 'local')
+      });
+    }
+    ubState.histIdx = -1;
+    ubState.draft = null;
+    ubState.selIdx = -1;
+    ubLogEl.innerHTML = `<span style="color:var(--green);">✓ Dispatched &amp; saved to history</span> <strong>${intent.dispatch}</strong> via <code>${intent.transport || intent.route_host}</code>`;
+    renderUniBar();
+  }
+});
+
+document.querySelectorAll('#ub-presets .flow-pill').forEach(btn => {
+  btn.addEventListener('click', () => {
+    const p = btn.dataset.p;
+    if (p === 'rust-fp') {
+      ubState.chips = [{ sigil: '%', val: 'velterm-v2' }];
+      ubState.text = '/';
+    } else if (p === 'ios-fp') {
+      ubState.chips = [{ sigil: '%', val: 'veltermapp' }];
+      ubState.text = '/';
+    } else if (p === 'web-fp') {
+      ubState.chips = [{ sigil: '%', val: 'web-dashboard' }];
+      ubState.text = '/';
+    } else if (p === 'spawn') {
+      ubState.chips = [
+        { sigil: '%', val: 'velterm-v2' },
+        { sigil: '@', val: 'crates/harness/' },
+        { sigil: '&', val: 'linux-box' },
+        { sigil: '$', val: 'claude-work' }
+      ];
+      ubState.text = 'fix pre-turn checkpoint baseline bug';
+    } else if (p === 'usage') {
+      ubState.chips = [{ sigil: '/', val: 'usage' }];
+      ubState.text = '';
+    } else {
+      ubState.chips = [];
+      ubState.text = '';
+    }
+    ubInput.value = ubState.text;
+    ubState.histIdx = -1;
+    ubState.draft = null;
+    ubState.selIdx = activeSigilToken(ubState.text) ? 0 : -1;
+    renderUniBar();
+    ubInput.focus();
+  });
+});
+renderUniBar();
+</script>
+</body>
+</html>
